@@ -16,9 +16,9 @@ use std::path::Path;
 use std::process::exit;
 use std::sync::Arc;
 
-use somedb::api::Api;
-use somedb::http::{Config, Server};
 use somedb::{Engine, Options};
+use somedb_http::api::Api;
+use somedb_http::http::{Config, Server};
 
 const RETRY_WINDOW_S: u64 = 600;
 const LOOKUP_WINDOW_S: u64 = 3600;

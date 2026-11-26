@@ -2,16 +2,23 @@
 
 An experiment: a database compiled together with its application, so that
 there is no query language, protocol or process boundary between them. This is
-a prototype: a storage core with an HTTP API in front, in one program.
+a prototype of that database as a library.
 **Don't keep real data in it.**
+
+| Folder | What it holds |
+|---|---|
+| [`src/`](src/lib.rs) | The database: the `somedb` library |
+| [`http/`](http/src/lib.rs) | An HTTP server for the example application, for demos and benchmarks |
+| [`examples/axum/`](examples/axum/src/main.rs) | The database inside an ordinary web application |
+| [`bench/`](bench) | Benchmarks; `bench/rivals/` does the same work on other databases |
 
 ## How it works
 
 An application implements [`Program`](src/program.rs): `check` judges a command
 and says what to change, `apply` makes the change.
 [`src/app.rs`](src/app.rs) is a hand-written example (seats that can be held and
-sold, balances that cannot be overspent), standing in for what a compiler would
-generate.
+sold, balances that cannot be overspent),
+standing in for what a compiler would generate.
 
 ```
 request → checked against the newest copy → applied to it → batch
@@ -19,8 +26,8 @@ batch   → appended to the log → flushed
         → applied to the readers' copy → replies sent
 ```
 
-- Commands are judged one at a time, in order, under one lock. Whichever HTTP
-  thread received them does it, for several at once.
+- Commands are judged one at a time, in order, under one lock. Whichever thread
+  submits them does it, for several at once.
 - Changes that arrive during a flush share the next one (group commit).
 - The log stores results, not commands, so recovery never re-runs the rules.
 - There are two copies of the data. Readers only ever see flushed changes.
@@ -74,8 +81,8 @@ A client therefore:
 | `{"state":"unknown"}` | Older than the lookup window: no longer on record |
 
 An expired key is searched for on disk: every log, then the ID files of its time.
-That took 33 to 43 ms with 4 million IDs on record. At most 4 such searches run
-at once; more get `503 busy`.
+That took 33 to 43 ms with 4 million IDs on record. The HTTP server runs at
+most 4 such searches at once; more get `503 busy`. The library has no limit.
 
 ### What a window costs
 
@@ -119,10 +126,51 @@ forgotten IDs refuses to open that way.
 The log size is `Options::log_size`, or `--log-mb` (64). Directories made by the
 first version are refused, as are those holding a snapshot made before ID files.
 
-## Run the server
+## Use it as a library
+
+```rust
+use somedb::app::{App, Command};
+use somedb::{Engine, Options};
+
+let db: Engine<App> = Engine::open("data/demo".as_ref(), Options::default())?;
+db.call(1, Command::CreateAccount { account: 7, balance: 100 })?;
+db.call(2, Command::Debit { account: 7, amount: 30 })?;
+let balance = db.read(|state| state.accounts[&7].balance);
+```
+
+The library's default has no retry window: any number is a request ID, and all
+are kept. Only one process can have a database open.
+
+`Engine::submit` queues a command and sends its outcome to a channel, so one
+thread can have many outstanding.
+
+### From async code
+
+```rust
+let outcome = db.call_async(3, Command::Debit { account: 7, amount: 1 }).await?;
+let found = db.lookup_async(3).await?;
+```
+
+These work on any async runtime; the library depends on none.
+
+- `call_async` submits the command **when it is called**. Dropping the future does
+  not withdraw it.
+- Submitting can still block the calling thread: it waits for the lock commands
+  are judged under and, while a batch is full, for the flusher to take it, which
+  is as long as a flush takes.
+- `lookup_async` searches the files for an expired key on a thread of its own.
+  Nothing limits how many searches run at once.
+
+[`examples/axum`](examples/axum/src/main.rs) puts the database in an axum
+application: `cargo run --release -p somedb-axum-example`.
+
+## Run the HTTP server
+
+For demos and benchmarks. An application would use its own web framework and call
+the library.
 
 ```sh
-cargo run --release --bin somedb-server -- data/demo
+cargo run --release -p somedb-http --bin somedb-server -- data/demo
 curl -H "Idempotency-Key: $(uuidgen --time-v7)" -d '{"id":7,"balance":100}' localhost:8080/accounts
 curl -H "Idempotency-Key: $(uuidgen --time-v7)" -d '{"amount":30}' localhost:8080/accounts/7/debit
 curl localhost:8080/accounts/7
@@ -137,34 +185,18 @@ curl localhost:8080/accounts/7
 | `--lookup-window` | 3600 | Seconds what became of a key can be looked up |
 | `--disk-limit-mb` | 0 | Refuse new changes near this size; 0 for no limit |
 
-The routes are listed in [`src/api.rs`](src/api.rs). Every `POST` needs an
-`Idempotency-Key` holding a UUIDv7 (`uuidgen --time-v7` needs a recent
+The routes are listed in [`http/src/api.rs`](http/src/api.rs). Every `POST` needs
+an `Idempotency-Key` holding a UUIDv7 (`uuidgen --time-v7` needs a recent
 util-linux). **There is no authentication and no TLS.**
 
-[`src/http.rs`](src/http.rs) is a small HTTP/1.1 server: keep-alive and
+[`http/src/http.rs`](http/src/http.rs) is a small HTTP/1.1 server: keep-alive and
 pipelining, limits on sizes, times and connections. It refuses chunked request
 bodies, and anything two parsers could read differently.
-
-## Use it as a library
-
-```rust
-use somedb::app::{App, Command};
-use somedb::{Engine, Options};
-
-let db: Engine<App> = Engine::open("data/demo".as_ref(), Options::default())?;
-db.call(1, Command::CreateAccount { account: 7, balance: 100 })?;
-db.call(2, Command::Debit { account: 7, amount: 30 })?;
-let balance = db.read(|state| state.accounts[&7].balance);
-```
-
-`Engine::submit` queues a command and sends its outcome to a channel, so one
-thread can have many outstanding. The library's default has no retry window: any
-number is a request ID, and all are kept.
 
 ## Test
 
 ```sh
-cargo test --release
+cargo test --release --workspace
 SOMEDB_SIM_RUNS=100000 cargo test --release --test sim   # a few minutes
 SOMEDB_SEED=123 cargo test --release --test sim crashes  # replay one run
 ```
@@ -184,8 +216,8 @@ found, so run the long pass after changing recovery.
 
 The simulator drives the core, not the threads in
 [`src/engine.rs`](src/engine.rs). [`tests/file.rs`](tests/file.rs) and
-[`tests/http.rs`](tests/http.rs) cover those on real files and sockets. Both
-kill a real process with `kill -9`, which tests a process crash, not a power
+[`http/tests/http.rs`](http/tests/http.rs) cover those on real files and sockets.
+Both kill a real process with `kill -9`, which tests a process crash, not a power
 cut.
 
 ## Recovery
@@ -250,6 +282,7 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
   open slowly (about 1 s per GiB).
 - Closing waits for a snapshot in progress.
 - Reads and publishing share one lock, so a slow read delays replies.
-- A full batch makes the HTTP threads wait for the disk, reads included.
+- A full batch makes whoever submits wait for the disk. In the HTTP server that
+  holds up reads too.
 - No authentication, TLS, HTTP/2, compiler, schema changes, stored responses,
   replication or SQL.

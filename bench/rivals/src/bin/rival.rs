@@ -17,11 +17,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use redis::aio::MultiplexedConnection;
-use somedb::api::{Call, account, health, route, written};
 use somedb::app::{App, Command, Reply};
-use somedb::http::{Config, Later, Mailbox, Request, Response, Server, Service};
 use somedb::wire::hash128;
 use somedb::{Outcome, Program};
+use somedb_http::api::{Call, account, health, route, written};
+use somedb_http::http::{Config, Later, Mailbox, Request, Response, Server, Service};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_postgres::error::SqlState;

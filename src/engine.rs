@@ -7,11 +7,14 @@
 //! is closed, removes the files no longer needed, and refuses new changes when
 //! the files reach their limit.
 
+use std::future::Future;
 use std::io;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -132,6 +135,87 @@ impl<R: Send> Sink<R> for Sender<Completion<R>> {
 pub fn completions<R: Send + 'static>() -> (Arc<dyn Sink<R>>, Receiver<Completion<R>>) {
     let (to, from) = mpsc::channel();
     (Arc::new(to), from)
+}
+
+/// A value that arrives once, for a future to wait for.
+struct Slot<T>(Mutex<Awaited<T>>);
+
+struct Awaited<T> {
+    value: Option<T>,
+    /// Whoever last found nothing here.
+    waker: Option<Waker>,
+}
+
+impl<T> Slot<T> {
+    fn new() -> Arc<Slot<T>> {
+        Arc::new(Slot(Mutex::new(Awaited {
+            value: None,
+            waker: None,
+        })))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Awaited<T>> {
+        // Nothing here can be left half done.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Leaves the value. [`Slot::notify`] must follow.
+    fn put(&self, value: T) {
+        self.lock().value = Some(value);
+    }
+
+    fn notify(&self) {
+        let waker = self.lock().waker.take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn poll(&self, context: &mut Context<'_>) -> Poll<T> {
+        let mut slot = self.lock();
+        match slot.value.take() {
+            Some(value) => Poll::Ready(value),
+            None => {
+                slot.waker = Some(context.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<R: Send> Sink<R> for Slot<Result<Outcome<R>, Stopped>> {
+    fn send(&self, _tag: u64, outcome: Outcome<R>) {
+        self.put(Ok(outcome));
+    }
+
+    fn wake(&self) {
+        self.notify();
+    }
+}
+
+/// The outcome of a command, to be awaited. See [`Engine::call_async`].
+#[must_use = "the outcome says whether the command was applied"]
+pub struct Pending<R>(Arc<Slot<Result<Outcome<R>, Stopped>>>);
+
+impl<R> Future for Pending<R> {
+    type Output = Result<Outcome<R>, Stopped>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        self.0.poll(context)
+    }
+}
+
+type Found<R> = Slot<Result<Lookup<R>, LookupError>>;
+
+/// Where a search of the files leaves its answer. Dropped without one, it says
+/// that the database has stopped, so that nobody waits for ever.
+struct Searcher<R>(Arc<Found<R>>);
+
+impl<R> Drop for Searcher<R> {
+    fn drop(&mut self) {
+        self.0.lock().value.get_or_insert(Err(LookupError::Stopped));
+        self.0.notify();
+    }
 }
 
 /// Gets exactly one answer: a ticket that is dropped says `Unknown`.
@@ -392,12 +476,33 @@ impl<P: Program> Engine<P> {
         from.recv().map(|(_, outcome)| outcome).map_err(|_| Stopped)
     }
 
+    /// Submits a command, and returns its outcome to be awaited, on any async
+    /// runtime or none.
+    ///
+    /// The command is submitted before this returns: dropping the future does
+    /// not withdraw it, and awaiting several submits nothing new. Like
+    /// [`Engine::submit`], this can block the calling thread while a batch is
+    /// full, until the flusher takes it, which is as long as a flush takes.
+    pub fn call_async(&self, request_id: u128, command: P::Command) -> Pending<P::Reply> {
+        let slot = Slot::new();
+        if let Err(stopped) = self.submit(request_id, command, 0, slot.clone()) {
+            slot.put(Err(stopped));
+        }
+        Pending(slot)
+    }
+
     /// What became of a request ID. Waits for the batch being gathered to be
     /// stored. An ID that has expired is searched for in the files, which
     /// takes a while: every log is read, and the ID files whose time it falls
     /// in.
     pub fn lookup(&self, request_id: u128) -> Result<Lookup<P::Reply>, LookupError> {
         lookup(&self.shared, request_id)
+    }
+
+    /// [`Engine::lookup`], to be awaited. A search of the files runs on a
+    /// thread of its own; nothing here limits how many run at once.
+    pub async fn lookup_async(&self, request_id: u128) -> Result<Lookup<P::Reply>, LookupError> {
+        lookup_async(&self.shared, request_id).await
     }
 
     /// A handle for lookups from other threads.
@@ -440,16 +545,62 @@ impl<P: Program> Lookups<P> {
     pub fn lookup(&self, request_id: u128) -> Result<Lookup<P::Reply>, LookupError> {
         lookup(&self.0, request_id)
     }
+
+    /// As [`Engine::lookup_async`].
+    pub async fn lookup_async(&self, request_id: u128) -> Result<Lookup<P::Reply>, LookupError> {
+        lookup_async(&self.0, request_id).await
+    }
 }
 
 fn lookup<P: Program>(
     shared: &Shared<P>,
     request_id: u128,
 ) -> Result<Lookup<P::Reply>, LookupError> {
+    let (to, from) = completions();
+    if !ask(shared, request_id, to)? {
+        return Ok(Lookup::NotYet);
+    }
+    let (_, outcome) = from.recv().map_err(|_| LookupError::Stopped)?;
+    conclude(shared, request_id, outcome)
+}
+
+async fn lookup_async<P: Program>(
+    shared: &Arc<Shared<P>>,
+    request_id: u128,
+) -> Result<Lookup<P::Reply>, LookupError> {
+    let slot = Slot::new();
+    if !ask(shared, request_id, slot.clone())? {
+        return Ok(Lookup::NotYet);
+    }
+    let outcome = Pending(slot).await.map_err(|_| LookupError::Stopped)?;
+    if outcome != Outcome::KeyExpired {
+        return conclude(shared, request_id, outcome);
+    }
+    // Searching reads files, which an async runtime's threads should not wait
+    // for.
+    let found = Slot::new();
+    let searcher = Searcher(found.clone());
+    let shared = shared.clone();
+    thread::Builder::new()
+        .name("somedb-lookup".into())
+        .spawn(move || {
+            let answer = conclude(&shared, request_id, outcome);
+            searcher.0.put(answer);
+        })
+        .map_err(|e| LookupError::Files(e.into()))?;
+    std::future::poll_fn(|context| found.poll(context)).await
+}
+
+/// Asks the writer about a request ID. False if it was never applied and still
+/// can be; otherwise `to` will hear which it is.
+fn ask<P: Program>(
+    shared: &Shared<P>,
+    request_id: u128,
+    to: Arc<dyn Sink<P::Reply>>,
+) -> Result<bool, LookupError> {
     if shared.stopped.load(Ordering::Acquire) {
         return Err(LookupError::Stopped);
     }
-    let (to, from) = completions();
     let mut ticket = Ticket {
         tag: 0,
         to: Some(to),
@@ -461,7 +612,7 @@ fn lookup<P: Program>(
             Ok(None) => break,
             Ok(Some(mut unused)) => {
                 unused.to = None;
-                return Ok(Lookup::NotYet);
+                return Ok(false);
             }
             Err(back) => {
                 ticket = back;
@@ -477,12 +628,20 @@ fn lookup<P: Program>(
         front.idle = false;
         drop(front);
         shared.work.notify_one();
-    } else {
-        drop(front);
     }
-    match from.recv() {
-        Ok((_, Outcome::Done(reply))) => Ok(Lookup::Done(reply)),
-        Ok((_, Outcome::KeyExpired)) => {
+    Ok(true)
+}
+
+/// What the writer's answer about a request ID comes to. For one that has
+/// expired, this searches the files.
+fn conclude<P: Program>(
+    shared: &Shared<P>,
+    request_id: u128,
+    outcome: Outcome<P::Reply>,
+) -> Result<Lookup<P::Reply>, LookupError> {
+    match outcome {
+        Outcome::Done(reply) => Ok(Lookup::Done(reply)),
+        Outcome::KeyExpired => {
             // Everything accepted before is on disk, and nothing more with this
             // ID can be.
             if let Some((_, reply)) = (shared.find)(request_id).map_err(LookupError::Files)? {

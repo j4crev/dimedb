@@ -356,6 +356,48 @@ fn ids_carry_over_when_a_window_is_switched_on() {
     assert_eq!(balance(&db), 1_000_000 - 242);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commands_and_lookups_can_be_awaited() {
+    // Nothing here may wait for ever.
+    let limit = Duration::from_secs(30);
+    tokio::time::timeout(limit, awaited()).await.expect("hung");
+}
+
+async fn awaited() {
+    let dir = dir("async");
+    let mut options = window(3600);
+    let db: Engine<App> = Engine::open(&dir, options).unwrap();
+    db.call_async(id_made(900, 1), CREATE).await.unwrap();
+    // Submitted when called, whether or not anyone waits.
+    let old = id_made(900, 2);
+    drop(db.call_async(old, DEBIT));
+    let reply = Reply::Balance(999_999);
+    assert_eq!(db.lookup_async(old).await.unwrap(), Lookup::Done(reply));
+    drop(db);
+
+    options.limits.retry_window_ms = Some(600_000);
+    options.limits.lookup_window_ms = Some(3_600_000);
+    let db = std::sync::Arc::new(Engine::<App>::open(&dir, options).unwrap());
+    let tasks: Vec<_> = (0..1000)
+        .map(|n| {
+            let db = db.clone();
+            tokio::spawn(async move { db.call_async(id_made(0, 100 + n), DEBIT).await })
+        })
+        .collect();
+    for task in tasks {
+        let outcome = task.await.unwrap();
+        assert!(matches!(outcome, Ok(Outcome::Done(_))), "{outcome:?}");
+    }
+    assert_eq!(db.call_async(old, DEBIT).await, Ok(Outcome::KeyExpired));
+    // Expired: one is found in the files, and one was never applied.
+    assert_eq!(db.lookup_async(old).await.unwrap(), Lookup::Done(reply));
+    let never = db.lookups().lookup_async(id_made(900, 3)).await.unwrap();
+    assert_eq!(never, Lookup::Never);
+    let unused = db.lookup_async(id_made(0, 4)).await.unwrap();
+    assert_eq!(unused, Lookup::NotYet);
+    assert_eq!(balance(&db), 1_000_000 - 1001);
+}
+
 /// IDs from before a window was switched on are only in a snapshot, which drops
 /// them once they expire. A lookup must not then say they were never applied.
 #[test]

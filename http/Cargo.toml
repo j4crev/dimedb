@@ -1,0 +1,13 @@
+[package]
+name = "somedb-http"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "An HTTP server for somedb's example application, for demos and benchmarks"
+
+[dependencies]
+httparse = "1.10.1"
+mio = { version = "1.2.5", features = ["os-poll", "net"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+somedb = { path = ".." }

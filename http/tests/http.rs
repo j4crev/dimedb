@@ -1,5 +1,6 @@
 //! The HTTP server and API over real sockets.
 
+#[path = "../../tests/common/mod.rs"]
 mod common;
 
 use std::fs;
@@ -12,9 +13,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{FakeDir, Rng};
-use somedb::api::Api;
-use somedb::http::{Config, MAX_BODY, Server};
 use somedb::{Engine, Options};
+use somedb_http::api::Api;
+use somedb_http::http::{Config, MAX_BODY, Server};
 
 fn dir(name: &str) -> PathBuf {
     let dir =

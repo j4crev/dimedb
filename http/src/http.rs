@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mio::net::TcpStream;
 use mio::{Events, Interest, Poll, Token, Waker};
 
-use crate::{Outcome, Sink};
+use somedb::{Outcome, Sink};
 
 pub const MAX_HEAD: usize = 8 * 1024;
 pub const MAX_BODY: usize = 16 * 1024;

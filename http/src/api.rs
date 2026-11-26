@@ -25,9 +25,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
-use crate::app::{App, Command, Reply, Seat};
+use somedb::app::{App, Command, Reply, Seat};
+use somedb::{Engine, Lookup, LookupError, Lookups, Outcome, Sink, Submission};
+
 use crate::http::{Later, Mailbox, Request, Response, Service, digits};
-use crate::{Engine, Lookup, LookupError, Lookups, Outcome, Sink, Submission};
 
 /// Lookups searching the files at once. More are refused, as each holds a
 /// thread.

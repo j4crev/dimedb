@@ -8,6 +8,7 @@ publish = false
 mio = { version = "1.2.5", features = ["os-poll", "net"] }
 redis = { version = "1.8.3", default-features = false, features = ["tokio-comp"] }
 somedb = { path = "../.." }
+somedb-http = { path = "../../http" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "macros"] }
 tokio-postgres = { version = "0.7.18", features = ["with-uuid-1"] }
 uuid = "1.29.3"

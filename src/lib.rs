@@ -5,6 +5,13 @@
 //! order, changes are appended to a log, and readers see a second copy of the
 //! state that only ever holds changes already flushed.
 //!
+//! # Calling it
+//!
+//! [`Engine::call`] blocks until the outcome is known. [`Engine::call_async`]
+//! returns a future instead, which any async runtime can await; so does
+//! [`Engine::lookup_async`]. [`Engine::submit`] sends outcomes to a [`Sink`],
+//! for a caller with an event loop of its own.
+//!
 //! # What a reply promises
 //!
 //! - [`Outcome::Done`]: the change is on stable storage, as far as the disk
@@ -20,13 +27,14 @@
 //! - Anything a reader saw survives a crash.
 //!
 //! There is one copy of the data. See the README for what that leaves open.
+//!
+//! This crate is the database alone. An HTTP server for the example
+//! application, used by the benchmarks, is in the `somedb-http` crate.
 
-pub mod api;
 pub mod app;
 pub mod core;
 pub mod disk;
 pub mod engine;
-pub mod http;
 pub mod log;
 pub mod program;
 pub mod store;
@@ -34,7 +42,7 @@ pub mod wire;
 
 pub use crate::core::{Limits, Outcome, key_time};
 pub use crate::engine::{
-    Completion, Engine, Lookup, LookupError, Lookups, Options, Sink, Stopped, Submission,
+    Completion, Engine, Lookup, LookupError, Lookups, Options, Pending, Sink, Stopped, Submission,
     completions,
 };
 pub use crate::program::{Program, Verdict};
