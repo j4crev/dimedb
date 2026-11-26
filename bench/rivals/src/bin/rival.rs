@@ -1,28 +1,33 @@
 //! The same HTTP server and API as somedb-server, with the accounts kept in
-//! Postgres or Redis instead. Seats are not implemented here.
+//! Postgres, Redis or TigerBeetle instead. Seats are not implemented here.
 //!
 //! ```text
 //! rival <listen> <http workers> postgres       <socket dir> <connections>
 //! rival <listen> <http workers> postgres-batch <socket dir> <batchers>
 //! rival <listen> <http workers> redis          <socket>     <connections>
+//! rival <listen> <http workers> tigerbeetle    <address>    <clients>
 //! ```
 //!
 //! All of them give what somedb gives: a debit and the record of its
 //! idempotency key are stored together, and a repeated key gets the first
-//! answer, or is refused if the command differs.
+//! answer, or is refused if the command differs. One difference: TigerBeetle
+//! will not use the ID of a transfer it refused again, so a retry of a refused
+//! debit is refused too, even if the funds have since arrived.
 
 use std::collections::HashMap;
 use std::net::TcpListener;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use redis::aio::MultiplexedConnection;
-use somedb::app::{App, Command, Reply};
+use somedb::app::{App, Command, PER_MILLION, Reply, fee};
 use somedb::wire::hash128;
 use somedb::{Outcome, Program};
 use somedb_http::api::{Call, account, health, route, written};
 use somedb_http::http::{Config, Later, Mailbox, Request, Response, Server, Service};
+use tigerbeetle as tb;
 use tokio::runtime::Runtime;
+use tokio::sync::RwLock;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{NoTls, Statement};
@@ -60,6 +65,7 @@ enum Backend {
     Postgres(Arc<Postgres>),
     Batched(Arc<Postgres>, Vec<UnboundedSender<Debit>>),
     Redis(Arc<Redis>),
+    Tiger(Arc<Tiger>),
 }
 
 struct Rival {
@@ -84,15 +90,15 @@ impl Service for Rival {
         };
         match (&self.backend, call) {
             (Backend::Batched(_, batchers), Call::Write(key, command))
-                if signed(&command).is_some() =>
+                if taken(&command).is_some() =>
             {
-                let (account, amount) = signed(&command).expect("just checked");
+                let (account, take) = taken(&command).expect("just checked");
                 let debit = Debit {
                     job,
                     key: Uuid::from_u128(key),
                     hash: hash(&command),
                     account,
-                    amount,
+                    take,
                 };
                 let n = account as usize % batchers.len();
                 let _ = batchers[n].send(debit);
@@ -106,6 +112,11 @@ impl Service for Rival {
                 let redis = redis.clone();
                 self.runtime
                     .spawn(async move { job.answer(redis.call(call).await) });
+            }
+            (Backend::Tiger(tiger), call) => {
+                let tiger = tiger.clone();
+                self.runtime
+                    .spawn(async move { job.answer(tiger.call(call).await) });
             }
         }
         None
@@ -128,17 +139,37 @@ fn hash(command: &Command) -> Uuid {
     Uuid::from_u128(hash128(&bytes))
 }
 
-/// The account and the amount to take from it, negative for a credit.
-fn signed(command: &Command) -> Option<(i64, i64)> {
-    let (account, amount, sign) = match *command {
-        Command::Debit { account, amount } => (account, amount, 1),
-        Command::Credit { account, amount } => (account, amount, -1),
+/// What a command takes from an account.
+#[derive(Clone, Copy)]
+enum Take {
+    /// This much; negative for a credit.
+    Amount(i64),
+    /// This many millionths of the balance ([`fee`]).
+    Fee(i64),
+}
+
+/// The account a command takes from, and what. `None` for other commands, and
+/// for a fee at a rate the application refuses.
+fn taken(command: &Command) -> Option<(i64, Take)> {
+    let amount = |amount: u64| i64::try_from(amount).ok();
+    let (account, take) = match *command {
+        Command::Debit { account, amount: a } => (account, Take::Amount(amount(a)?)),
+        Command::Credit { account, amount: a } => (account, Take::Amount(-amount(a)?)),
+        Command::Fee {
+            account,
+            per_million,
+        } if (1..=PER_MILLION).contains(&per_million) => (account, Take::Fee(amount(per_million)?)),
         _ => return None,
     };
-    Some((
-        i64::try_from(account).ok()?,
-        i64::try_from(amount).ok()? * sign,
-    ))
+    Some((i64::try_from(account).ok()?, take))
+}
+
+/// The answer to a command that neither creates an account nor is [`taken`].
+fn untaken(command: &Command) -> Result<Outcome<Reply>, Error> {
+    match command {
+        Command::Fee { .. } => Ok(Outcome::Rejected(Reply::Invalid)),
+        _ => Err("not implemented".into()),
+    }
 }
 
 // ---- Postgres ---------------------------------------------------------------
@@ -157,6 +188,7 @@ const SCHEMA: &str = "
 struct Client {
     client: tokio_postgres::Client,
     debit: Statement,
+    fee: Statement,
     create: Statement,
     seen: Statement,
     seen_many: Statement,
@@ -178,6 +210,18 @@ impl Client {
                     "with d as (
                          update account set balance = balance - $4
                          where id = $3 and balance >= $4 returning balance
+                     )
+                     insert into request (id, hash, reply)
+                     select $1, $2, balance from d returning reply",
+                )
+                .await?,
+            // The share is worked out in two parts, so that it cannot overflow.
+            fee: client
+                .prepare(
+                    "with d as (
+                         update account set balance = balance - greatest(
+                             1, balance / 1000000 * $4 + balance % 1000000 * $4 / 1000000)
+                         where id = $3 and balance > 0 returning balance
                      )
                      insert into request (id, hash, reply)
                      select $1, $2, balance from d returning reply",
@@ -236,16 +280,20 @@ impl Client {
 
     /// One statement, so one transaction, when the key is new and the account
     /// has the funds.
-    async fn debit(
+    async fn take(
         &self,
         key: Uuid,
         hash: Uuid,
         account: i64,
-        amount: i64,
+        take: Take,
     ) -> Result<Outcome<Reply>, Error> {
+        let (statement, argument) = match take {
+            Take::Amount(amount) => (&self.debit, amount),
+            Take::Fee(rate) => (&self.fee, rate),
+        };
         let row = self
             .client
-            .query_opt(&self.debit, &[&key, &hash, &account, &amount])
+            .query_opt(statement, &[&key, &hash, &account, &argument])
             .await;
         match row {
             Ok(Some(row)) => return Ok(done(row.get(0))),
@@ -352,10 +400,10 @@ impl Postgres {
                 let (account, balance) = (i64::try_from(account)?, i64::try_from(balance)?);
                 client.create(key, hash, account, balance).await?
             }
-            _ => {
-                let (account, amount) = signed(&command).ok_or("not implemented")?;
-                client.debit(key, hash, account, amount).await?
-            }
+            _ => match taken(&command) {
+                Some((account, take)) => client.take(key, hash, account, take).await?,
+                None => untaken(&command)?,
+            },
         };
         Ok(Late::Written(outcome))
     }
@@ -368,7 +416,7 @@ struct Debit {
     key: Uuid,
     hash: Uuid,
     account: i64,
-    amount: i64,
+    take: Take,
 }
 
 /// Takes whatever arrived during the last transaction and puts it in the next,
@@ -393,7 +441,7 @@ async fn batcher(client: Client, mut inbox: UnboundedReceiver<Debit>) {
                 eprintln!("rival: batch: {e}");
                 let _ = client.client.batch_execute("rollback").await;
                 for d in &batch {
-                    let outcome = client.debit(d.key, d.hash, d.account, d.amount).await;
+                    let outcome = client.take(d.key, d.hash, d.account, d.take).await;
                     d.job.answer(outcome.map(Late::Written));
                 }
             }
@@ -429,16 +477,16 @@ async fn transact(client: &Client, batch: &[Debit]) -> Result<Vec<Outcome<Reply>
             outcomes.push(recorded(stored, d.hash, reply));
             continue;
         }
-        let left = match balances.get_mut(&d.account) {
-            Some(b) if *b >= d.amount && b.checked_sub(d.amount).is_some() => {
-                *b -= d.amount;
-                *b
-            }
-            b => {
-                outcomes.push(refused(b.copied()));
-                continue;
-            }
+        let balance = balances.get(&d.account).copied();
+        let left = balance.and_then(|b| match d.take {
+            Take::Amount(amount) => b.checked_sub(amount).filter(|_| b >= amount),
+            Take::Fee(rate) => (b > 0).then(|| b - fee(b as u64, rate as u64) as i64),
+        });
+        let Some(left) = left else {
+            outcomes.push(refused(balance));
+            continue;
         };
+        balances.insert(d.account, left);
         known.insert(d.key, (d.hash, left));
         new_keys.push(d.key);
         hashes.push(d.hash);
@@ -486,12 +534,32 @@ const CREATE: &str = "
     redis.call('SET', KEYS[2], ARGV[1] .. ' -1')
     return {0, -1}";
 
+/// KEYS: account, request. ARGV: command hash, millionths to take.
+const FEE: &str = "
+    local seen = redis.call('GET', KEYS[2])
+    if seen then
+        local hash, reply = string.match(seen, '^(%S+) (%S+)$')
+        if hash == ARGV[1] then return {0, tonumber(reply)} end
+        return {1, 0}
+    end
+    local balance = redis.call('GET', KEYS[1])
+    if not balance then return {2, 0} end
+    balance = tonumber(balance)
+    if balance <= 0 then return {3, balance} end
+    local rate = tonumber(ARGV[2])
+    local share = math.floor(balance / 1000000) * rate
+        + math.floor((balance % 1000000) * rate / 1000000)
+    local left = redis.call('DECRBY', KEYS[1], string.format('%.0f', math.max(share, 1)))
+    redis.call('SET', KEYS[2], ARGV[1] .. ' ' .. string.format('%.0f', left))
+    return {0, left}";
+
 struct Redis {
     /// Commands from all requests are pipelined on these.
     connections: Vec<MultiplexedConnection>,
     turn: AtomicUsize,
     debit: String,
     create: String,
+    fee: String,
 }
 
 impl Redis {
@@ -502,7 +570,7 @@ impl Redis {
             list.push(client.get_multiplexed_async_connection().await?);
         }
         let mut scripts = Vec::new();
-        for script in [DEBIT, CREATE] {
+        for script in [DEBIT, CREATE, FEE] {
             let sha: String = redis::cmd("SCRIPT")
                 .arg("LOAD")
                 .arg(script)
@@ -513,8 +581,9 @@ impl Redis {
         Ok(Redis {
             connections: list,
             turn: AtomicUsize::new(0),
-            create: scripts.pop().expect("two"),
-            debit: scripts.pop().expect("two"),
+            fee: scripts.pop().expect("three"),
+            create: scripts.pop().expect("three"),
+            debit: scripts.pop().expect("three"),
         })
     }
 
@@ -538,10 +607,11 @@ impl Redis {
                 i64::try_from(account)?,
                 i64::try_from(balance)?,
             ),
-            _ => {
-                let (account, amount) = signed(&command).ok_or("not implemented")?;
-                (&self.debit, account, amount)
-            }
+            _ => match taken(&command) {
+                Some((account, Take::Amount(amount))) => (&self.debit, account, amount),
+                Some((account, Take::Fee(rate))) => (&self.fee, account, rate),
+                None => return Ok(Late::Written(untaken(&command)?)),
+            },
         };
         let (status, reply): (i64, i64) = redis::cmd("EVALSHA")
             .arg(script)
@@ -559,6 +629,276 @@ impl Redis {
             3 => refused(Some(reply)),
             _ => Outcome::Rejected(Reply::Exists),
         }))
+    }
+}
+
+// ---- TigerBeetle --------------------------------------------------------------
+
+/// The account every balance comes from and goes back to. No account the load
+/// generator makes is numbered this high.
+const OPERATOR: u128 = 1 << 100;
+const LEDGER: u32 = 1;
+/// What a transfer is, as TigerBeetle's `code`.
+const FUNDING: u16 = 1;
+const MOVE: u16 = 2;
+const CHARGE: u16 = 3;
+
+/// An account's ID in TigerBeetle, which allows no 0.
+fn tiger_id(account: u64) -> u128 {
+    u128::from(account) + 1
+}
+
+/// Whether the ID was already used, for another transfer.
+fn differs(status: tb::CreateTransferStatus) -> bool {
+    use tb::CreateTransferStatus as S;
+    matches!(
+        status,
+        S::ExistsWithDifferentFlags
+            | S::ExistsWithDifferentPendingId
+            | S::ExistsWithDifferentTimeout
+            | S::ExistsWithDifferentDebitAccountId
+            | S::ExistsWithDifferentCreditAccountId
+            | S::ExistsWithDifferentAmount
+            | S::ExistsWithDifferentUserData128
+            | S::ExistsWithDifferentUserData64
+            | S::ExistsWithDifferentUserData32
+            | S::ExistsWithDifferentLedger
+            | S::ExistsWithDifferentCode
+    )
+}
+
+fn balance_reply(balance: u64) -> Outcome<Reply> {
+    Outcome::Done(Reply::Balance(balance))
+}
+
+/// An idempotency key is a transfer's ID, and the command's hash goes with it.
+/// A reply must give the balance the command left, which TigerBeetle records
+/// for each transfer of an account with `history`.
+struct Tiger {
+    /// Each has one request at a time on its way, and gathers what arrives
+    /// meanwhile into the next.
+    clients: Vec<tb::Client>,
+    turn: AtomicUsize,
+    /// One for each account: shared by transfers of a fixed amount, and held
+    /// alone by a fee, whose amount depends on the balance. This only works
+    /// while a single process writes.
+    locks: Mutex<HashMap<u64, Arc<RwLock<()>>>>,
+}
+
+impl Tiger {
+    async fn connect(address: &str, clients: usize) -> Result<Tiger, Error> {
+        let clients = (0..clients.max(1))
+            .map(|_| tb::Client::new(0, address))
+            .collect::<Result<Vec<_>, _>>()?;
+        let operator = tb::Account {
+            id: OPERATOR,
+            ledger: LEDGER,
+            code: 1,
+            ..Default::default()
+        };
+        let made = clients[0].create_accounts(&[operator]).await?;
+        match made.first().map(|r| r.status) {
+            Some(tb::CreateAccountStatus::Created | tb::CreateAccountStatus::Exists) => {}
+            _ => return Err(format!("the operator account: {made:?}").into()),
+        }
+        Ok(Tiger {
+            clients,
+            turn: AtomicUsize::new(0),
+            locks: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The next client, in turn.
+    fn client(&self) -> &tb::Client {
+        &self.clients[self.turn.fetch_add(1, Ordering::Relaxed) % self.clients.len()]
+    }
+
+    fn lock(&self, account: u64) -> Arc<RwLock<()>> {
+        let mut locks = self.locks.lock().expect("locks");
+        locks.entry(account).or_default().clone()
+    }
+
+    async fn balance(&self, account: u64) -> Result<Option<u64>, Error> {
+        let found = self.client().lookup_accounts(&[tiger_id(account)]).await?;
+        let balance = found
+            .first()
+            .map(|a| u64::try_from(a.credits_posted - a.debits_posted));
+        Ok(balance.transpose()?)
+    }
+
+    /// The balance just after the transfer made at `timestamp`.
+    async fn balance_at(&self, account: u64, timestamp: u64) -> Result<u64, Error> {
+        let filter = tb::AccountFilter {
+            account_id: tiger_id(account),
+            timestamp_min: timestamp,
+            timestamp_max: timestamp,
+            // With a limit this small the client sends many of these at once.
+            limit: 1,
+            flags: tb::AccountFilterFlags::Debits | tb::AccountFilterFlags::Credits,
+            ..Default::default()
+        };
+        let found = self.client().get_account_balances(filter).await?;
+        let then = found.first().ok_or("no balance was recorded")?;
+        Ok(u64::try_from(then.credits_posted - then.debits_posted)?)
+    }
+
+    async fn transfer(&self, transfer: tb::Transfer) -> Result<tb::CreateTransferResult, Error> {
+        let made = self.client().create_transfers(&[transfer]).await?;
+        Ok(*made.first().ok_or("a transfer without a result")?)
+    }
+
+    /// The account, then its opening balance. A retry does whichever is left.
+    async fn create(&self, key: u128, account: u64, balance: u64) -> Result<Outcome<Reply>, Error> {
+        use tb::{CreateAccountStatus as A, CreateTransferStatus as S};
+        let lock = self.lock(account);
+        let _shared = lock.read().await;
+        let new = tb::Account {
+            id: tiger_id(account),
+            ledger: LEDGER,
+            code: 1,
+            flags: tb::AccountFlags::DebitsMustNotExceedCredits | tb::AccountFlags::History,
+            user_data_128: key,
+            ..Default::default()
+        };
+        let made = self.client().create_accounts(&[new]).await?;
+        match made.first().map(|r| r.status) {
+            Some(A::Created | A::Exists) => {}
+            Some(A::ExistsWithDifferentUserData128) => {
+                return Ok(Outcome::Rejected(Reply::Exists));
+            }
+            _ => return Err(format!("creating an account: {made:?}").into()),
+        }
+        let funding = tb::Transfer {
+            // No UUIDv7 is this small.
+            id: tiger_id(account),
+            debit_account_id: OPERATOR,
+            credit_account_id: tiger_id(account),
+            amount: balance.into(),
+            user_data_128: key,
+            ledger: LEDGER,
+            code: FUNDING,
+            ..Default::default()
+        };
+        match self.transfer(funding).await?.status {
+            S::Created | S::Exists => Ok(Outcome::Done(Reply::Ok)),
+            status if differs(status) => Ok(Outcome::IdConflict),
+            other => Err(format!("funding an account: {other:?}").into()),
+        }
+    }
+
+    /// A debit, or a credit if `amount` is negative: two requests, the second
+    /// for the balance.
+    async fn debit(
+        &self,
+        key: u128,
+        hash: u128,
+        account: u64,
+        amount: i64,
+    ) -> Result<Outcome<Reply>, Error> {
+        use tb::CreateTransferStatus as S;
+        let (from, to) = if amount >= 0 {
+            (tiger_id(account), OPERATOR)
+        } else {
+            (OPERATOR, tiger_id(account))
+        };
+        let transfer = tb::Transfer {
+            id: key,
+            debit_account_id: from,
+            credit_account_id: to,
+            amount: amount.unsigned_abs().into(),
+            user_data_128: hash,
+            ledger: LEDGER,
+            code: MOVE,
+            ..Default::default()
+        };
+        let lock = self.lock(account);
+        let shared = lock.read().await;
+        let result = self.transfer(transfer).await?;
+        drop(shared);
+        Ok(match result.status {
+            S::Created | S::Exists => {
+                balance_reply(self.balance_at(account, result.timestamp).await?)
+            }
+            S::DebitAccountNotFound | S::CreditAccountNotFound => refused(None),
+            S::ExceedsCredits | S::IdAlreadyFailed => {
+                refused(self.balance(account).await?.map(|b| b as i64))
+            }
+            status if differs(status) => Outcome::IdConflict,
+            other => return Err(format!("a transfer: {other:?}").into()),
+        })
+    }
+
+    /// TigerBeetle does no arithmetic on balances, so: look for the key, read
+    /// the balance, then take the share. Three requests, with the account held
+    /// throughout.
+    async fn charge(
+        &self,
+        key: u128,
+        hash: u128,
+        account: u64,
+        rate: u64,
+    ) -> Result<Outcome<Reply>, Error> {
+        use tb::CreateTransferStatus as S;
+        let lock = self.lock(account);
+        let _alone = lock.write().await;
+        let before = self.client().lookup_transfers(&[key]).await?;
+        if let Some(before) = before.first() {
+            if before.user_data_128 != hash {
+                return Ok(Outcome::IdConflict);
+            }
+            let balance = self.balance_at(account, before.timestamp).await?;
+            return Ok(balance_reply(balance));
+        }
+        let Some(balance) = self.balance(account).await? else {
+            return Ok(refused(None));
+        };
+        if balance == 0 {
+            return Ok(refused(Some(0)));
+        }
+        let amount = fee(balance, rate);
+        let transfer = tb::Transfer {
+            id: key,
+            debit_account_id: tiger_id(account),
+            credit_account_id: OPERATOR,
+            amount: amount.into(),
+            user_data_128: hash,
+            ledger: LEDGER,
+            code: CHARGE,
+            ..Default::default()
+        };
+        let result = self.transfer(transfer).await?;
+        Ok(match result.status {
+            S::Created => balance_reply(balance - amount),
+            // The ID of a transfer refused earlier.
+            S::IdAlreadyFailed => refused(Some(balance as i64)),
+            // The same key, used just now for another account.
+            status if differs(status) => Outcome::IdConflict,
+            other => return Err(format!("a fee: {other:?}").into()),
+        })
+    }
+
+    async fn call(&self, call: Call) -> Result<Late, Error> {
+        let (key, command) = match call {
+            Call::Write(key, command) => (key, command),
+            Call::Account(id) => return Ok(Late::Account(self.balance(id).await?)),
+            _ => return Err("not implemented".into()),
+        };
+        let hash = hash(&command).as_u128();
+        let outcome = match command {
+            Command::CreateAccount { account, balance } => {
+                self.create(key, account, balance).await?
+            }
+            _ => match taken(&command) {
+                Some((account, Take::Amount(amount))) => {
+                    self.debit(key, hash, account as u64, amount).await?
+                }
+                Some((account, Take::Fee(rate))) => {
+                    self.charge(key, hash, account as u64, rate as u64).await?
+                }
+                None => untaken(&command)?,
+            },
+        };
+        Ok(Late::Written(outcome))
     }
 }
 
@@ -592,6 +932,7 @@ fn main() -> Result<(), Error> {
                 Backend::Batched(Arc::new(pg), batchers)
             }
             "redis" => Backend::Redis(Arc::new(Redis::connect(socket, connections).await?)),
+            "tigerbeetle" => Backend::Tiger(Arc::new(Tiger::connect(socket, connections).await?)),
             other => return Err(format!("unknown backend {other}").into()),
         })
     })?;

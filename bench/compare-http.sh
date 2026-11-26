@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# The same HTTP API on somedb, Postgres and Redis, one at a time.
+# The same HTTP API on somedb, Postgres, Redis and TigerBeetle, one at a time.
 #
 #   bench/compare-http.sh [repetitions] [seconds per measurement]
 #
 # SOMEDB_LOG_MB sets somedb's log size (64), and RETRY_WINDOW_S how long it
 # keeps request IDs (600; 0 for ever).
-# SYSTEMS picks what runs ("somedb postgres postgres-batch redis"), LOADS what
-# is measured ("scenario:connections:rate ..."), OUT where raw results go.
-# PG_CONNECTIONS, PG_BATCHERS and REDIS_CONNECTIONS tune the rivals. Their
-# defaults come from a sweep (1 to 64, 1 to 4 and 1 to 4); none was best at
-# every load.
+# SYSTEMS picks what runs ("somedb postgres postgres-batch redis tigerbeetle"),
+# LOADS what is measured ("scenario:connections:rate ..."), OUT where raw
+# results go.
+# PG_CONNECTIONS, PG_BATCHERS, REDIS_CONNECTIONS and TB_CLIENTS tune the
+# rivals. Their defaults come from sweeps (1 to 64, 1 to 4, 1 to 4 and 1 to 32);
+# none was best at every load.
 #
 # The server, and its database if that is another process, share CPUs 0 and 1
 # (set inside the container: some Docker hosts ignore --cpuset-cpus).
+# TigerBeetle is the exception: it speaks only TCP, which rootless Docker keeps
+# to itself, so its binary is copied out of its image and run directly.
 # The load generator has CPUs 2 and 3. Needs cargo, Docker and 4 CPUs.
 set -euo pipefail
 
@@ -21,13 +24,15 @@ SECONDS_EACH=${2:-5}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DATA="$ROOT/data"
 OUT=${OUT:-"$ROOT/bench/results/$(date +%F)-http-raw.txt"}
-SYSTEMS=${SYSTEMS:-"somedb postgres postgres-batch redis"}
+SYSTEMS=${SYSTEMS:-"somedb postgres postgres-batch redis tigerbeetle"}
 LOADS=${LOADS:-"health:64:0 read:64:0 read:256:0 mixed:64:0 mixed:256:0
     spread:1:0 spread:64:0 spread:256:0 spread:1000:0 spread:256:10000
-    hot:1:0 hot:64:0 hot:256:0 hot:1000:0 hot:256:1000 hot:256:10000"}
+    hot:1:0 hot:64:0 hot:256:0 hot:1000:0 hot:256:1000 hot:256:10000
+    fee:256:0 fee-hot:256:0 fee:256:10000"}
 PG_CONNECTIONS=${PG_CONNECTIONS:-16}
 PG_BATCHERS=${PG_BATCHERS:-2}
 REDIS_CONNECTIONS=${REDIS_CONNECTIONS:-2}
+TB_CLIENTS=${TB_CLIENTS:-1}
 ACCOUNTS=10000
 # somedb's log size. A snapshot is made each time a log fills.
 SOMEDB_LOG_MB=${SOMEDB_LOG_MB:-64}
@@ -35,7 +40,11 @@ RETRY_WINDOW_S=${RETRY_WINDOW_S:-600}
 ADDRESS=127.0.0.1:18080
 PG=somedb-bench-pg-$$
 REDIS=somedb-bench-redis-$$
+# Must be the version of the client in bench/rivals/Cargo.toml.
+TB_IMAGE=ghcr.io/tigerbeetle/tigerbeetle:0.17.9
+TB_ADDRESS=127.0.0.1:3010
 SERVER=
+TB_SERVER=
 
 stop_server() {
     if [ -n "$SERVER" ]; then
@@ -43,12 +52,17 @@ stop_server() {
         wait "$SERVER" 2>/dev/null || true
         SERVER=
     fi
+    if [ -n "$TB_SERVER" ]; then
+        kill "$TB_SERVER" 2>/dev/null || true
+        wait "$TB_SERVER" 2>/dev/null || true
+        TB_SERVER=
+    fi
 }
 
 cleanup() {
     stop_server
     docker rm -f "$PG" "$REDIS" >/dev/null 2>&1 || true
-    rm -rf "$DATA/http-$$"
+    rm -rf "$DATA/http-$$" "$DATA/tb-$$"
     if [ -d "$DATA" ]; then
         # The containers' files belong to other users.
         docker run --rm --network none -v "$DATA":/data busybox \
@@ -60,7 +74,8 @@ trap 'exit 130' INT TERM
 
 ulimit -n 65536
 mkdir -p "$DATA" "$(dirname "$OUT")"
-cargo build --release --manifest-path "$ROOT/Cargo.toml" --workspace
+# From the root, where .cargo/config.toml says how to build SQLite.
+(cd "$ROOT" && cargo build --release --workspace)
 BIN=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps |
     python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release
 
@@ -69,7 +84,7 @@ BIN=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps |
     echo "# $(uname -sr), $(nproc) vCPUs, $(lscpu | sed -n 's/^Model name: *//p')"
     echo "# $(findmnt -no FSTYPE,OPTIONS -T "$DATA")"
     echo "# $(cargo --version)"
-    echo "# PG_CONNECTIONS=$PG_CONNECTIONS PG_BATCHERS=$PG_BATCHERS REDIS_CONNECTIONS=$REDIS_CONNECTIONS SOMEDB_LOG_MB=$SOMEDB_LOG_MB RETRY_WINDOW_S=$RETRY_WINDOW_S"
+    echo "# PG_CONNECTIONS=$PG_CONNECTIONS PG_BATCHERS=$PG_BATCHERS REDIS_CONNECTIONS=$REDIS_CONNECTIONS TB_CLIENTS=$TB_CLIENTS SOMEDB_LOG_MB=$SOMEDB_LOG_MB RETRY_WINDOW_S=$RETRY_WINDOW_S"
 } >"$OUT"
 
 start_postgres() {
@@ -101,6 +116,35 @@ start_redis() {
     echo "# redis $($get info server | tr -d '\r' | sed -n 's/^redis_version://p')" \
         "appendonly=$($get config get appendonly | tail -1) appendfsync=$($get config get appendfsync | tail -1)" \
         "io-threads=$($get config get io-threads | tail -1)" >>"$OUT"
+}
+
+start_tigerbeetle() {
+    local dir=$DATA/tb-$$ file=$DATA/tb-$$/0_0.tigerbeetle copy
+    mkdir -p "$dir"
+    copy=$(docker create "$TB_IMAGE")
+    docker cp "$copy":/tigerbeetle "$dir/tigerbeetle"
+    docker rm "$copy" >/dev/null
+    "$dir/tigerbeetle" format --cluster=0 --replica=0 --replica-count=1 "$file" 2>"$dir/log" ||
+        { cat "$dir/log" >&2; exit 1; }
+    taskset -c 0,1 "$dir/tigerbeetle" start --addresses="$TB_ADDRESS" "$file" 2>>"$dir/log" &
+    TB_SERVER=$!
+    for _ in $(seq 300); do
+        grep -q 'listening on' "$dir/log" && break
+        sleep 0.1
+    done
+    if ! grep -q 'listening on' "$dir/log" || ! kill -0 "$TB_SERVER" 2>/dev/null; then
+        cat "$dir/log" >&2
+        exit 1
+    fi
+    local got
+    got=$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "/proc/$TB_SERVER/status")
+    if [ "$got" != 0-1 ]; then
+        echo "tigerbeetle may use CPUs $got" >&2
+        exit 1
+    fi
+    echo "# $("$dir/tigerbeetle" version | head -1), one replica, default cache, run directly;" \
+        "$(grep -o 'Allocated [0-9]*MiB during replica init' "$dir/log" || true);" \
+        "net.core.rmem_max=$(cat /proc/sys/net/core/rmem_max)" >>"$OUT"
 }
 
 pinned() { # pinned <container>: fails unless it really is confined
@@ -136,6 +180,10 @@ measure() { # measure <system>
         start_redis
         taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 redis "$DATA/sock-$$/redis.sock" "$REDIS_CONNECTIONS" &
         ;;
+    tigerbeetle)
+        start_tigerbeetle
+        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 tigerbeetle "$TB_ADDRESS" "$TB_CLIENTS" &
+        ;;
     *)
         echo "unknown system: $system" >&2
         exit 2
@@ -166,6 +214,8 @@ measure() { # measure <system>
     done
     cleanup
 }
+
+docker image inspect "$TB_IMAGE" >/dev/null 2>&1 || docker pull -q "$TB_IMAGE" >/dev/null
 
 for rep in $(seq "$REPS"); do
     echo "# repetition $rep, load before: $(cut -d' ' -f1-3 /proc/loadavg)" | tee -a "$OUT"

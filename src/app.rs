@@ -12,6 +12,15 @@ pub const SEATS_PER_BUYER: usize = 4;
 pub const SEATS_PER_COMMAND: u64 = 1_000_000;
 /// Seats in all.
 pub const MAX_SEATS: u64 = 10_000_000;
+/// The whole of a balance, in the millionths a fee is given in.
+pub const PER_MILLION: u64 = 1_000_000;
+
+/// What a fee takes from a balance above 0: `per_million` millionths of it,
+/// rounded down, but at least 1 and never more than there is.
+pub fn fee(balance: u64, per_million: u64) -> u64 {
+    let share = u128::from(balance) * u128::from(per_million) / u128::from(PER_MILLION);
+    u64::try_from(share).unwrap_or(u64::MAX).max(1).min(balance)
+}
 
 pub struct App;
 
@@ -88,13 +97,39 @@ impl State {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    CreateSeats { count: u64 },
-    CreateAccount { account: u64, balance: u64 },
-    Reserve { seat: u64, buyer: u64, hold_ms: u64 },
-    Confirm { seat: u64, buyer: u64 },
-    Cancel { seat: u64, buyer: u64 },
-    Debit { account: u64, amount: u64 },
-    Credit { account: u64, amount: u64 },
+    CreateSeats {
+        count: u64,
+    },
+    CreateAccount {
+        account: u64,
+        balance: u64,
+    },
+    Reserve {
+        seat: u64,
+        buyer: u64,
+        hold_ms: u64,
+    },
+    Confirm {
+        seat: u64,
+        buyer: u64,
+    },
+    Cancel {
+        seat: u64,
+        buyer: u64,
+    },
+    Debit {
+        account: u64,
+        amount: u64,
+    },
+    Credit {
+        account: u64,
+        amount: u64,
+    },
+    /// Takes a share of whatever the balance is ([`fee`]).
+    Fee {
+        account: u64,
+        per_million: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +264,34 @@ impl Program for App {
                     Reply::Balance(balance),
                 )
             }
+            Command::Fee {
+                account,
+                per_million,
+            } => {
+                if per_million == 0 || per_million > PER_MILLION {
+                    return Reject(Reply::Invalid);
+                }
+                let Some(&old) = state.accounts.get(&account) else {
+                    return Reject(Reply::NoSuchAccount);
+                };
+                if old.balance == 0 {
+                    return Reject(Reply::Insufficient { balance: 0 });
+                }
+                let amount = fee(old.balance, per_million);
+                let balance = old.balance - amount;
+                let Some(debited) = old.debited.checked_add(amount) else {
+                    return Reject(Reply::Invalid);
+                };
+                let now = Account {
+                    balance,
+                    debited,
+                    ..old
+                };
+                Accept(
+                    vec![Change::Account { account, now }],
+                    Reply::Balance(balance),
+                )
+            }
             Command::Credit { account, amount } => {
                 let Some(&old) = state.accounts.get(&account) else {
                     return Reject(Reply::NoSuchAccount);
@@ -286,6 +349,10 @@ impl Program for App {
             Command::Cancel { seat, buyer } => (5, &[seat, buyer]),
             Command::Debit { account, amount } => (6, &[account, amount]),
             Command::Credit { account, amount } => (7, &[account, amount]),
+            Command::Fee {
+                account,
+                per_million,
+            } => (8, &[account, per_million]),
         };
         put_tagged(out, tag, fields);
     }

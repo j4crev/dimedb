@@ -171,6 +171,20 @@ fn invariants(before: &State, after: &State, command: &Command, now_ms: u64) -> 
                 want = want.checked_sub(*amount).ok_or("overspent")?;
             }
             Command::Credit { account, amount } if account == id => want += amount,
+            Command::Fee {
+                account,
+                per_million,
+            } if account == id => {
+                check!(
+                    (1..=1_000_000).contains(per_million),
+                    "a fee at {per_million} millionths was accepted"
+                );
+                check!(want > 0, "a fee was taken from an empty account");
+                // Worked out here, not by the application.
+                let share = u128::from(want) * u128::from(*per_million) / 1_000_000;
+                let taken = u64::try_from(share).map_err(|e| e.to_string())?.max(1);
+                want = want.checked_sub(taken).ok_or("a fee overspent")?;
+            }
             _ => {}
         }
         check!(account.balance == want, "account {id} does not add up");
@@ -238,9 +252,14 @@ impl Sim {
             },
             38..=45 => Command::Confirm { seat, buyer },
             46..=55 => Command::Cancel { seat, buyer },
-            56..=79 => Command::Debit {
+            56..=73 => Command::Debit {
                 account,
                 amount: rng.below(50),
+            },
+            // Some at rates the application refuses.
+            74..=79 => Command::Fee {
+                account,
+                per_million: [0, 1, 1000, 500_000, 1_000_000, 2_000_000][rng.below(6) as usize],
             },
             _ => Command::Credit {
                 account,

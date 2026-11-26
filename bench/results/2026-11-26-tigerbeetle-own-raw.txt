@@ -1,0 +1,7 @@
+# 2026-11-26T15:57:33+00:00 TigerBeetle version 0.17.9+cc1c06a: tigerbeetle benchmark --query-count=0, server on CPUs 0,1, client on 2,3
+RESULT system=tigerbeetle-own rep=1 batch=8189 transfers=2000000 ops_s=446370 batch_p50_ms=11 batch_p99_ms=38
+RESULT system=tigerbeetle-own rep=1 batch=128 transfers=200000 ops_s=85659 batch_p50_ms=0 batch_p99_ms=25
+RESULT system=tigerbeetle-own rep=2 batch=8189 transfers=2000000 ops_s=457331 batch_p50_ms=12 batch_p99_ms=35
+RESULT system=tigerbeetle-own rep=2 batch=128 transfers=200000 ops_s=73613 batch_p50_ms=0 batch_p99_ms=31
+RESULT system=tigerbeetle-own rep=3 batch=8189 transfers=2000000 ops_s=441517 batch_p50_ms=12 batch_p99_ms=38
+RESULT system=tigerbeetle-own rep=3 batch=128 transfers=200000 ops_s=87339 batch_p50_ms=0 batch_p99_ms=26

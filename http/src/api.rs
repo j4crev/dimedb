@@ -6,6 +6,7 @@
 //! POST /accounts               {"id": 7, "balance": 100}
 //! POST /accounts/{id}/debit    {"amount": 30}
 //! POST /accounts/{id}/credit   {"amount": 30}
+//! POST /accounts/{id}/fee      {"per_million": 2500}
 //! GET  /seats/{id}
 //! POST /seats                  {"count": 500}
 //! POST /seats/{id}/hold        {"buyer": 1, "hold_ms": 600000}
@@ -71,6 +72,12 @@ struct NewAccount {
 #[serde(deny_unknown_fields)]
 struct Amount {
     amount: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rate {
+    per_million: u64,
 }
 
 #[derive(Deserialize)]
@@ -160,6 +167,15 @@ pub fn route(request: &Request<'_>) -> Result<Call, Response> {
                 Command::Debit { account, amount }
             } else {
                 Command::Credit { account, amount }
+            }
+        }
+        ("accounts", Some(id), Some("fee")) => {
+            let account = number(id)?;
+            allow("POST")?;
+            let Rate { per_million } = body(request)?;
+            Command::Fee {
+                account,
+                per_million,
             }
         }
         ("seats", None, None) => {

@@ -201,6 +201,44 @@ fn accounts() {
 }
 
 #[test]
+fn fees() {
+    let server = server();
+    let mut c = Client::new(server.address());
+    let new = "{\"id\":7,\"balance\":1000000}";
+    assert_eq!(c.post("/accounts", 1, new).0, 200);
+    let tenth = "{\"per_million\":100000}";
+    assert_eq!(c.post("/accounts/7/fee", 2, tenth), ok(900_000));
+    assert_eq!(
+        c.post("/accounts/7/debit", 3, "{\"amount\":1}"),
+        ok(899_999)
+    );
+    // The first answer, though the fee would now be another.
+    assert_eq!(c.post("/accounts/7/fee", 2, tenth), ok(900_000));
+    assert_eq!(c.get("/accounts/7"), ok(899_999));
+    let other = "{\"per_million\":100001}";
+    let reused = error(422, "idempotency_key_reused");
+    assert_eq!(c.post("/accounts/7/fee", 2, other), reused);
+    // Less than 1 is taken as 1.
+    let least = "{\"per_million\":1}";
+    assert_eq!(c.post("/accounts/7/fee", 4, least), ok(899_998));
+    for (n, rate) in [(5, 0), (6, 1_000_001)] {
+        let body = format!("{{\"per_million\":{rate}}}");
+        let invalid = error(422, "invalid");
+        assert_eq!(c.post("/accounts/7/fee", n, &body), invalid);
+    }
+    let missing = error(404, "no_such_account");
+    assert_eq!(c.post("/accounts/8/fee", 7, tenth), missing);
+    let all = "{\"per_million\":1000000}";
+    assert_eq!(c.post("/accounts/7/fee", 8, all), ok(0));
+    assert_eq!(
+        c.post("/accounts/7/fee", 9, all),
+        (409, "{\"error\":\"insufficient\",\"balance\":0}".into())
+    );
+    let bad = error(400, "bad_body");
+    assert_eq!(c.post("/accounts/7/fee", 10, "{\"amount\":1}"), bad);
+}
+
+#[test]
 fn requests_can_be_looked_up() {
     let server = server();
     let mut c = Client::new(server.address());

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Runs somedb, Postgres and Redis on the same disk, one at a time.
+# Runs somedb, SQLite, Postgres and Redis on the same disk, one at a time.
+# somedb and SQLite run inside the benchmark's own process.
 #
 #   bench/compare.sh [repetitions] [seconds per measurement]
 #
-# SYSTEMS="somedb postgres redis" picks what runs; OUT=file picks where the raw
-# results go.
+# SYSTEMS="somedb sqlite postgres redis" picks what runs; OUT=file picks where
+# the raw results go.
 #
 # Needs cargo and Docker. Postgres and Redis run in throwaway containers with
 # no network; only the containers and data this script created are removed.
@@ -15,7 +16,7 @@ SECONDS_EACH=${2:-5}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DATA="$ROOT/data"
 OUT=${OUT:-"$ROOT/bench/results/$(date +%F)-raw.txt"}
-SYSTEMS=${SYSTEMS:-"somedb postgres redis"}
+SYSTEMS=${SYSTEMS:-"somedb sqlite postgres redis"}
 PG=somedb-bench-pg-$$
 REDIS=somedb-bench-redis-$$
 PG_IMAGE=postgres:18
@@ -24,7 +25,7 @@ START=1000000000000
 
 cleanup() {
     docker rm -f "$PG" "$REDIS" >/dev/null 2>&1 || true
-    rm -rf "$DATA/somedb-$$" "$DATA/flush-probe"
+    rm -rf "$DATA/somedb-$$" "$DATA/sqlite-$$" "$DATA/flush-probe"
     if [ -d "$DATA" ]; then
         # The containers' files belong to other users.
         docker run --rm --network none -v "$DATA":/data busybox \
@@ -35,9 +36,11 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 mkdir -p "$DATA" "$(dirname "$OUT")"
-cargo build --release --manifest-path "$ROOT/Cargo.toml" --bin bench
-BENCH=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps |
-    python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/bench
+# From the root, where .cargo/config.toml says how to build SQLite.
+(cd "$ROOT" && cargo build --release --workspace)
+BIN=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps |
+    python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release
+BENCH=$BIN/bench
 docker pull -q "$PG_IMAGE" >/dev/null
 docker pull -q "$REDIS_IMAGE" >/dev/null
 
@@ -199,6 +202,10 @@ for rep in $(seq "$REPS"); do
         somedb)
             "$BENCH" run "$DATA/somedb-$$" "$SECONDS_EACH" | tee -a "$OUT"
             rmdir "$DATA/somedb-$$"
+            ;;
+        sqlite)
+            "$BIN/sqlite" run "$DATA/sqlite-$$" "$SECONDS_EACH" | tee -a "$OUT"
+            rm -rf "$DATA/sqlite-$$"
             ;;
         postgres) postgres ;;
         redis) redis_ ;;

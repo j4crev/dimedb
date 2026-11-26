@@ -88,4 +88,53 @@ if WINDOW:
     new = (422, '{"error":"idempotency_key_from_future"}')
     expect(ask("POST", path + "/credit", '{"amount":1}', key(age=-3600)), new)
 expect(ask("GET", path), balance(0))
+
+
+# A fee: a share of whatever the balance is, rounded down, but at least 1.
+def after(b, per_million):
+    return b - max(1, b * per_million // 1_000_000)
+
+
+def rate(per_million):
+    return f'{{"per_million":{per_million}}}'
+
+
+expect(ask("POST", path + "/fee", rate(1), key()), (409, '{"error":"insufficient","balance":0}'))
+other = f"/accounts/{ACCOUNT + 1}"
+expect(ask("POST", "/accounts", f'{{"id":{ACCOUNT + 1},"balance":1000000}}', key()), (200, '{"ok":true}'))
+charge = key()
+expect(ask("POST", other + "/fee", rate(100_000), charge), balance(900_000))
+expect(ask("POST", other + "/debit", '{"amount":1}', key()), balance(899_999))
+# Retried when the fee would be another: still the first answer.
+expect(ask("POST", other + "/fee", rate(100_000), charge), balance(900_000))
+reused = (422, '{"error":"idempotency_key_reused"}')
+expect(ask("POST", other + "/fee", rate(100_001), charge), reused)
+expect(ask("POST", other + "/debit", '{"amount":100000}', charge), reused)
+used = key()
+expect(ask("POST", other + "/debit", '{"amount":1}', used), balance(899_998))
+expect(ask("POST", other + "/fee", rate(1), used), reused)
+left = 899_998
+for per_million in (1, 333_333, 999_999):
+    left = after(left, per_million)
+    expect(ask("POST", other + "/fee", rate(per_million), key()), balance(left))
+for per_million in (0, 1_000_001):
+    expect(ask("POST", other + "/fee", rate(per_million), key()), (422, '{"error":"invalid"}'))
+missing = f"/accounts/{ACCOUNT + 3}/fee"
+expect(ask("POST", missing, rate(1), key()), (404, '{"error":"no_such_account"}'))
+expect(ask("POST", other + "/fee", rate(1_000_000), key()), balance(0))
+expect(ask("GET", other), balance(0))
+
+# Fees all at once. Each depends on the balance the one before it left, so one
+# worked out from an old balance would show.
+busy = f"/accounts/{ACCOUNT + 2}"
+left = 10_000_000_000_000
+expect(ask("POST", "/accounts", f'{{"id":{ACCOUNT + 2},"balance":{left}}}', key()), (200, '{"ok":true}'))
+want = []
+for _ in range(200):
+    left = after(left, 100_000)
+    want.append(balance(left))
+with ThreadPoolExecutor(32) as pool:
+    got = list(pool.map(lambda k: ask("POST", busy + "/fee", rate(100_000), k), [key() for _ in range(200)]))
+expect(sorted(got), sorted(want))
+expect(ask("GET", busy), balance(left))
 print(f"{ADDRESS}: keeps its promises")

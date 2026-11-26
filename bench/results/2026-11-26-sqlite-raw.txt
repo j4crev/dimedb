@@ -1,0 +1,94 @@
+# 2026-11-26T15:30:59+00:00 reps=3 seconds=5
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# repetition 1, load before: 0.47 1.70 1.45
+RESULT system=disk scenario=flush4k p50_us=160 p99_us=272
+RESULT system=somedb scenario=hot mode=group outstanding=1 ops_s=4927 p50_us=196 p99_us=310 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=16 ops_s=43922 p50_us=355 p99_us=533 batch=8.0 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=64 ops_s=175241 p50_us=355 p99_us=541 batch=32.0 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=256 ops_s=619947 p50_us=386 p99_us=773 batch=125.5 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=1000 ops_s=1138113 p50_us=714 p99_us=2371 batch=261.8 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=10000 ops_s=1057329 p50_us=8461 p99_us=17709 batch=242.2 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=1 ops_s=4686 p50_us=206 p99_us=321 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=16 ops_s=5505 p50_us=2858 p99_us=3884 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=64 ops_s=5468 p50_us=11489 p99_us=16090 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=256 ops_s=5418 p50_us=47096 p99_us=62058 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=1000 ops_s=5674 p50_us=175379 p99_us=195894 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=10000 ops_s=4857 p50_us=1754684 p99_us=1800352 batch=1.0 verified=yes
+RESULT system=somedb scenario=rush outstanding=10000 total_ms=3.0 winners=500 p50_us=1556 p99_us=2277 verified=yes
+RESULT system=somedb scenario=rush outstanding=250 total_ms=10.9 winners=500 p50_us=233 p99_us=551 verified=yes
+RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=396 read_p99_block_ns=698 writes_s=547136
+# sqlite 3.54.1 journal_mode=wal synchronous=FULL
+RESULT system=sqlite scenario=hot mode=each outstanding=1 ops_s=4256 p50_us=227 p99_us=364 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=each outstanding=16 ops_s=4433 p50_us=217 p99_us=375 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=each outstanding=64 ops_s=4667 p50_us=205 p99_us=369 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=each outstanding=256 ops_s=4364 p50_us=217 p99_us=1230493 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=1 ops_s=3912 p50_us=245 p99_us=410 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=16 ops_s=31413 p50_us=512 p99_us=824 batch=9.0 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=64 ops_s=87263 p50_us=699 p99_us=2156 batch=33.1 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=256 ops_s=171516 p50_us=1406 p99_us=4231 batch=128.5 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=1000 ops_s=234019 p50_us=4340 p99_us=9816 batch=550.9 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=10000 ops_s=250000 p50_us=38147 p99_us=54088 batch=1000.0 verified=yes
+RESULT system=sqlite scenario=rush outstanding=10000 total_ms=26.4 winners=500 p50_us=18009 p99_us=25919 verified=yes
+RESULT system=sqlite scenario=rush outstanding=250 total_ms=37.2 winners=500 p50_us=526 p99_us=2749 verified=yes
+# repetition 2, load before: 1.18 1.55 1.44
+RESULT system=disk scenario=flush4k p50_us=167 p99_us=252
+RESULT system=somedb scenario=hot mode=group outstanding=1 ops_s=4557 p50_us=212 p99_us=354 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=16 ops_s=42155 p50_us=371 p99_us=560 batch=8.0 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=64 ops_s=172788 p50_us=358 p99_us=614 batch=32.0 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=256 ops_s=628299 p50_us=379 p99_us=872 batch=124.7 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=1000 ops_s=1003779 p50_us=817 p99_us=3057 batch=261.8 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=10000 ops_s=1014130 p50_us=8821 p99_us=19617 batch=252.1 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=1 ops_s=4522 p50_us=215 p99_us=338 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=16 ops_s=5324 p50_us=2962 p99_us=4094 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=64 ops_s=5171 p50_us=12205 p99_us=15617 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=256 ops_s=5509 p50_us=45930 p99_us=55073 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=1000 ops_s=5546 p50_us=177077 p99_us=209090 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=10000 ops_s=4179 p50_us=1901337 p99_us=2079852 batch=1.0 verified=yes
+RESULT system=somedb scenario=rush outstanding=10000 total_ms=2.8 winners=500 p50_us=1374 p99_us=2000 verified=yes
+RESULT system=somedb scenario=rush outstanding=250 total_ms=6.7 winners=500 p50_us=80 p99_us=611 verified=yes
+RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=297 read_p99_block_ns=562 writes_s=578253
+# sqlite 3.54.1 journal_mode=wal synchronous=FULL
+RESULT system=sqlite scenario=hot mode=each outstanding=1 ops_s=4459 p50_us=217 p99_us=337 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=each outstanding=16 ops_s=4242 p50_us=225 p99_us=415 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=each outstanding=64 ops_s=4127 p50_us=231 p99_us=476 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=each outstanding=256 ops_s=4236 p50_us=225 p99_us=104296 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=1 ops_s=3774 p50_us=257 p99_us=426 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=16 ops_s=29740 p50_us=531 p99_us=1055 batch=9.0 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=64 ops_s=82881 p50_us=732 p99_us=2181 batch=33.3 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=256 ops_s=165877 p50_us=1459 p99_us=4279 batch=128.2 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=1000 ops_s=234629 p50_us=4254 p99_us=9808 batch=551.3 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=10000 ops_s=248000 p50_us=39214 p99_us=58127 batch=1000.0 verified=yes
+RESULT system=sqlite scenario=rush outstanding=10000 total_ms=26.0 winners=500 p50_us=17157 p99_us=25512 verified=yes
+RESULT system=sqlite scenario=rush outstanding=250 total_ms=34.3 winners=500 p50_us=503 p99_us=2187 verified=yes
+# repetition 3, load before: 1.02 1.36 1.40
+RESULT system=disk scenario=flush4k p50_us=164 p99_us=263
+RESULT system=somedb scenario=hot mode=group outstanding=1 ops_s=4661 p50_us=209 p99_us=329 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=16 ops_s=43572 p50_us=357 p99_us=637 batch=8.0 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=64 ops_s=178473 p50_us=350 p99_us=529 batch=32.0 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=256 ops_s=577168 p50_us=409 p99_us=1130 batch=126.4 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=1000 ops_s=1143643 p50_us=681 p99_us=2080 batch=290.6 verified=yes
+RESULT system=somedb scenario=hot mode=group outstanding=10000 ops_s=1074097 p50_us=8346 p99_us=20080 batch=280.2 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=1 ops_s=4729 p50_us=204 p99_us=325 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=16 ops_s=5370 p50_us=2910 p99_us=4998 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=64 ops_s=5403 p50_us=11695 p99_us=15424 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=256 ops_s=5001 p50_us=50130 p99_us=95249 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=1000 ops_s=5167 p50_us=192161 p99_us=216326 batch=1.0 verified=yes
+RESULT system=somedb scenario=hot mode=single outstanding=10000 ops_s=4205 p50_us=1929369 p99_us=1976203 batch=1.0 verified=yes
+RESULT system=somedb scenario=rush outstanding=10000 total_ms=3.0 winners=500 p50_us=1468 p99_us=2208 verified=yes
+RESULT system=somedb scenario=rush outstanding=250 total_ms=8.6 winners=500 p50_us=117 p99_us=607 verified=yes
+RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=325 read_p99_block_ns=568 writes_s=512896
+# sqlite 3.54.1 journal_mode=wal synchronous=FULL
+RESULT system=sqlite scenario=hot mode=each outstanding=1 ops_s=4105 p50_us=235 p99_us=379 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=each outstanding=16 ops_s=4336 p50_us=221 p99_us=428 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=each outstanding=64 ops_s=3781 p50_us=249 p99_us=667 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=each outstanding=256 ops_s=3039 p50_us=276 p99_us=1630480 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=1 ops_s=3417 p50_us=276 p99_us=653 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=16 ops_s=30527 p50_us=526 p99_us=989 batch=9.1 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=64 ops_s=82775 p50_us=732 p99_us=1904 batch=32.3 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=256 ops_s=158875 p50_us=1481 p99_us=4548 batch=128.5 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=1000 ops_s=222794 p50_us=4472 p99_us=9943 batch=551.7 verified=yes
+RESULT system=sqlite scenario=hot mode=batch outstanding=10000 ops_s=240600 p50_us=40147 p99_us=54893 batch=1000.0 verified=yes
+RESULT system=sqlite scenario=rush outstanding=10000 total_ms=37.6 winners=500 p50_us=24343 p99_us=37096 verified=yes
+RESULT system=sqlite scenario=rush outstanding=250 total_ms=42.4 winners=500 p50_us=861 p99_us=2338 verified=yes

@@ -31,7 +31,7 @@ trap 'exit 130' INT TERM
 
 ulimit -n 65536
 mkdir -p "$ROOT/data"
-cargo build -q --release --manifest-path "$ROOT/Cargo.toml" --workspace
+(cd "$ROOT" && cargo build -q --release --workspace)
 BIN=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps |
     python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release
 

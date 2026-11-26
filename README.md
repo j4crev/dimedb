@@ -17,7 +17,7 @@ a prototype of that database as a library.
 An application implements [`Program`](src/program.rs): `check` judges a command
 and says what to change, `apply` makes the change.
 [`src/app.rs`](src/app.rs) is a hand-written example (seats that can be held and
-sold, balances that cannot be overspent),
+sold, balances that cannot be overspent, fees that take a share of a balance),
 standing in for what a compiler would generate.
 
 ```
@@ -173,6 +173,7 @@ the library.
 cargo run --release -p somedb-http --bin somedb-server -- data/demo
 curl -H "Idempotency-Key: $(uuidgen --time-v7)" -d '{"id":7,"balance":100}' localhost:8080/accounts
 curl -H "Idempotency-Key: $(uuidgen --time-v7)" -d '{"amount":30}' localhost:8080/accounts/7/debit
+curl -H "Idempotency-Key: $(uuidgen --time-v7)" -d '{"per_million":2500}' localhost:8080/accounts/7/fee
 curl localhost:8080/accounts/7
 ```
 
@@ -196,7 +197,7 @@ bodies, and anything two parsers could read differently.
 ## Test
 
 ```sh
-cargo test --release --workspace
+cargo test --release --workspace   # the benchmarks' SQLite needs a C compiler
 SOMEDB_SIM_RUNS=100000 cargo test --release --test sim   # a few minutes
 SOMEDB_SEED=123 cargo test --release --test sim crashes  # replay one run
 ```
@@ -239,13 +240,14 @@ unreadable batch is followed by a later one. No crash explains any of these.
 ## Benchmark
 
 ```sh
-bench/compare-http.sh     # over HTTP; needs Docker and 4 CPUs; 25 minutes
-bench/compare.sh          # somedb in-process; needs Docker; 14 minutes
+bench/compare-http.sh     # over HTTP, with Postgres, Redis and TigerBeetle; needs Docker and 4 CPUs; about 40 minutes
+bench/compare.sh          # in-process, with SQLite, Postgres and Redis; needs Docker; about 20 minutes
 bench/long-run.sh         # a minute of debits, then kill -9 and reopen
 cargo run --release --bin bench -- recover data/recover   # opening, snapshots
 ```
 
-Results: [ID files, lookups and a disk limit](bench/results/2026-11-26-idfiles.md),
+Results: [SQLite, TigerBeetle and fees](bench/results/2026-11-26-rivals.md),
+[ID files, lookups and a disk limit](bench/results/2026-11-26-idfiles.md),
 [request IDs left out of snapshots](bench/results/2026-11-26-idlogs.md),
 [expiring request IDs, and what causes the cost of
 snapshots](bench/results/2026-11-26-expiry.md),
