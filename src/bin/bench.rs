@@ -431,6 +431,12 @@ fn spread(dir: &Path, accounts: u64, seconds: u64) {
     assert_eq!(total(&db), want);
     let rss = peak_rss_mb();
     drop(db);
+    let snapshots_mb = files(dir)
+        .iter()
+        .filter(|(name, _)| name.starts_with("snapshot-"))
+        .map(|(_, bytes)| bytes)
+        .sum::<u64>()
+        >> 20;
     let begin = Instant::now();
     let db: Engine<App> = Engine::open(dir, options).expect("reopen");
     let reopen_ms = begin.elapsed().as_millis();
@@ -439,13 +445,16 @@ fn spread(dir: &Path, accounts: u64, seconds: u64) {
     fs::remove_dir_all(dir).unwrap();
     for (outstanding, load, stats) in loads {
         println!(
-            "RESULT system=somedb scenario=spread accounts={accounts} mode=group outstanding={outstanding} ops_s={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} peak_rss_mb={rss} snapshot_ms={} snapshot_mb={} verified=yes",
+            "RESULT system=somedb scenario=spread accounts={accounts} mode=group outstanding={outstanding} ops_s={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} peak_rss_mb={rss} snapshot_ms={} snapshot_mb={} snapshots={} full_snapshots={} full_snapshot_ms={} snapshots_total_mb={snapshots_mb} verified=yes",
             load.per_second,
             load.p50_us,
             load.p99_us,
             load.mean_batch,
             stats.snapshot_ms,
             stats.snapshot_bytes >> 20,
+            stats.snapshots,
+            stats.full_snapshots,
+            stats.full_snapshot_ms,
         );
     }
 }

@@ -12,7 +12,7 @@ use somedb::app::{App, Change, Command, Reply, SEATS_PER_BUYER, Seat, State};
 use somedb::core::{self, Batch, Faults, Limits, Opened, Publisher, Writer};
 use somedb::log::OpenError;
 use somedb::store::{self, Store, Times};
-use somedb::{Outcome, Program, Verdict, key_time};
+use somedb::{Outcome, Program, SnapshotPolicy, Verdict, key_time};
 
 const SEATS: u64 = 12;
 const BUYERS: u64 = 3;
@@ -37,6 +37,8 @@ struct Totals {
     disk_failures: u64,
     rotations: u64,
     snapshots: u64,
+    full_snapshots: u64,
+    delta_snapshots: u64,
     retries: u64,
     conflicts: u64,
     expired: u64,
@@ -56,6 +58,8 @@ impl Totals {
         self.disk_failures += o.disk_failures;
         self.rotations += o.rotations;
         self.snapshots += o.snapshots;
+        self.full_snapshots += o.full_snapshots;
+        self.delta_snapshots += o.delta_snapshots;
         self.retries += o.retries;
         self.conflicts += o.conflicts;
         self.expired += o.expired;
@@ -204,6 +208,7 @@ struct Sim {
     log_size: u64,
     faults: Faults,
     limits: Limits,
+    policy: SnapshotPolicy,
     oracle: Oracle,
     /// Everything ever sent, for retries.
     sent: Vec<(u128, Command)>,
@@ -489,16 +494,19 @@ impl Sim {
                     times,
                     self.faults,
                     refresh,
+                    self.policy,
                 )
                 .map(|made| {
                     self.totals.snapshots += u64::from(made.is_some());
+                    self.totals.full_snapshots += u64::from(made.is_some_and(|m| m.full));
+                    self.totals.delta_snapshots += u64::from(made.is_some_and(|m| m.delta));
                     if generation > 0 {
                         p.snapshot = Some(generation);
                     }
                 })
             }
             _ => match p.snapshot {
-                Some(up_to) => store::prune::<App, _>(&self.dir, up_to, self.faults, &mut |_| {}),
+                Some(up_to) => store::prune(&self.dir, up_to, self.faults, &mut |_| {}),
                 None => Ok(()),
             },
         };
@@ -724,6 +732,11 @@ fn run(seed: u64, faults: Faults) -> (Totals, Result<(), String>) {
             limits.lookup_window_ms = Some(window + rng.below(5000));
         }
     }
+    // Whole snapshots only, or chains of deltas, short and long.
+    let policy = SnapshotPolicy {
+        max_deltas: [0, 1, 2, 4, 16][rng.below(5) as usize],
+        full_percent: [25, 100, 400][rng.below(3) as usize],
+    };
     let fail_per_mille = [0, 5, 30, 100][rng.below(4) as usize];
     let mut sim = Sim {
         dir: FakeDir::new(seed),
@@ -731,6 +744,7 @@ fn run(seed: u64, faults: Faults) -> (Totals, Result<(), String>) {
         rng,
         faults,
         limits,
+        policy,
         oracle: Oracle::default(),
         sent: Vec::new(),
         made: 0,
@@ -968,6 +982,39 @@ fn finds_id_files_that_were_not_flushed() {
         "unflushed ID file",
         Faults {
             id_file_no_flush: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_a_delta_that_keeps_an_earlier_change() {
+    detects(
+        "earlier change kept",
+        Faults {
+            keep_first_change: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_snapshots_removed_that_others_build_on() {
+    detects(
+        "broken chain",
+        Faults {
+            drop_chain: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_deltas_without_their_request_ids() {
+    detects(
+        "delta without IDs",
+        Faults {
+            delta_no_ids: true,
             ..Faults::default()
         },
     );

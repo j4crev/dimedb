@@ -1,6 +1,7 @@
 //! The application: the part a compiler would generate later.
 
 use std::fmt::Debug;
+use std::hash::Hash;
 
 use crate::wire::Reader;
 
@@ -19,6 +20,8 @@ pub trait Program: 'static {
     /// A result to store, not an instruction to re-run.
     type Change: Clone + Debug + Send + 'static;
     type Reply: Clone + Eq + Debug + Send + 'static;
+    /// Names a part of the state that a change can replace.
+    type Part: Eq + Hash + Clone + Send + 'static;
 
     /// Reads anything, writes nothing. Time only enters here, through `now_ms`,
     /// so that anything time-dependent is already settled in the changes.
@@ -30,6 +33,14 @@ pub trait Program: 'static {
 
     /// Must not fail. The writer, the readers and recovery all use this.
     fn apply(state: &mut Self::State, change: &Self::Change);
+
+    /// The part of the state that `change` replaces, if it replaces one whole.
+    /// A snapshot of what changed keeps only the last change to each part, so
+    /// changes with the same part must replace each other: the later one,
+    /// applied without the earlier, gives what both would, and no change made
+    /// between them reads that part. `None` is always safe: the change is
+    /// kept.
+    fn part(change: &Self::Change) -> Option<Self::Part>;
 
     /// A stable encoding, hashed to recognise a retried command.
     fn encode_command(command: &Self::Command, out: &mut Vec<u8>);

@@ -4,8 +4,8 @@
 //! them. The flusher thread stores whatever has accumulated while the previous
 //! flush was running (group commit). Readers share the published state. The
 //! housekeeper thread keeps a spare log ready, makes a snapshot whenever a log
-//! is closed, removes the files no longer needed, and refuses new changes when
-//! the files reach their limit.
+//! is closed (usually of what changed), removes the files no longer needed, and
+//! refuses new changes when the files reach their limit.
 
 use std::future::Future;
 use std::io;
@@ -22,7 +22,7 @@ use crate::core::{self, Faults, Limits, Outcome, Publisher, Writer, key_time};
 use crate::disk::{Dir, FileDir};
 use crate::log::OpenError;
 use crate::program::Program;
-use crate::store::{self, Store, Times};
+use crate::store::{self, SnapshotPolicy, Store, Times};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -30,9 +30,12 @@ pub struct Options {
     pub log_size: u64,
     pub limits: Limits,
     /// New changes are refused ([`Outcome::DiskFull`]) while the files, plus
-    /// room for one more log and snapshot, would take more than this many
-    /// bytes. Checked whenever a log is closed, and every second while full.
+    /// room for one more log and whole snapshot, would take more than this
+    /// many bytes. Checked whenever a log is closed, and every second while
+    /// full.
     pub disk_limit: Option<u64>,
+    /// When a snapshot holds the whole state, and when only what changed.
+    pub snapshots: SnapshotPolicy,
 }
 
 impl Default for Options {
@@ -41,6 +44,7 @@ impl Default for Options {
             log_size: 64 << 20,
             limits: Limits::default(),
             disk_limit: None,
+            snapshots: SnapshotPolicy::default(),
         }
     }
 }
@@ -109,6 +113,12 @@ pub struct Stats {
     pub snapshot_ms: u64,
     /// Size of the last one.
     pub snapshot_bytes: u64,
+    /// Those of them that held the whole state.
+    pub full_snapshots: u64,
+    /// Time taken by the last of those.
+    pub full_snapshot_ms: u64,
+    /// Size of the whole snapshot the last one is, or builds on.
+    pub snapshot_room: u64,
     /// Bytes in the database's files, when last looked.
     pub disk_bytes: u64,
     /// New changes are being refused, for the disk limit.
@@ -300,6 +310,9 @@ struct Shared<P: Program> {
     snapshots: AtomicU64,
     snapshot_ms: AtomicU64,
     snapshot_bytes: AtomicU64,
+    full_snapshots: AtomicU64,
+    full_snapshot_ms: AtomicU64,
+    snapshot_room: AtomicU64,
     disk_bytes: AtomicU64,
     full: AtomicBool,
     /// What became of a request ID made since this is on record.
@@ -367,6 +380,9 @@ impl<P: Program> Engine<P> {
             snapshots: AtomicU64::new(0),
             snapshot_ms: AtomicU64::new(0),
             snapshot_bytes: AtomicU64::new(0),
+            full_snapshots: AtomicU64::new(0),
+            full_snapshot_ms: AtomicU64::new(0),
+            snapshot_room: AtomicU64::new(0),
             disk_bytes: AtomicU64::new(0),
             full: AtomicBool::new(false),
             kept_from: AtomicU64::new(store.kept_from()),
@@ -525,6 +541,9 @@ impl<P: Program> Engine<P> {
             snapshots: self.shared.snapshots.load(Ordering::Relaxed),
             snapshot_ms: self.shared.snapshot_ms.load(Ordering::Relaxed),
             snapshot_bytes: self.shared.snapshot_bytes.load(Ordering::Relaxed),
+            full_snapshots: self.shared.full_snapshots.load(Ordering::Relaxed),
+            full_snapshot_ms: self.shared.full_snapshot_ms.load(Ordering::Relaxed),
+            snapshot_room: self.shared.snapshot_room.load(Ordering::Relaxed),
             disk_bytes: self.shared.disk_bytes.load(Ordering::Relaxed),
             full: self.shared.full.load(Ordering::Relaxed),
         }
@@ -755,23 +774,35 @@ fn chores<P: Program, D: Dir>(
     };
     let begin = Instant::now();
     let limits = &options.limits;
-    if let Some(built) =
-        store::build_snapshot::<P, D>(dir, generation, limits, times, Faults::default(), refresh)?
-    {
+    let made = store::build_snapshot::<P, D>(
+        dir,
+        generation,
+        limits,
+        times,
+        Faults::default(),
+        refresh,
+        options.snapshots,
+    )?;
+    if let Some(built) = made {
         let ms = begin.elapsed().as_millis() as u64;
         shared.snapshot_ms.store(ms, Ordering::Relaxed);
         shared.snapshot_bytes.store(built.bytes, Ordering::Relaxed);
+        shared.snapshot_room.store(built.room, Ordering::Relaxed);
+        if built.full {
+            shared.full_snapshot_ms.store(ms, Ordering::Relaxed);
+            shared.full_snapshots.fetch_add(1, Ordering::Relaxed);
+        }
         shared.snapshots.fetch_add(1, Ordering::Relaxed);
     }
     // Either just made, or found when the directory was synced on opening.
-    store::prune::<P, D>(dir, generation, Faults::default(), &mut |kept_from| {
+    store::prune(dir, generation, Faults::default(), &mut |kept_from| {
         shared.kept_from.fetch_max(kept_from, Ordering::SeqCst);
     })?;
 
     let used = store::disk_use(dir)?;
     shared.disk_bytes.store(used, Ordering::Relaxed);
     if let Some(limit) = options.disk_limit {
-        let next = options.log_size + shared.snapshot_bytes.load(Ordering::Relaxed);
+        let next = options.log_size + shared.snapshot_room.load(Ordering::Relaxed);
         let full = used.saturating_add(next) > limit;
         if full != shared.full.load(Ordering::Relaxed) {
             let mut front = shared.front.lock().map_err(|_| judging())?;

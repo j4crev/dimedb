@@ -15,7 +15,7 @@ use somedb::app::{App, Command, Reply};
 use somedb::core::{self, Faults, Limits, Opened};
 use somedb::log::{self, BLOCK, OpenError};
 use somedb::wire::Reader;
-use somedb::{Engine, Lookup, Options, Outcome, Program, Stopped, completions};
+use somedb::{Engine, Lookup, Options, Outcome, Program, SnapshotPolicy, Stopped, completions};
 
 fn dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
@@ -136,13 +136,23 @@ fn count(names: &[String], prefix: &str) -> usize {
     names.iter().filter(|n| n.starts_with(prefix)).count()
 }
 
+/// The name of the newest snapshot.
+fn newest_snapshot(names: &[String]) -> &String {
+    let snapshots = names.iter().filter(|n| n.starts_with("snapshot-"));
+    snapshots.max().expect("a snapshot")
+}
+
 /// Waits until the housekeeper has nothing left to do.
 fn tidy(dir: &Path) -> Vec<String> {
     for attempt in 0.. {
         let names = files(dir);
-        if names.len() == 3
+        // The newest snapshot, and any it builds on, up to the only log.
+        let snapshots = count(&names, "snapshot-");
+        if names.len() == 2 + snapshots
             && count(&names, "log-") == 1
-            && count(&names, "snapshot-") == 1
+            && snapshots >= 1
+            && newest_snapshot(&names)["snapshot-".len()..]
+                == *names.iter().find_map(|n| n.strip_prefix("log-")).unwrap()
             && count(&names, "spare") == 1
             && !names.iter().any(|n| n.ends_with(".tmp"))
         {
@@ -184,6 +194,93 @@ fn logs_fill_up_and_are_replaced() {
 }
 
 #[test]
+fn snapshots_store_only_what_changed() {
+    const ACCOUNTS: u64 = 2000;
+    const DEBITS: u64 = 300;
+    let create = |account| Command::CreateAccount {
+        account,
+        balance: 1_000_000,
+    };
+    for (name, retry_window_ms) in [("delta", None), ("delta-window", Some(600_000))] {
+        let dir = dir(name);
+        let mut options = Options {
+            log_size: 16 * 1024,
+            ..Options::default()
+        };
+        options.limits.retry_window_ms = retry_window_ms;
+        // Whole snapshots while the accounts are made, so that the last of
+        // them holds nearly all.
+        let whole = Options {
+            snapshots: SnapshotPolicy {
+                max_deltas: 0,
+                ..options.snapshots
+            },
+            ..options
+        };
+        let db: Engine<App> = Engine::open(&dir, whole).unwrap();
+        let (to, from) = completions();
+        let made: Vec<u128> = (0..ACCOUNTS).map(|n| id_made(0, u128::from(n))).collect();
+        for (account, &id) in (0..).zip(&made) {
+            db.submit(id, create(account), account, to.clone()).unwrap();
+        }
+        for _ in &made {
+            assert!(matches!(from.recv(), Ok((_, Outcome::Done(_)))));
+        }
+        settled(&dir);
+        drop(db);
+
+        let db: Engine<App> = Engine::open(&dir, options).unwrap();
+        let debit = id_made(0, 10_000);
+        let first = db.call(debit, DEBIT).unwrap();
+        assert_eq!(first, Outcome::Done(Reply::Balance(999_999)));
+        for n in 1..DEBITS {
+            db.call(id_made(0, 10_000 + u128::from(n)), DEBIT).unwrap();
+        }
+        settled(&dir);
+        drop(db);
+
+        let names = files(&dir);
+        let size = |name: &String| fs::metadata(dir.join(name)).unwrap().len();
+        let snapshots: Vec<&String> = names
+            .iter()
+            .filter(|n| n.starts_with("snapshot-"))
+            .collect();
+        let largest = snapshots.iter().map(|n| size(n)).max().unwrap();
+        let newest = size(newest_snapshot(&names));
+        println!("{name}: newest {newest} bytes, largest {largest}: {snapshots:?}");
+        assert!(snapshots.len() >= 2, "no deltas: {names:?}");
+        assert!(newest * 4 < largest, "{newest} bytes, of {largest}");
+
+        let reopen = || {
+            let db: Engine<App> = Engine::open(&dir, options).unwrap();
+            assert_eq!(balance(&db), 1_000_000 - DEBITS);
+            db.read(|s| {
+                assert_eq!(s.accounts.len() as u64, ACCOUNTS);
+                assert_eq!(s.accounts[&(ACCOUNTS - 1)].balance, 1_000_000);
+            });
+            // Long gone from the logs, but not forgotten.
+            assert_eq!(db.call(made[0], create(0)), Ok(Outcome::Done(Reply::Ok)));
+            assert_eq!(db.call(made[0], DEBIT), Ok(Outcome::IdConflict));
+            assert_eq!(db.call(debit, DEBIT), Ok(first.clone()));
+            assert_eq!(balance(&db), 1_000_000 - DEBITS);
+        };
+        reopen();
+
+        // The oldest holds the whole state, which the others build on.
+        let base = dir.join(snapshots[0]);
+        let good = fs::read(&base).unwrap();
+        fs::remove_file(&base).unwrap();
+        match Engine::<App>::open(&dir, options) {
+            Err(OpenError::Corrupt(why)) => assert!(why.contains("missing"), "{why}"),
+            Err(e) => panic!("unexpected error: {e}"),
+            Ok(_) => panic!("opened without the whole snapshot"),
+        }
+        fs::write(&base, &good).unwrap();
+        reopen();
+    }
+}
+
+#[test]
 fn a_damaged_snapshot_refuses_to_open() {
     let dir = dir("snapshot");
     let options = Options {
@@ -197,8 +294,7 @@ fn a_damaged_snapshot_refuses_to_open() {
     }
     let names = tidy(&dir);
     drop(db);
-    let snapshot = names.iter().find(|n| n.starts_with("snapshot-")).unwrap();
-    let path = dir.join(snapshot);
+    let path = dir.join(newest_snapshot(&names));
     let good = fs::read(&path).unwrap();
     for at in [0, 20, 45, 100] {
         let mut bad = good.clone();
@@ -302,8 +398,9 @@ fn old_request_ids_are_refused_and_forgotten() {
     let names = files(&dir);
     assert!(count(&names, "ids-") < 8, "old ID files remain: {names:?}");
     // The IDs are in ID files, not in the snapshot.
-    let snapshot = names.iter().find(|n| n.starts_with("snapshot-")).unwrap();
-    let len = fs::metadata(dir.join(snapshot)).unwrap().len();
+    let len = fs::metadata(dir.join(newest_snapshot(&names)))
+        .unwrap()
+        .len();
     assert!(len <= 8192, "a snapshot of {len} bytes");
 
     // A longer window again does not bring the forgotten ones back.
@@ -448,7 +545,7 @@ fn a_missing_or_damaged_id_file_refuses_to_open() {
 
     // The last ID file before the snapshot.
     let names = files(&dir);
-    let snapshot = names.iter().find(|n| n.starts_with("snapshot-")).unwrap();
+    let snapshot = newest_snapshot(&names);
     let from = u64::from_str_radix(&snapshot["snapshot-".len()..], 16).unwrap();
     assert!(from >= 2, "{names:?}");
     let last = dir.join(format!("ids-{:016x}", from - 1));
@@ -740,13 +837,15 @@ fn decoding_noise_never_panics() {
                 })
                 .collect();
             if len >= 16 && rng.chance(80) {
-                snapshot[..8].copy_from_slice(b"somesna2");
+                snapshot[..8].copy_from_slice(b"somesna4");
                 snapshot[8..16].fill(0);
             }
             // Often with a right length and checksum, to get past them.
-            if len >= 60 && rng.chance(60) {
+            if len >= 92 && rng.chance(60) {
                 let end = len - 4;
-                snapshot[48..56].copy_from_slice(&((end - 56) as u64).to_le_bytes());
+                // No ID files, and whole: it builds on nothing.
+                snapshot[48..80].fill(0);
+                snapshot[80..88].copy_from_slice(&((end - 88) as u64).to_le_bytes());
                 let crc = crc32c::crc32c(&snapshot[..end]);
                 snapshot[end..].copy_from_slice(&crc.to_le_bytes());
             }

@@ -58,6 +58,7 @@ data, pid, log_mb, window, address, accounts = sys.argv[1:]
 begin = time.monotonic()
 while True:
     sizes, logs, snapshot, snapshotted = 0, 0, 0, 0
+    snapshot_files, snapshots = 0, 0
     for entry in os.scandir(data):
         try:
             size = entry.stat().st_size
@@ -68,6 +69,8 @@ while True:
         if entry.name.startswith("snapshot-"):
             snapshot = max(snapshot, size)
             snapshotted = max(snapshotted, int(entry.name[9:], 16))
+            snapshot_files += 1
+            snapshots += size
     newest = max((int(n[4:], 16) for n in os.listdir(data) if n.startswith("log-")), default=0)
     with open(f"/proc/{pid}/status") as status:
         rss = next(int(line.split()[1]) for line in status if line.startswith("VmRSS"))
@@ -78,6 +81,7 @@ while True:
         f"SAMPLE log_mb={log_mb} window_s={window} t={time.monotonic() - begin:.0f}"
         f" debits={debits} generation={newest} logs={logs}"
         f" snapshot_generation={snapshotted} snapshot_mb={snapshot >> 20}"
+        f" snapshot_files={snapshot_files} snapshots_mb={snapshots >> 20}"
         f" disk_mb={sizes >> 20} rss_mb={rss >> 10} accounts={accounts}",
         flush=True,
     )

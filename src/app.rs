@@ -156,6 +156,13 @@ pub enum Change {
     },
 }
 
+/// What one change replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Part {
+    Seat(u64),
+    Account(u64),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reply {
     Ok,
@@ -176,6 +183,7 @@ impl Program for App {
     type Command = Command;
     type Change = Change;
     type Reply = Reply;
+    type Part = Part;
 
     fn check(state: &State, command: &Command, now_ms: u64) -> Verdict<Change, Reply> {
         use Verdict::{Accept, Reject};
@@ -333,6 +341,17 @@ impl Program for App {
             Change::Account { account, now } => {
                 state.accounts.insert(account, now);
             }
+        }
+    }
+
+    fn part(change: &Change) -> Option<Part> {
+        match *change {
+            // Adds to what there is.
+            Change::AddSeats { .. } => None,
+            Change::Release { seat } | Change::Hold { seat, .. } | Change::Sell { seat, .. } => {
+                Some(Part::Seat(seat))
+            }
+            Change::Account { account, .. } => Some(Part::Account(account)),
         }
     }
 

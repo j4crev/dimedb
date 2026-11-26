@@ -34,6 +34,25 @@ batch   → appended to the log → flushed
 - A full log is replaced by a new one. A background thread turns closed logs
   into a snapshot, then removes the logs no longer needed.
 
+## Snapshots
+
+Most snapshots hold only what changed since the one before: of all the changes
+to one account or seat, the last. Making such a **delta** reads the closed logs
+(and, when merging, the earlier deltas) but none of the state. Its cost follows
+what has changed, not how much data there is. A delta names the snapshot it
+builds on, and so on back to a **whole** one, which holds all the state.
+
+The application says which changes replace each other
+([`Program::part`](src/program.rs)). `Options::snapshots` says how far the
+deltas go:
+
+| Setting | Default | |
+|---|---:|---|
+| `max_deltas` | 16 | After this many in a row, the next takes them all in and builds on the whole snapshot. 0 writes the whole state every time |
+| `full_percent` | 100 | The whole state is written again once the deltas would take more than this much of the whole snapshot's size |
+
+It is also written whole the first time, and when the retry window changes.
+
 ## What a reply promises
 
 | Reply | Meaning |
@@ -105,10 +124,10 @@ ahead keeps one up to 5 minutes longer.
 ### Disk limit
 
 With `Options::disk_limit` (the server's `--disk-limit-mb`; off by default), new
-changes are refused with `DiskFull` (HTTP 507) while the files, plus room for one
-more log and snapshot, would pass the limit. Retries, refusals, reads and lookups
-still work, and changes are taken again as ID files expire. It is checked when a
-log closes, so a burst can pass it by up to a log.
+changes are refused with `DiskFull` (HTTP 507) while the files, plus room for
+one more log and whole snapshot, would pass the limit. Retries, refusals, reads
+and lookups still work, and changes are taken again as ID files expire. It is
+checked when a log closes, so a burst can pass it by up to a log.
 
 A server started with `--retry-window 0` keeps every ID. A database that has
 forgotten IDs refuses to open that way.
@@ -118,13 +137,14 @@ forgotten IDs refuses to open that way.
 | File | What it is |
 |---|---|
 | `log-<generation>` | Changes, in the order accepted. Preallocated |
-| `snapshot-<generation>` | The state after every earlier log. Without a retry window, every request ID too |
+| `snapshot-<generation>` | The state after every earlier log: all of it, or what changed since an earlier snapshot. Without a retry window, the request IDs of what it holds too |
 | `ids-<generation>` | With a retry window: the request IDs and replies of that log, kept for the lookup window |
 | `spare` | Zeros, ready to become the next log |
 | `LOCK` | Keeps a second process out |
 
 The log size is `Options::log_size`, or `--log-mb` (64). Directories made by the
-first version are refused, as are those holding a snapshot made before ID files.
+first version are refused, as are those holding a snapshot made before deltas.
+There is no conversion.
 
 ## Use it as a library
 
@@ -205,15 +225,16 @@ SOMEDB_SEED=123 cargo test --release --test sim crashes  # replay one run
 [`tests/sim.rs`](tests/sim.rs) drives the core and its files against a fake
 directory that loses, tears and corrupts unflushed writes, loses unsynced file
 creations, renames and removals, fails operations, and crashes during recovery
-and snapshots too. In half its runs request IDs expire. It compares each recovery
-with its own record of what was accepted. After each recovery it looks up
-forgotten IDs and checks the answers. It is also run with fifteen bugs planted
-on purpose, and must find each.
+and snapshots too. In half its runs request IDs expire, and each run picks how
+long a chain of deltas may get, down to none. It compares each recovery with its
+own record of what was accepted. After each recovery it looks up forgotten IDs
+and checks the answers. It is also run with eighteen bugs planted on purpose, and
+must find each.
 
-On 2026-11-26, 100,000 runs (96 million operations, 1.45 million recoveries,
-2.1 million snapshots, 2.1 million lookups) found no violation. That shows nothing about faults the
-fake directory doesn't model. The default 1,500 runs missed a bug that 100,000
-found, so run the long pass after changing recovery.
+On 2026-11-26, 100,000 runs (96 million operations, 1.45 million recoveries, 1.8
+million snapshots, 2.1 million lookups) found no violation. That shows nothing
+about faults the fake directory doesn't model. The default 1,500 runs missed a
+bug that 100,000 found, so run the long pass after changing recovery.
 
 The simulator drives the core, not the threads in
 [`src/engine.rs`](src/engine.rs). [`tests/file.rs`](tests/file.rs) and
@@ -223,9 +244,10 @@ cut.
 
 ## Recovery
 
-Opening loads the newest snapshot and replays the logs after it. If the snapshot
-was made with a retry window, it first reads the ID files it names that hold IDs
-not yet expired.
+Opening loads the whole snapshot that the newest one builds on, applies each
+delta from there to the newest, and replays the logs after it. If the newest was
+made with a retry window, it first reads the ID files it names that hold IDs not
+yet expired.
 
 The last batch of the newest log may exist only in the operating system's
 memory. Recovery appends a second copy of it, writes zeros over the rest of that
@@ -233,9 +255,10 @@ log, and flushes before anyone sees the batch. Rewriting the batch in place was
 the first plan, and the simulator shows that loses acknowledged changes when
 power fails during the rewrite.
 
-The database refuses to open if a snapshot or an ID file it names is missing or
-damaged, a log after it is missing, an older log does not reach the next, or an
-unreadable batch is followed by a later one. No crash explains any of these.
+The database refuses to open if the newest snapshot, one it builds on or an ID
+file it names is missing or damaged, a log after it is missing, an older log
+does not reach the next, or an unreadable batch is followed by a later one. No
+crash explains any of these.
 
 ## Benchmark
 
@@ -251,7 +274,8 @@ cargo run --release --bin bench -- recover data/recover   # opening, snapshots
 `compare-scale.sh` takes a list in `ACCOUNTS_LIST`. At 10 million, TigerBeetle as
 set up here reserves 8 GiB of memory.
 
-Results: [millions of accounts](bench/results/2026-11-26-scale.md),
+Results: [snapshots of what changed](bench/results/2026-11-26-deltas.md),
+[millions of accounts](bench/results/2026-11-26-scale.md),
 [SQLite, TigerBeetle and fees](bench/results/2026-11-26-rivals.md),
 [ID files, lookups and a disk limit](bench/results/2026-11-26-idfiles.md),
 [request IDs left out of snapshots](bench/results/2026-11-26-idlogs.md),
@@ -264,28 +288,35 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
 ## Missing, and known limits
 
 - **Request IDs are most of the memory**, even with a retry window. Without a
-  window they grow for as long as it runs, and are in every snapshot.
+  window they grow for as long as it runs, and every whole snapshot holds all of
+  them.
 - **ID files grow with the lookup window**: about 19 GB for an hour at 110,000
   changes a second. Without `--disk-limit-mb` nothing caps it.
 - Looking up an expired key reads every log, and slows as ID files pile up.
-- **Snapshots delay writes, more with more data.** A snapshot holds all the
-  state, and without a window all the IDs. With 10 million accounts (305 MiB),
-  full-load throughput over HTTP was 89,000 debits a second against 128,000 with
-  10,000, and the 99th percentile at 10,000 a second was 3.3 ms against 1.3,
-  behind Redis. Around 20 to 30 million, snapshots would probably not keep up at
-  full load (extrapolated, not tested).
+- **Whole snapshots still cost more with more data.** With random debits of 10
+  million accounts, about one snapshot in a dozen was whole (305 MiB), and took
+  4.0 to 4.5 s under load. At a steady 10,000 requests a second over HTTP the
+  99th percentile was 1.1 ms for debits, in runs of 5 seconds that may not have
+  met a whole one. Full-load throughput was still lower than with 10,000
+  accounts (102,000 debits a second against 128,000, measured earlier). Nothing
+  past 10 million has been tested.
+- **Deltas make opening slower and the files larger**: 13.8 s against 10.1 s to
+  reopen after the in-process benchmark, with 482 to 504 MiB of snapshot files
+  against 305 MiB.
 - If the server's clock jumps ahead by more than the window, keys are refused as
   expired even after the clock is put right, until a restart; if a change was
   accepted during the jump, until real time catches up. A refusal is not stored,
   so after a restart with the clock set back, a refused key could be accepted.
   Neither has been tested.
 - Writers are not slowed when snapshots fall behind, so logs can pile up.
-- All data must fit in memory twice, and a third time while a snapshot is made
-  (with a retry window, without the request IDs), plus the snapshot's bytes.
-- **One copy of the data.** Only the newest snapshot is kept: if the disk
-  damages it, the database cannot be opened. If the disk damages the last batch
-  before a reopen has copied it, that batch is dropped. Losing the disk loses
-  everything.
+- All data must fit in memory twice, and a third time while a whole snapshot is
+  made (with a retry window, without the request IDs), plus the snapshot's bytes.
+- Nothing checks `Program::part`. If it gives two changes the same part and the
+  later does not replace the earlier, recovery gets the wrong state.
+- **One copy of the data.** Only the newest snapshot and those it builds on are
+  kept: if the disk damages any of them, the database cannot be opened. If the
+  disk damages the last batch before a reopen has copied it, that batch is
+  dropped. Losing the disk loses everything.
 - Every open appends a copy of the last batch, which uses space and can grow a
   log past its size. It also rewrites the unused part of that log, so large logs
   open slowly (about 1 s per GiB).

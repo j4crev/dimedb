@@ -46,3 +46,4 @@ pub use crate::engine::{
     completions,
 };
 pub use crate::program::{Program, Verdict};
+pub use crate::store::SnapshotPolicy;

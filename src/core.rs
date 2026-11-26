@@ -33,6 +33,9 @@ pub struct Faults {
     pub drop_id_files: bool,
     pub skip_id_files: bool,
     pub id_file_no_flush: bool,
+    pub keep_first_change: bool,
+    pub drop_chain: bool,
+    pub delta_no_ids: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
