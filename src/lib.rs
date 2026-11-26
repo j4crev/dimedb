@@ -14,7 +14,9 @@
 //! - [`Outcome::Unknown`]: the disk failed. Reopen and retry the same request
 //!   ID (within the retry window, if there is one); it is applied at most once.
 //! - [`Outcome::KeyExpired`], only with [`Limits::retry_window_ms`]: the
-//!   request ID is too old. Nothing changed now.
+//!   request ID is too old. Nothing changed now. [`Engine::lookup`] says
+//!   whether an earlier attempt did change something.
+//! - [`Outcome::DiskFull`], only with [`Options::disk_limit`]: nothing changed.
 //! - Anything a reader saw survives a crash.
 //!
 //! There is one copy of the data. See the README for what that leaves open.
@@ -31,5 +33,8 @@ pub mod store;
 pub mod wire;
 
 pub use crate::core::{Limits, Outcome, key_time};
-pub use crate::engine::{Completion, Engine, Options, Sink, Stopped, Submission, completions};
+pub use crate::engine::{
+    Completion, Engine, Lookup, LookupError, Lookups, Options, Sink, Stopped, Submission,
+    completions,
+};
 pub use crate::program::{Program, Verdict};

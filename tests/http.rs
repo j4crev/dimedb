@@ -200,6 +200,41 @@ fn accounts() {
 }
 
 #[test]
+fn requests_can_be_looked_up() {
+    let server = server();
+    let mut c = Client::new(server.address());
+    let dashed = |key: u128| {
+        let hex = format!("{key:032x}");
+        format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        )
+    };
+    assert_eq!(c.post("/accounts", 1, "{\"id\":7,\"balance\":100}").0, 200);
+    assert_eq!(c.post("/accounts/7/debit", 2, "{\"amount\":30}"), ok(70));
+    let applied = (
+        200,
+        "{\"state\":\"applied\",\"status\":200,\"response\":{\"balance\":70}}".into(),
+    );
+    assert_eq!(c.get(&format!("/requests/{}", dashed(key(2)))), applied);
+    assert_eq!(c.get(&format!("/requests/{:032x}", key(2))), applied);
+    let not_yet = (200, "{\"state\":\"not_applied\",\"retryable\":true}".into());
+    assert_eq!(c.get(&format!("/requests/{}", dashed(key(3)))), not_yet);
+    // Made an hour ago: too old to retry, and never applied.
+    let old = uuid7(now_ms() - 3_600_000, 4);
+    let never = (
+        200,
+        "{\"state\":\"not_applied\",\"retryable\":false}".into(),
+    );
+    assert_eq!(c.get(&format!("/requests/{}", dashed(old))), never);
+    assert_eq!(c.get("/requests/7"), error(404, "not_found"));
+}
+
+#[test]
 fn seats() {
     let server = server();
     let mut c = Client::new(server.address());

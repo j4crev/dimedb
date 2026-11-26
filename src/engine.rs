@@ -4,28 +4,32 @@
 //! them. The flusher thread stores whatever has accumulated while the previous
 //! flush was running (group commit). Readers share the published state. The
 //! housekeeper thread keeps a spare log ready, makes a snapshot whenever a log
-//! is closed, and removes the files no longer needed.
+//! is closed, removes the files no longer needed, and refuses new changes when
+//! the files reach their limit.
 
-use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::core::{self, Faults, Limits, Outcome, Publisher, Writer};
+use crate::core::{self, Faults, Limits, Outcome, Publisher, Writer, key_time};
 use crate::disk::{Dir, FileDir};
 use crate::log::OpenError;
 use crate::program::Program;
-use crate::store::{self, Store};
+use crate::store::{self, Store, Times};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
     /// Size of each new log. A snapshot is made whenever one fills up.
     pub log_size: u64,
     pub limits: Limits,
+    /// New changes are refused ([`Outcome::DiskFull`]) while the files, plus
+    /// room for one more log and snapshot, would take more than this many
+    /// bytes. Checked whenever a log is closed, and every second while full.
+    pub disk_limit: Option<u64>,
 }
 
 impl Default for Options {
@@ -33,9 +37,43 @@ impl Default for Options {
         Options {
             log_size: 64 << 20,
             limits: Limits::default(),
+            disk_limit: None,
         }
     }
 }
+
+/// What became of a request ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup<R> {
+    /// It was applied, with this reply, and that is on disk.
+    Done(R),
+    /// It was not applied, and it still can be: retrying it may apply it.
+    NotYet,
+    /// It was not applied, and never will be: it has expired.
+    Never,
+    /// It is older than the lookup window: whether it was applied is no longer
+    /// on record.
+    Forgotten,
+}
+
+/// Why a lookup has no answer.
+#[derive(Debug)]
+pub enum LookupError {
+    Stopped,
+    /// An ID file or log could not be read.
+    Files(OpenError),
+}
+
+impl std::fmt::Display for LookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LookupError::Stopped => Stopped.fmt(f),
+            LookupError::Files(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for LookupError {}
 
 /// An answer to a submitted command: the caller's tag and what happened.
 pub type Completion<R> = (u64, Outcome<R>);
@@ -68,6 +106,10 @@ pub struct Stats {
     pub snapshot_ms: u64,
     /// Size of the last one.
     pub snapshot_bytes: u64,
+    /// Bytes in the database's files, when last looked.
+    pub disk_bytes: u64,
+    /// New changes are being refused, for the disk limit.
+    pub full: bool,
 }
 
 /// Where outcomes go. `send` may be followed by more; `wake` says that the
@@ -174,7 +216,16 @@ struct Shared<P: Program> {
     snapshots: AtomicU64,
     snapshot_ms: AtomicU64,
     snapshot_bytes: AtomicU64,
+    disk_bytes: AtomicU64,
+    full: AtomicBool,
+    /// What became of a request ID made since this is on record.
+    kept_from: AtomicU64,
+    /// Searches the files for a request ID.
+    find: Find<P>,
 }
+
+type Find<P> =
+    Box<dyn Fn(u128) -> Result<Option<(u64, <P as Program>::Reply)>, OpenError> + Send + Sync>;
 
 /// What the housekeeper is told.
 struct House {
@@ -197,7 +248,7 @@ impl<P: Program> Engine<P> {
 
     pub fn start<D>(dir: D, options: Options) -> Result<Engine<P>, OpenError>
     where
-        D: Dir + Clone + Send + 'static,
+        D: Dir + Clone + Send + Sync + 'static,
         D::File: Send,
     {
         let core::Opened {
@@ -232,6 +283,13 @@ impl<P: Program> Engine<P> {
             snapshots: AtomicU64::new(0),
             snapshot_ms: AtomicU64::new(0),
             snapshot_bytes: AtomicU64::new(0),
+            disk_bytes: AtomicU64::new(0),
+            full: AtomicBool::new(false),
+            kept_from: AtomicU64::new(store.kept_from()),
+            find: {
+                let dir = dir.clone();
+                Box::new(move |id| store::find::<P, D>(&dir, id, Faults::default()))
+            },
         });
         let housekeeper = {
             let shared = shared.clone();
@@ -334,6 +392,19 @@ impl<P: Program> Engine<P> {
         from.recv().map(|(_, outcome)| outcome).map_err(|_| Stopped)
     }
 
+    /// What became of a request ID. Waits for the batch being gathered to be
+    /// stored. An ID that has expired is searched for in the files, which
+    /// takes a while: every log is read, and the ID files whose time it falls
+    /// in.
+    pub fn lookup(&self, request_id: u128) -> Result<Lookup<P::Reply>, LookupError> {
+        lookup(&self.shared, request_id)
+    }
+
+    /// A handle for lookups from other threads.
+    pub fn lookups(&self) -> Lookups<P> {
+        Lookups(self.shared.clone())
+    }
+
     /// Reads the state as it is on disk. Keep `f` short: it delays publishing.
     pub fn read<R>(&self, f: impl FnOnce(&P::State) -> R) -> R {
         let published = self.shared.published.read().expect("publish panicked");
@@ -349,7 +420,84 @@ impl<P: Program> Engine<P> {
             snapshots: self.shared.snapshots.load(Ordering::Relaxed),
             snapshot_ms: self.shared.snapshot_ms.load(Ordering::Relaxed),
             snapshot_bytes: self.shared.snapshot_bytes.load(Ordering::Relaxed),
+            disk_bytes: self.shared.disk_bytes.load(Ordering::Relaxed),
+            full: self.shared.full.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// Looks request IDs up, from any thread, for as long as the engine is open.
+pub struct Lookups<P: Program>(Arc<Shared<P>>);
+
+impl<P: Program> Clone for Lookups<P> {
+    fn clone(&self) -> Self {
+        Lookups(self.0.clone())
+    }
+}
+
+impl<P: Program> Lookups<P> {
+    /// As [`Engine::lookup`].
+    pub fn lookup(&self, request_id: u128) -> Result<Lookup<P::Reply>, LookupError> {
+        lookup(&self.0, request_id)
+    }
+}
+
+fn lookup<P: Program>(
+    shared: &Shared<P>,
+    request_id: u128,
+) -> Result<Lookup<P::Reply>, LookupError> {
+    if shared.stopped.load(Ordering::Acquire) {
+        return Err(LookupError::Stopped);
+    }
+    let (to, from) = completions();
+    let mut ticket = Ticket {
+        tag: 0,
+        to: Some(to),
+    };
+    let now = now_ms();
+    let mut front = shared.front.lock().map_err(|_| LookupError::Stopped)?;
+    loop {
+        match front.writer.find(ticket, request_id, now) {
+            Ok(None) => break,
+            Ok(Some(mut unused)) => {
+                unused.to = None;
+                return Ok(Lookup::NotYet);
+            }
+            Err(back) => {
+                ticket = back;
+                if front.idle {
+                    front.idle = false;
+                    shared.work.notify_one();
+                }
+                front = shared.room.wait(front).map_err(|_| LookupError::Stopped)?;
+            }
+        }
+    }
+    if front.idle && front.writer.has_batch() {
+        front.idle = false;
+        drop(front);
+        shared.work.notify_one();
+    } else {
+        drop(front);
+    }
+    match from.recv() {
+        Ok((_, Outcome::Done(reply))) => Ok(Lookup::Done(reply)),
+        Ok((_, Outcome::KeyExpired)) => {
+            // Everything accepted before is on disk, and nothing more with this
+            // ID can be.
+            if let Some((_, reply)) = (shared.find)(request_id).map_err(LookupError::Files)? {
+                return Ok(Lookup::Done(reply));
+            }
+            // Read after the search: whatever it missed was removed for being
+            // older than this.
+            let kept_from = shared.kept_from.load(Ordering::SeqCst);
+            Ok(if key_time(request_id) >= kept_from {
+                Lookup::Never
+            } else {
+                Lookup::Forgotten
+            })
+        }
+        _ => Err(LookupError::Stopped),
     }
 }
 
@@ -386,26 +534,40 @@ fn now_ms() -> u64 {
 /// unnecessary. Looks once at the start, then whenever there is a new log.
 fn house_loop<P: Program, D: Dir>(dir: D, shared: Arc<Shared<P>>, options: Options) {
     let mut handled = None;
-    // When the newest request ID in each closed log was made, once it is known.
-    let mut keys = BTreeMap::new();
     loop {
-        let generation = {
+        let (generation, refresh) = {
             let Ok(mut house) = shared.house.lock() else {
                 return;
             };
-            while !house.shutdown && handled == Some(house.generation) {
-                house = match shared.chores.wait(house) {
-                    Ok(house) => house,
+            loop {
+                if house.shutdown {
+                    return;
+                }
+                if handled != Some(house.generation) {
+                    break (house.generation, false);
+                }
+                // While full, look again every second: as time passes, ID
+                // files expire.
+                if !shared.full.load(Ordering::Relaxed) {
+                    house = match shared.chores.wait(house) {
+                        Ok(house) => house,
+                        Err(_) => return,
+                    };
+                    continue;
+                }
+                let (again, wait) = match shared.chores.wait_timeout(house, Duration::from_secs(1))
+                {
+                    Ok(woken) => woken,
                     Err(_) => return,
                 };
+                house = again;
+                if wait.timed_out() && !house.shutdown && handled == Some(house.generation) {
+                    break (house.generation, true);
+                }
             }
-            if house.shutdown {
-                return;
-            }
-            house.generation
         };
         handled = Some(generation);
-        if let Err(e) = chores::<P, D>(&dir, &shared, options, generation, &mut keys) {
+        if let Err(e) = chores::<P, D>(&dir, &shared, options, generation, refresh) {
             // As after any failed flush, nothing more is accepted.
             shared.stopped.store(true, Ordering::Release);
             eprintln!("somedb: stopping after an error making a snapshot or log: {e}");
@@ -419,22 +581,48 @@ fn chores<P: Program, D: Dir>(
     shared: &Shared<P>,
     options: Options,
     generation: u64,
-    keys: &mut BTreeMap<u64, u64>,
+    refresh: bool,
 ) -> Result<(), OpenError> {
+    let judging = || OpenError::Io(io::Error::other("judging a command panicked"));
     // First, since the next batch may need it.
     store::ensure_spare(dir, options.log_size)?;
+    let times = {
+        let mut front = shared.front.lock().map_err(|_| judging())?;
+        front.writer.tick(now_ms());
+        Times {
+            now_ms: front.writer.now_ms(),
+            horizon: front.writer.horizon(),
+        }
+    };
     let begin = Instant::now();
-    let window = options.limits.retry_window_ms;
-    if let Some(bytes) =
-        store::build_snapshot::<P, D>(dir, generation, window, Faults::default(), keys)?
+    let limits = &options.limits;
+    if let Some(built) =
+        store::build_snapshot::<P, D>(dir, generation, limits, times, Faults::default(), refresh)?
     {
         let ms = begin.elapsed().as_millis() as u64;
         shared.snapshot_ms.store(ms, Ordering::Relaxed);
-        shared.snapshot_bytes.store(bytes, Ordering::Relaxed);
+        shared.snapshot_bytes.store(built.bytes, Ordering::Relaxed);
         shared.snapshots.fetch_add(1, Ordering::Relaxed);
     }
     // Either just made, or found when the directory was synced on opening.
-    store::prune::<P, D>(dir, generation, Faults::default(), keys)?;
+    store::prune::<P, D>(dir, generation, Faults::default(), &mut |kept_from| {
+        shared.kept_from.fetch_max(kept_from, Ordering::SeqCst);
+    })?;
+
+    let used = store::disk_use(dir)?;
+    shared.disk_bytes.store(used, Ordering::Relaxed);
+    if let Some(limit) = options.disk_limit {
+        let next = options.log_size + shared.snapshot_bytes.load(Ordering::Relaxed);
+        let full = used.saturating_add(next) > limit;
+        if full != shared.full.load(Ordering::Relaxed) {
+            let mut front = shared.front.lock().map_err(|_| judging())?;
+            front.writer.set_full(full);
+            shared.full.store(full, Ordering::Relaxed);
+            if full {
+                eprintln!("somedb: refusing new changes: {used} bytes of files, limit {limit}");
+            }
+        }
+    }
     Ok(())
 }
 

@@ -15,7 +15,7 @@ use somedb::app::{App, Command, Reply};
 use somedb::core::{self, Faults, Limits, Opened};
 use somedb::log::{self, BLOCK, OpenError};
 use somedb::wire::Reader;
-use somedb::{Engine, Options, Outcome, Program, Stopped, completions};
+use somedb::{Engine, Lookup, Options, Outcome, Program, Stopped, completions};
 
 fn dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
@@ -280,8 +280,10 @@ fn old_request_ids_are_refused_and_forgotten() {
     settled(&dir);
     // Closing waits for the housekeeper to finish what it is doing.
     drop(db);
-    let kept = count(&files(&dir), "log-");
-    assert!(kept > 20, "only {kept} logs kept for their IDs");
+    let names = files(&dir);
+    let kept = count(&names, "ids-");
+    assert!(kept > 20, "only {kept} ID files kept: {names:?}");
+    assert!(count(&names, "log-") < 3, "logs kept: {names:?}");
 
     // Now a window of one minute.
     let db: Engine<App> = Engine::open(&dir, window(60)).unwrap();
@@ -298,8 +300,8 @@ fn old_request_ids_are_refused_and_forgotten() {
     settled(&dir);
     drop(db);
     let names = files(&dir);
-    assert!(count(&names, "log-") < 8, "old logs remain: {names:?}");
-    // The IDs are in the logs, not in the snapshot.
+    assert!(count(&names, "ids-") < 8, "old ID files remain: {names:?}");
+    // The IDs are in ID files, not in the snapshot.
     let snapshot = names.iter().find(|n| n.starts_with("snapshot-")).unwrap();
     let len = fs::metadata(dir.join(snapshot)).unwrap().len();
     assert!(len <= 8192, "a snapshot of {len} bytes");
@@ -354,9 +356,42 @@ fn ids_carry_over_when_a_window_is_switched_on() {
     assert_eq!(balance(&db), 1_000_000 - 242);
 }
 
+/// IDs from before a window was switched on are only in a snapshot, which drops
+/// them once they expire. A lookup must not then say they were never applied.
 #[test]
-fn a_broken_id_log_chain_refuses_to_open() {
-    let dir = dir("chain");
+fn lookups_from_before_a_window_are_unknown_not_never() {
+    let dir = dir("switch-lookup");
+    let mut forever = window(600);
+    forever.limits.retry_window_ms = None;
+    let db: Engine<App> = Engine::open(&dir, forever).unwrap();
+    db.call(id_made(900, 1), CREATE).unwrap();
+    let early = id_made(900, 2);
+    db.call(early, DEBIT).unwrap();
+    for n in 0..120 {
+        db.call(id_made(0, 100 + n), DEBIT).unwrap();
+    }
+    tidy(&dir);
+    drop(db);
+
+    let mut options = window(600);
+    options.limits.lookup_window_ms = Some(3_600_000);
+    let db: Engine<App> = Engine::open(&dir, options).unwrap();
+    assert_eq!(db.call(early, DEBIT), Ok(Outcome::KeyExpired));
+    assert_eq!(db.lookup(early).unwrap(), Lookup::Forgotten);
+    // New snapshots, made with the window.
+    for n in 0..120 {
+        db.call(id_made(0, 1000 + n), DEBIT).unwrap();
+    }
+    settled(&dir);
+    drop(db);
+    let db: Engine<App> = Engine::open(&dir, options).unwrap();
+    assert_eq!(db.lookup(early).unwrap(), Lookup::Forgotten);
+    assert_eq!(balance(&db), 1_000_000 - 241);
+}
+
+#[test]
+fn a_missing_or_damaged_id_file_refuses_to_open() {
+    let dir = dir("idfile");
     let options = Options {
         log_size: 16 * 1024,
         ..window(600)
@@ -369,34 +404,137 @@ fn a_broken_id_log_chain_refuses_to_open() {
     settled(&dir);
     drop(db);
 
-    // The last two logs before the snapshot.
+    // The last ID file before the snapshot.
     let names = files(&dir);
     let snapshot = names.iter().find(|n| n.starts_with("snapshot-")).unwrap();
     let from = u64::from_str_radix(&snapshot["snapshot-".len()..], 16).unwrap();
     assert!(from >= 2, "{names:?}");
-    let last = dir.join(format!("log-{:016x}", from - 1));
-    let other = dir.join(format!("log-{:016x}", from - 2));
+    let last = dir.join(format!("ids-{:016x}", from - 1));
     let good = fs::read(&last).unwrap();
+    let mut flipped = good.clone();
+    // In the first record, after the header.
+    flipped[60] ^= 1;
+    let mut header = good.clone();
+    header[20] ^= 1;
 
-    // Its last batch gone: the last block that is not zeros.
-    let mut short = good.clone();
-    let end = short.iter().rposition(|&b| b != 0).unwrap() / BLOCK * BLOCK;
-    short[end..end + BLOCK].fill(0);
-    // Another log's header over its own.
-    let mut swapped = good.clone();
-    swapped[..BLOCK].copy_from_slice(&fs::read(&other).unwrap()[..BLOCK]);
-
-    for bad in [short, swapped] {
-        fs::write(&last, &bad).unwrap();
+    for bad in [None, Some(flipped), Some(header)] {
+        match &bad {
+            None => fs::remove_file(&last).unwrap(),
+            Some(bytes) => fs::write(&last, bytes).unwrap(),
+        }
         match Engine::<App>::open(&dir, options) {
             Err(OpenError::Corrupt(why)) => println!("{why}"),
             Err(e) => panic!("unexpected error: {e}"),
-            Ok(_) => panic!("opened with a broken ID log"),
+            Ok(_) => panic!("opened with a broken ID file"),
         }
     }
     fs::write(&last, &good).unwrap();
     let db: Engine<App> = Engine::open(&dir, options).unwrap();
     assert_eq!(balance(&db), 1_000_000 - 20);
+}
+
+#[test]
+fn lookups_say_what_became_of_a_request() {
+    let dir = dir("lookup");
+    let options = |retry: u64, lookup: Option<u64>| {
+        let mut options = Options {
+            log_size: 16 * 1024,
+            ..window(retry)
+        };
+        options.limits.lookup_window_ms = lookup.map(|s| s * 1000);
+        options
+    };
+    // Three to a log. The first log's IDs were all made 15 minutes ago.
+    let db: Engine<App> = Engine::open(&dir, options(3600, None)).unwrap();
+    db.call(id_made(900, 1), CREATE).unwrap();
+    let old = id_made(900, 2);
+    let first = db.call(old, DEBIT).unwrap();
+    db.call(id_made(900, 3), DEBIT).unwrap();
+    for n in 0..20 {
+        db.call(id_made(0, 100 + n), DEBIT).unwrap();
+    }
+    // In the newest log.
+    let late = id_made(900, 4);
+    let second = db.call(late, DEBIT).unwrap();
+    let recent = id_made(0, 5);
+    assert_eq!(db.lookup(recent).unwrap(), Lookup::NotYet);
+    let Outcome::Done(reply) = first else {
+        panic!("{first:?}")
+    };
+    assert_eq!(db.lookup(old).unwrap(), Lookup::Done(reply));
+    settled(&dir);
+    drop(db);
+
+    // Now they can no longer be retried, but can still be looked up.
+    let db: Engine<App> = Engine::open(&dir, options(600, Some(3600))).unwrap();
+    assert_eq!(db.call(old, DEBIT), Ok(Outcome::KeyExpired));
+    assert_eq!(db.lookup(old).unwrap(), Lookup::Done(reply));
+    let Outcome::Done(late_reply) = second else {
+        panic!("{second:?}")
+    };
+    assert_eq!(db.lookup(late).unwrap(), Lookup::Done(late_reply));
+    assert_eq!(db.lookup(id_made(900, 6)).unwrap(), Lookup::Never);
+    assert_eq!(db.lookup(recent).unwrap(), Lookup::NotYet);
+    drop(db);
+
+    // Kept only for the retry window: once a new snapshot is made, they are
+    // gone.
+    let db: Engine<App> = Engine::open(&dir, options(600, None)).unwrap();
+    for n in 0..20 {
+        db.call(id_made(0, 200 + n), DEBIT).unwrap();
+    }
+    settled(&dir);
+    assert_eq!(db.lookup(old).unwrap(), Lookup::Forgotten);
+    assert_eq!(db.lookup(id_made(900, 6)).unwrap(), Lookup::Forgotten);
+    assert_eq!(db.lookup(id_made(300, 7)).unwrap(), Lookup::NotYet);
+    assert_eq!(db.lookup(recent).unwrap(), Lookup::NotYet);
+}
+
+#[test]
+fn a_full_disk_refuses_changes_until_ids_expire() {
+    let dir = dir("full");
+    let mut options = Options {
+        log_size: 16 * 1024,
+        ..window(600)
+    };
+    options.limits.retry_window_ms = Some(2000);
+    // A log and a spare in use, room for one more and a snapshot, and ten ID
+    // files of a block each.
+    options.disk_limit = Some((16 + 16 + 16 + 4 + 4 + 40) * 1024);
+    let db: Engine<App> = Engine::open(&dir, options).unwrap();
+    db.call(id_made(0, 1), CREATE).unwrap();
+    let mut accepted = None;
+    let mut full = false;
+    for n in 0..5000 {
+        let id = id_made(0, 100 + n);
+        match db.call(id, DEBIT).unwrap() {
+            Outcome::Done(reply) => accepted = Some((id, reply)),
+            Outcome::DiskFull => {
+                full = true;
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(full, "never full: {:?}", db.stats());
+    let before = balance(&db);
+    // What was accepted is still answered, and can be looked up.
+    let (id, reply) = accepted.unwrap();
+    assert_eq!(db.call(id, DEBIT), Ok(Outcome::Done(reply)));
+    assert_eq!(db.lookup(id).unwrap(), Lookup::Done(reply));
+    assert_eq!(balance(&db), before);
+
+    // As the ID files expire, room comes back.
+    for n in 0.. {
+        std::thread::sleep(Duration::from_millis(200));
+        match db.call(id_made(0, 10_000 + n), DEBIT).unwrap() {
+            Outcome::Done(_) => break,
+            Outcome::DiskFull => assert!(n < 50, "still full: {:?}", db.stats()),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(balance(&db), before - 1);
+    assert!(!db.stats().full);
 }
 
 /// Writes `batches` batches of one change each: batch n is in block n.

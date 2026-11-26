@@ -11,19 +11,27 @@
 //! POST /seats/{id}/hold        {"buyer": 1, "hold_ms": 600000}
 //! POST /seats/{id}/confirm     {"buyer": 1}
 //! POST /seats/{id}/cancel      {"buyer": 1}
+//! GET  /requests/{key}         what became of the request with this key
 //! ```
 //!
 //! Every `POST` needs an `Idempotency-Key` header holding a UUIDv7, which says
 //! when it was made. A key can be retried for as long as the server's retry
 //! window; an older one is refused. There is no authentication.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
 use crate::app::{App, Command, Reply, Seat};
-use crate::http::{Later, Request, Response, Service, digits};
-use crate::{Engine, Outcome, Submission};
+use crate::http::{Later, Mailbox, Request, Response, Service, digits};
+use crate::{Engine, Lookup, LookupError, Lookups, Outcome, Sink, Submission};
+
+/// Lookups searching the files at once. More are refused, as each holds a
+/// thread.
+const LOOKUPS: usize = 4;
 
 /// What a request asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +40,23 @@ pub enum Call {
     Account(u64),
     Seat(u64),
     Write(u128, Command),
+    Lookup(u128),
+}
+
+/// An answer that comes later.
+pub enum Late {
+    Write(Outcome<Reply>),
+    Lookup(Result<Lookup<Reply>, LookupError>),
+}
+
+impl Sink<Reply> for Mailbox<Late> {
+    fn send(&self, tag: u64, outcome: Outcome<Reply>) {
+        Mailbox::send(self, tag, Late::Write(outcome));
+    }
+
+    fn wake(&self) {
+        Mailbox::wake(self);
+    }
 }
 
 #[derive(Deserialize)]
@@ -112,6 +137,11 @@ pub fn route(request: &Request<'_>) -> Result<Call, Response> {
             let id = number(id)?;
             allow("GET")?;
             return Ok(Call::Seat(id));
+        }
+        ("requests", Some(key), None) => {
+            let key = uuid(key.as_bytes()).ok_or_else(not_found)?;
+            allow("GET")?;
+            return Ok(Call::Lookup(key));
         }
         ("accounts", None, None) => {
             allow("POST")?;
@@ -243,19 +273,79 @@ pub fn written(outcome: Outcome<Reply>) -> Response {
         Outcome::KeyExpired => Response::error(422, "idempotency_key_expired"),
         Outcome::KeyTooNew => Response::error(422, "idempotency_key_from_future"),
         Outcome::TooLarge => Response::error(413, "too_large"),
+        Outcome::DiskFull => Response::error(507, "disk_full"),
         // May or may not have happened: retry with the same key.
         Outcome::Unknown => Response::error(503, "outcome_unknown"),
+    }
+}
+
+/// What became of a request: `applied`, with the response it was given;
+/// `not_applied`, saying whether retrying it may still apply it; or `unknown`,
+/// as it is too old.
+pub fn looked_up(found: Result<Lookup<Reply>, LookupError>) -> Response {
+    match found {
+        Ok(Lookup::Done(reply)) => {
+            let original = written(Outcome::Done(reply));
+            let mut body = format!(
+                "{{\"state\":\"applied\",\"status\":{},\"response\":",
+                original.status
+            )
+            .into_bytes();
+            body.extend_from_slice(&original.body);
+            body.push(b'}');
+            Response::new(200, body)
+        }
+        Ok(Lookup::NotYet) => Response::new(200, "{\"state\":\"not_applied\",\"retryable\":true}"),
+        Ok(Lookup::Never) => Response::new(200, "{\"state\":\"not_applied\",\"retryable\":false}"),
+        Ok(Lookup::Forgotten) => Response::new(200, "{\"state\":\"unknown\"}"),
+        Err(LookupError::Stopped) => Response::error(503, "stopped"),
+        Err(LookupError::Files(e)) => {
+            eprintln!("somedb: a lookup failed: {e}");
+            Response::error(500, "lookup_failed")
+        }
     }
 }
 
 /// The API on somedb itself.
 pub struct Api {
     db: Engine<App>,
+    lookups: Lookups<App>,
+    searching: Arc<AtomicUsize>,
 }
 
 impl Api {
     pub fn new(db: Engine<App>) -> Api {
-        Api { db }
+        Api {
+            lookups: db.lookups(),
+            db,
+            searching: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Looks up on a thread of its own, as it may wait for a flush and search
+    /// the files.
+    fn lookup(&self, key: u128, later: Later<'_, Late>) -> Option<Response> {
+        if self.searching.fetch_add(1, Ordering::AcqRel) >= LOOKUPS {
+            self.searching.fetch_sub(1, Ordering::AcqRel);
+            return Some(Response::error(503, "busy"));
+        }
+        let (lookups, searching) = (self.lookups.clone(), self.searching.clone());
+        let (mailbox, token) = (later.mailbox(), later.token);
+        let spawned = thread::Builder::new()
+            .name("somedb-lookup".into())
+            .spawn(move || {
+                let found = lookups.lookup(key);
+                searching.fetch_sub(1, Ordering::AcqRel);
+                mailbox.send(token, Late::Lookup(found));
+                mailbox.wake();
+            });
+        match spawned {
+            Ok(_) => None,
+            Err(_) => {
+                self.searching.fetch_sub(1, Ordering::AcqRel);
+                Some(Response::error(503, "busy"))
+            }
+        }
     }
 
     pub fn db(&self) -> &Engine<App> {
@@ -264,7 +354,7 @@ impl Api {
 }
 
 impl Service for Api {
-    type Late = Outcome<Reply>;
+    type Late = Late;
     type Gathered = Vec<Submission<App>>;
 
     fn call(
@@ -285,6 +375,7 @@ impl Service for Api {
                     .map_or(0, |d| d.as_millis() as u64);
                 Some(seat(self.db.read(|s| s.seat(id)), now_ms))
             }
+            Ok(Call::Lookup(key)) => self.lookup(key, later),
             Ok(Call::Write(..)) if self.db.is_stopped() => Some(Response::error(503, "stopped")),
             Ok(Call::Write(request_id, command)) => {
                 gathered.push(Submission {
@@ -309,7 +400,10 @@ impl Service for Api {
         }
     }
 
-    fn finish(&self, outcome: Outcome<Reply>) -> Response {
-        written(outcome)
+    fn finish(&self, late: Late) -> Response {
+        match late {
+            Late::Write(outcome) => written(outcome),
+            Late::Lookup(found) => looked_up(found),
+        }
     }
 }

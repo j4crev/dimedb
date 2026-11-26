@@ -35,6 +35,7 @@ batch   → appended to the log → flushed
 | `Rejected` | Nothing changed. What the decision looked at was flushed |
 | `KeyExpired` | The request ID is older than the retry window. Nothing changed now |
 | `KeyTooNew` | The request ID is too far ahead of the clock. Nothing changed |
+| `DiskFull` | The files are at their size limit. Nothing changed |
 | `Unknown` | The disk failed. Reopen and retry the same request ID |
 
 A retried request ID is applied at most once. The same ID with a different
@@ -59,28 +60,48 @@ A client therefore:
 - needs a clock that is roughly right (at most 5 minutes ahead of the server's,
   and less than the window behind);
 - on `idempotency_key_expired`, must **not** just try again with a new key. An
-  earlier attempt may have worked. It has to find out from the state. A seat can
-  be looked up; **a balance alone does not say whether a particular debit
-  happened**, and there is no way yet to look up a key.
+  earlier attempt may have worked. It looks the key up instead.
 
-The window should be longer than the longest a client keeps retrying. A longer
-one costs memory (about 125 bytes for each change in it, at peak) and disk, since
-the logs holding its IDs are kept. Opening reads them all again. For a 10 minute
-window, extrapolated from short runs:
+### Looking a request up
 
-| Changes per second | Peak memory | Disk for kept logs |
+`Engine::lookup(id)`, or `GET /requests/{key}`, says what became of a request:
+
+| HTTP answer | Meaning |
+|---|---|
+| `{"state":"applied","status":200,"response":{...}}` | It was applied; this is what it was answered |
+| `{"state":"not_applied","retryable":true}` | Not applied yet. Retrying the same key may apply it |
+| `{"state":"not_applied","retryable":false}` | Not applied, and expired, so it never will be |
+| `{"state":"unknown"}` | Older than the lookup window: no longer on record |
+
+An expired key is searched for on disk: every log, then the ID files of its time.
+That took 33 to 43 ms with 4 million IDs on record. At most 4 such searches run
+at once; more get `503 busy`.
+
+### What a window costs
+
+Memory, about 105 bytes for each change in the retry window, at peak. Disk,
+about 49 bytes for each change in the **lookup window**
+(`Limits::lookup_window_ms`; the server's `--lookup-window`, 1 hour), in ID
+files. Extrapolated from short runs:
+
+| Changes per second | Memory, 10 min retry window | ID files, 1 hour lookup window |
 |---:|---:|---:|
-| 100 | 8 MB | 250 MB |
-| 1,000 | 75 MB | 2.5 GB |
-| 10,000 | 750 MB | 13.5 GB |
-| 110,000 | 8 GB | 9 GB |
+| 100 | 6 MB | 18 MB |
+| 1,000 | 63 MB | 176 MB |
+| 10,000 | 630 MB | 1.8 GB |
+| 110,000 | 7 GB | 19 GB |
 
-A log is written in 4 KiB blocks, so at low rates a change can take a whole
-block, and at full load about 140 bytes. A log is removed once its newest ID is
-older than the window, and only when a new log starts: a database that goes quiet
-keeps them, and a client whose clock runs ahead keeps one up to 5 minutes longer.
-A window of a day at high rates would need the IDs searchable on disk, which
-somedb does not do.
+Files are removed when a new log starts, or every second while the disk limit is
+reached, so a database that goes quiet keeps them. A client whose clock runs
+ahead keeps one up to 5 minutes longer.
+
+### Disk limit
+
+With `Options::disk_limit` (the server's `--disk-limit-mb`; off by default), new
+changes are refused with `DiskFull` (HTTP 507) while the files, plus room for one
+more log and snapshot, would pass the limit. Retries, refusals, reads and lookups
+still work, and changes are taken again as ID files expire. It is checked when a
+log closes, so a burst can pass it by up to a log.
 
 A server started with `--retry-window 0` keeps every ID. A database that has
 forgotten IDs refuses to open that way.
@@ -89,14 +110,14 @@ forgotten IDs refuses to open that way.
 
 | File | What it is |
 |---|---|
-| `log-<generation>` | Changes, in the order accepted. Preallocated. With a retry window, kept until its request IDs expire |
+| `log-<generation>` | Changes, in the order accepted. Preallocated |
 | `snapshot-<generation>` | The state after every earlier log. Without a retry window, every request ID too |
+| `ids-<generation>` | With a retry window: the request IDs and replies of that log, kept for the lookup window |
 | `spare` | Zeros, ready to become the next log |
 | `LOCK` | Keeps a second process out |
 
 The log size is `Options::log_size`, or `--log-mb` (64). Directories made by the
-first version are refused, as are those holding a snapshot made before request
-IDs could expire.
+first version are refused, as are those holding a snapshot made before ID files.
 
 ## Run the server
 
@@ -113,6 +134,8 @@ curl localhost:8080/accounts/7
 | `--workers` | One per CPU | HTTP threads |
 | `--log-mb` | 64 | Size of each log |
 | `--retry-window` | 600 | Seconds a key can be retried; 0 for ever |
+| `--lookup-window` | 3600 | Seconds what became of a key can be looked up |
+| `--disk-limit-mb` | 0 | Refuse new changes near this size; 0 for no limit |
 
 The routes are listed in [`src/api.rs`](src/api.rs). Every `POST` needs an
 `Idempotency-Key` holding a UUIDv7 (`uuidgen --time-v7` needs a recent
@@ -150,11 +173,12 @@ SOMEDB_SEED=123 cargo test --release --test sim crashes  # replay one run
 directory that loses, tears and corrupts unflushed writes, loses unsynced file
 creations, renames and removals, fails operations, and crashes during recovery
 and snapshots too. In half its runs request IDs expire. It compares each recovery
-with its own record of what was accepted. It is also run with fourteen bugs
-planted on purpose, and must find each.
+with its own record of what was accepted. After each recovery it looks up
+forgotten IDs and checks the answers. It is also run with fifteen bugs planted
+on purpose, and must find each.
 
-On 2026-11-26, 100,000 runs (100 million operations, 1.45 million recoveries,
-1.75 million snapshots) found no violation. That shows nothing about faults the
+On 2026-11-26, 100,000 runs (96 million operations, 1.45 million recoveries,
+2.1 million snapshots, 2.1 million lookups) found no violation. That shows nothing about faults the
 fake directory doesn't model. The default 1,500 runs missed a bug that 100,000
 found, so run the long pass after changing recovery.
 
@@ -167,8 +191,8 @@ cut.
 ## Recovery
 
 Opening loads the newest snapshot and replays the logs after it. If the snapshot
-was made with a retry window, it first reads the logs kept before it, for their
-request IDs: the unbroken run that ends where the snapshot begins.
+was made with a retry window, it first reads the ID files it names that hold IDs
+not yet expired.
 
 The last batch of the newest log may exist only in the operating system's
 memory. Recovery appends a second copy of it, writes zeros over the rest of that
@@ -176,10 +200,9 @@ log, and flushes before anyone sees the batch. Rewriting the batch in place was
 the first plan, and the simulator shows that loses acknowledged changes when
 power fails during the rewrite.
 
-The database refuses to open if a snapshot is damaged, a log after it is
-missing, an older log does not reach the next or the snapshot, or an unreadable
-batch is followed by a later one. No crash explains any of these. A kept log that
-is missing altogether is **not** noticed (see below).
+The database refuses to open if a snapshot or an ID file it names is missing or
+damaged, a log after it is missing, an older log does not reach the next, or an
+unreadable batch is followed by a later one. No crash explains any of these.
 
 ## Benchmark
 
@@ -190,7 +213,8 @@ bench/long-run.sh         # a minute of debits, then kill -9 and reopen
 cargo run --release --bin bench -- recover data/recover   # opening, snapshots
 ```
 
-Results: [request IDs left out of snapshots](bench/results/2026-11-26-idlogs.md),
+Results: [ID files, lookups and a disk limit](bench/results/2026-11-26-idfiles.md),
+[request IDs left out of snapshots](bench/results/2026-11-26-idlogs.md),
 [expiring request IDs, and what causes the cost of
 snapshots](bench/results/2026-11-26-expiry.md),
 [the first snapshots](bench/results/2026-11-26-snapshots.md), the earlier
@@ -201,16 +225,14 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
 
 - **Request IDs are most of the memory**, even with a retry window. Without a
   window they grow for as long as it runs, and are in every snapshot.
-- **With a retry window, logs use much disk**, and nothing caps it. A long window
-  also opens slowly: 3.5 s after one minute at 135,000 changes a second.
-- **A kept log that goes missing is not noticed.** Opening forgets the IDs in it
-  and in earlier ones, and a retry of one could be applied twice. A power cut
-  does not cause this; disk damage or deleting files could.
+- **ID files grow with the lookup window**: about 19 GB for an hour at 110,000
+  changes a second. Without `--disk-limit-mb` nothing caps it.
+- Looking up an expired key reads every log, and slows as ID files pile up.
 - **Snapshots still delay some writes.** At 10,000 debits a second with a retry
-  window, 64 MiB logs and a tiny state, the 99th percentile was about 0.7 ms,
-  close to logs that never fill. The 99.9th was 2.4 to 7.4 ms against 1.5. A
+  window, 64 MiB logs and a tiny state, the 99th percentile was 0.7 to 0.9 ms,
+  close to logs that never fill (about 0.65). The 99.9th was 3.7 to 4.8 ms. A
   snapshot holds all the state, and without a window all the IDs, so larger ones
-  cost more: before IDs were left out, the 99th percentile was about 3 ms.
+  cost more.
 - If the server's clock jumps ahead by more than the window, keys are refused as
   expired even after the clock is put right, until a restart; if a change was
   accepted during the jump, until real time catches up. A refusal is not stored,

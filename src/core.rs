@@ -30,8 +30,9 @@ pub struct Faults {
     pub skip_log: bool,
     pub no_expiry_check: bool,
     pub forget_early: bool,
-    pub drop_id_logs: bool,
-    pub skip_id_logs: bool,
+    pub drop_id_files: bool,
+    pub skip_id_files: bool,
+    pub id_file_no_flush: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +48,10 @@ pub struct Limits {
     /// are milliseconds since 1970, as in a UUIDv7. An ID older than the window
     /// is refused, so it can be forgotten without ever being applied twice.
     pub retry_window_ms: Option<u64>,
+    /// With a window, how long after it was made a request ID can still be
+    /// looked up, to learn what became of it. Never less than the window;
+    /// `None` is the window. Each costs about 50 bytes of disk for that long.
+    pub lookup_window_ms: Option<u64>,
     /// With a window, how far ahead of the database's clock an ID may be made.
     pub key_skew_ms: u64,
 }
@@ -57,6 +62,7 @@ impl Default for Limits {
             max_batch_ops: usize::MAX,
             max_waiters: 16 * 1024,
             retry_window_ms: None,
+            lookup_window_ms: None,
             key_skew_ms: 5 * 60 * 1000,
         }
     }
@@ -80,6 +86,9 @@ pub enum Outcome<R> {
     KeyTooNew,
     /// The command's changes do not fit in one batch. Nothing changed.
     TooLarge,
+    /// The database's files are at their size limit. Nothing changed. Retries
+    /// of earlier requests, refusals and reads are still answered.
+    DiskFull,
     /// The disk failed. The change may or may not survive; retry the same
     /// request ID after reopening.
     Unknown,
@@ -135,6 +144,8 @@ pub struct Writer<P: Program, T> {
     faults: Faults,
     batch: Batch<P, T>,
     scratch: Vec<u8>,
+    /// New changes are refused.
+    full: bool,
 }
 
 /// The state readers see: only changes that are on disk.
@@ -191,6 +202,7 @@ pub fn open<P: Program, T, D: Dir>(
         faults,
         batch: Batch::new(image.seq + 1),
         scratch: Vec::new(),
+        full: false,
     };
     Ok(Opened {
         writer,
@@ -217,6 +229,58 @@ impl<P: Program, T> Writer<P, T> {
     /// True if replies are waiting in the current batch.
     pub fn has_batch(&self) -> bool {
         !self.batch.waiters.is_empty()
+    }
+
+    /// The newest time anything was judged by.
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    /// Request IDs made before this are refused (with a window).
+    pub fn horizon(&self) -> u64 {
+        self.ids.horizon()
+    }
+
+    /// Refuses new changes, or stops refusing them.
+    pub fn set_full(&mut self, full: bool) {
+        self.full = full;
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.full
+    }
+
+    /// Lets time pass, as a request would: with a window, IDs that are now too
+    /// old are refused, and forgotten.
+    pub fn tick(&mut self, now_ms: u64) {
+        if let Some(window) = self.limits.retry_window_ms {
+            self.now_ms = self.now_ms.max(now_ms);
+            self.ids.forget_before(self.now_ms.saturating_sub(window));
+        }
+    }
+
+    /// Looks a request ID up. If it is remembered, its reply waits with the
+    /// current batch as [`Outcome::Done`], since the change may not be on disk
+    /// yet. If it has expired, [`Outcome::KeyExpired`] waits there too: once it
+    /// arrives, everything accepted before is on disk, where the ID can be
+    /// searched for. Otherwise it was never applied and can still be, and the
+    /// token comes back as `Ok(Some)`. `Err` means the batch has no room.
+    pub fn find(&mut self, token: T, request_id: u128, now_ms: u64) -> Result<Option<T>, T> {
+        if self.batch.waiters.len() >= self.limits.max_waiters.max(1) {
+            return Err(token);
+        }
+        self.tick(now_ms);
+        let expired = self.limits.retry_window_ms.is_some_and(|window| {
+            let oldest = self.now_ms.saturating_sub(window);
+            key_time(request_id) < oldest.max(self.ids.horizon())
+        });
+        let outcome = match self.ids.get(request_id) {
+            Some(seen) => Outcome::Done(seen.reply.clone()),
+            None if expired => Outcome::KeyExpired,
+            None => return Ok(Some(token)),
+        };
+        self.batch.waiters.push((token, outcome));
+        Ok(None)
     }
 
     /// Judges a command and adds it to the current batch. The reply comes out
@@ -283,6 +347,11 @@ impl<P: Program, T> Writer<P, T> {
                 return Ok(());
             }
         };
+        if self.full {
+            self.now_ms = now_ms;
+            self.batch.waiters.push((token, Outcome::DiskFull));
+            return Ok(());
+        }
         if self.batch.len() >= self.limits.max_batch_ops.max(1) {
             return Err(token);
         }

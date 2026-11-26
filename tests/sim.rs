@@ -5,13 +5,13 @@
 
 mod common;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use common::{FakeDir, Rng};
 use somedb::app::{App, Change, Command, Reply, SEATS_PER_BUYER, Seat, State};
 use somedb::core::{self, Batch, Faults, Limits, Opened, Publisher, Writer};
 use somedb::log::OpenError;
-use somedb::store::{self, Store};
+use somedb::store::{self, Store, Times};
 use somedb::{Outcome, Program, Verdict, key_time};
 
 const SEATS: u64 = 12;
@@ -41,6 +41,8 @@ struct Totals {
     conflicts: u64,
     expired: u64,
     too_new: u64,
+    disk_full: u64,
+    lookups: u64,
 }
 
 impl Totals {
@@ -58,6 +60,8 @@ impl Totals {
         self.conflicts += o.conflicts;
         self.expired += o.expired;
         self.too_new += o.too_new;
+        self.disk_full += o.disk_full;
+        self.lookups += o.lookups;
     }
 }
 
@@ -85,6 +89,11 @@ struct Oracle {
     /// No crash may lose anything up to here: a reply or a reader saw it.
     promised: u64,
     now_ms: u64,
+    /// The newest time the writer may have refused IDs before. A recovered
+    /// writer may refuse no newer ones.
+    max_oldest: u64,
+    /// IDs made before this are refused, since the last recovery.
+    floor: u64,
 }
 
 impl Oracle {
@@ -198,8 +207,6 @@ struct Process {
     snapshot: Option<u64>,
     /// The housekeeper has failed, and does nothing more.
     house_failed: bool,
-    /// What the housekeeper remembers about the logs.
-    keys: BTreeMap<u64, u64>,
     queue: VecDeque<Batch<App, usize>>,
     expect: Vec<Expect>,
     answered: usize,
@@ -260,7 +267,7 @@ impl Sim {
     /// Why a request ID must be refused at this time, if it must.
     fn refusal(&self, id: u128, now_ms: u64) -> Option<Outcome<Reply>> {
         let window = self.limits.retry_window_ms?;
-        if key_time(id) < now_ms.saturating_sub(window) {
+        if key_time(id) < now_ms.saturating_sub(window).max(self.oracle.floor) {
             Some(Outcome::KeyExpired)
         } else if key_time(id) > now_ms + self.limits.key_skew_ms {
             Some(Outcome::KeyTooNew)
@@ -319,8 +326,10 @@ impl Sim {
             }
             let accepted = p.writer.last_seq() != before;
             // With a window, every request moves the database's time on.
-            if self.limits.retry_window_ms.is_some() {
+            if let Some(window) = self.limits.retry_window_ms {
                 self.oracle.now_ms = effective;
+                let oldest = effective.saturating_sub(window);
+                self.oracle.max_oldest = self.oracle.max_oldest.max(oldest);
             }
             let expect = if let Some(refusal) = self.refusal(id, effective) {
                 check!(!accepted, "request {id} was accepted, despite its age");
@@ -353,6 +362,15 @@ impl Sim {
                         Expect {
                             outcome: Some(Outcome::Rejected(reply)),
                             depends_on: self.oracle.last(),
+                        }
+                    }
+                    Verdict::Accept(..) if p.writer.is_full() => {
+                        check!(!accepted, "a change was accepted on a full disk");
+                        self.oracle.now_ms = effective;
+                        self.totals.disk_full += 1;
+                        Expect {
+                            outcome: Some(Outcome::DiskFull),
+                            depends_on: 0,
                         }
                     }
                     Verdict::Accept(changes, reply) => {
@@ -438,18 +456,30 @@ impl Sim {
         let result: Result<(), OpenError> = match self.rng.below(10) {
             0..=3 => store::ensure_spare(&self.dir, self.log_size).map_err(Into::into),
             4..=6 => {
-                let window = self.limits.retry_window_ms;
-                let keys = &mut p.keys;
-                store::build_snapshot::<App, _>(&self.dir, generation, window, self.faults, keys)
-                    .map(|made| {
-                        self.totals.snapshots += u64::from(made.is_some());
-                        if generation > 0 {
-                            p.snapshot = Some(generation);
-                        }
-                    })
+                let times = Times {
+                    now_ms: p.writer.now_ms(),
+                    horizon: p.writer.horizon(),
+                };
+                // Now and then made again, as time has passed.
+                let refresh = self.rng.chance(20);
+                let limits = &self.limits;
+                store::build_snapshot::<App, _>(
+                    &self.dir,
+                    generation,
+                    limits,
+                    times,
+                    self.faults,
+                    refresh,
+                )
+                .map(|made| {
+                    self.totals.snapshots += u64::from(made.is_some());
+                    if generation > 0 {
+                        p.snapshot = Some(generation);
+                    }
+                })
             }
             _ => match p.snapshot {
-                Some(up_to) => store::prune::<App, _>(&self.dir, up_to, self.faults, &mut p.keys),
+                Some(up_to) => store::prune::<App, _>(&self.dir, up_to, self.faults, &mut |_| {}),
                 None => Ok(()),
             },
         };
@@ -501,7 +531,6 @@ impl Sim {
                         store,
                         snapshot: None,
                         house_failed: false,
-                        keys: BTreeMap::new(),
                         queue: VecDeque::new(),
                         expect: Vec::new(),
                         answered: 0,
@@ -537,10 +566,24 @@ impl Sim {
         );
         check!(p.writer.last_seq() == seq, "the writer is out of step");
         let window = self.limits.retry_window_ms;
-        let oldest = window.map_or(0, |w| self.oracle.now_ms.saturating_sub(w));
+        if window.is_some() {
+            check!(
+                p.writer.horizon() <= self.oracle.max_oldest,
+                "IDs made since {} are refused, but only those before {} may be",
+                p.writer.horizon(),
+                self.oracle.max_oldest
+            );
+            self.oracle.floor = p.writer.horizon();
+        }
+        let oldest = window.map_or(0, |w| {
+            let oldest = self.oracle.now_ms.saturating_sub(w);
+            oldest.max(self.oracle.floor)
+        });
+        let mut forgotten = Vec::new();
         for (i, a) in self.oracle.log.iter().enumerate() {
             // Older ones may be forgotten, as they can no longer be retried.
             if window.is_some() && key_time(a.id) < oldest {
+                forgotten.push(i);
                 continue;
             }
             check!(
@@ -548,6 +591,27 @@ impl Sim {
                 "request {} was forgotten",
                 a.id
             );
+        }
+        // Those can still be looked up, or are older than what is on record.
+        for _ in 0..forgotten.len().min(4) {
+            let i = forgotten[self.rng.below(forgotten.len() as u64) as usize];
+            let a = &self.oracle.log[i];
+            self.totals.lookups += 1;
+            match store::find::<App, _>(&self.dir, a.id, self.faults) {
+                Ok(Some(found)) => check!(
+                    found == (i as u64 + 1, a.reply),
+                    "request {} was looked up as {found:?}",
+                    a.id
+                ),
+                Ok(None) => check!(
+                    key_time(a.id) < p.store.kept_from(),
+                    "request {} is not on record, but should be since {}",
+                    a.id,
+                    p.store.kept_from()
+                ),
+                Err(OpenError::Io(_)) => {}
+                Err(e) => return Err(format!("a lookup failed: {e}")),
+            }
         }
         // Whatever readers can see now is promised too.
         self.oracle.promised = seq;
@@ -573,7 +637,9 @@ impl Sim {
         let mut after_failure = 20;
         for _ in 0..steps {
             match self.rng.below(100) {
-                0..=58 => self.submit(&mut p)?,
+                // Full now and then, as if the disk limit were reached.
+                0 => p.writer.set_full(self.rng.chance(10)),
+                1..=58 => self.submit(&mut p)?,
                 59..=68 => p.queue.extend(p.writer.take_batch()),
                 69..=83 => self.commit(&mut p)?,
                 84..=89 => self.read(&p)?,
@@ -631,8 +697,13 @@ fn run(seed: u64, faults: Faults) -> (Totals, Result<(), String>) {
     };
     // In half the runs, request IDs expire.
     if rng.chance(50) {
-        limits.retry_window_ms = Some(200 + rng.below(2801));
+        let window = 200 + rng.below(2801);
+        limits.retry_window_ms = Some(window);
         limits.key_skew_ms = 100 + rng.below(600);
+        // Sometimes what became of a request can be looked up for longer.
+        if rng.chance(50) {
+            limits.lookup_window_ms = Some(window + rng.below(5000));
+        }
     }
     let fail_per_mille = [0, 5, 30, 100][rng.below(4) as usize];
     let mut sim = Sim {
@@ -851,22 +922,33 @@ fn finds_ids_forgotten_too_early() {
 }
 
 #[test]
-fn finds_id_logs_removed_too_early() {
+fn finds_id_files_removed_too_early() {
     detects(
-        "drop ID logs",
+        "drop ID files",
         Faults {
-            drop_id_logs: true,
+            drop_id_files: true,
             ..Faults::default()
         },
     );
 }
 
 #[test]
-fn finds_a_recovery_that_skips_id_logs() {
+fn finds_a_recovery_that_skips_id_files() {
     detects(
-        "skip ID logs",
+        "skip ID files",
         Faults {
-            skip_id_logs: true,
+            skip_id_files: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_id_files_that_were_not_flushed() {
+    detects(
+        "unflushed ID file",
+        Faults {
+            id_file_no_flush: true,
             ..Faults::default()
         },
     );

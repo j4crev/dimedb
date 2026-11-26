@@ -2,11 +2,14 @@
 //!
 //! ```text
 //! somedb-server <dir> [--listen 127.0.0.1:8080] [--workers n] [--log-mb n]
-//!                     [--retry-window seconds]
+//!                     [--retry-window seconds] [--lookup-window seconds]
+//!                     [--disk-limit-mb n]
 //! ```
 //!
 //! `--retry-window` is how long a request can be retried with the same key (600).
-//! 0 keeps every key for ever.
+//! 0 keeps every key for ever. `--lookup-window` is how long what became of it
+//! can be looked up (3600). `--disk-limit-mb` refuses new changes near that
+//! size (0, no limit).
 
 use std::net::TcpListener;
 use std::path::Path;
@@ -18,6 +21,7 @@ use somedb::http::{Config, Server};
 use somedb::{Engine, Options};
 
 const RETRY_WINDOW_S: u64 = 600;
+const LOOKUP_WINDOW_S: u64 = 3600;
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -28,6 +32,7 @@ fn main() {
     let mut config = Config::default();
     let mut options = Options::default();
     options.limits.retry_window_ms = Some(RETRY_WINDOW_S * 1000);
+    options.limits.lookup_window_ms = Some(LOOKUP_WINDOW_S * 1000);
     while let Some(flag) = args.next() {
         let value = args.next().unwrap_or_else(|| usage());
         match flag.as_str() {
@@ -40,6 +45,14 @@ fn main() {
             "--retry-window" => {
                 let seconds: u32 = value.parse().unwrap_or_else(|_| usage());
                 options.limits.retry_window_ms = (seconds > 0).then(|| u64::from(seconds) * 1000);
+            }
+            "--lookup-window" => {
+                let seconds: u32 = value.parse().unwrap_or_else(|_| usage());
+                options.limits.lookup_window_ms = Some(u64::from(seconds) * 1000);
+            }
+            "--disk-limit-mb" => {
+                let mb: u64 = value.parse().unwrap_or_else(|_| usage());
+                options.disk_limit = (mb > 0).then_some(mb << 20);
             }
             _ => usage(),
         }
@@ -57,7 +70,7 @@ fn main() {
 fn usage() -> ! {
     eprintln!(
         "usage: somedb-server <dir> [--listen addr] [--workers n] [--log-mb n] \
-         [--retry-window seconds]"
+         [--retry-window seconds] [--lookup-window seconds] [--disk-limit-mb n]"
     );
     exit(2);
 }
