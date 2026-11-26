@@ -2,31 +2,31 @@
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
 # ext4 rw,relatime,discard,errors=remount-ro
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
-# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=1 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=1 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
 # repetition 1, load before: 1.27 1.35 0.89
-# somedb: 10000000 accounts in 112 s
-RESULT system=somedb accounts=10000000 scenario=read connections=64 rate=0 ops_s=153761 p50_us=412 p99_us=589 p999_us=863 max_us=6142 cpu_us=12.98 server_cores=2.00 load_cores=1.81 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=256 rate=0 ops_s=102011 p50_us=2341 p99_us=5893 p999_us=8513 max_us=30865 cpu_us=17.41 server_cores=1.78 load_cores=1.41 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=1000 rate=0 ops_s=105395 p50_us=9022 p99_us=19065 p999_us=27052 max_us=32765 cpu_us=18.01 server_cores=1.90 load_cores=1.48 verified=yes
-RESULT system=somedb accounts=10000000 scenario=mixed connections=256 rate=0 ops_s=139048 p50_us=1579 p99_us=5900 p999_us=8416 max_us=12698 cpu_us=14.17 server_cores=1.97 load_cores=1.72 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=380 p99_us=1144 p999_us=3182 max_us=7053 cpu_us=50.00 server_cores=0.50 load_cores=2.00 verified=yes
-RESULT system=somedb accounts=10000000 scenario=fee connections=256 rate=0 ops_s=107927 p50_us=2230 p99_us=5463 p999_us=8572 max_us=31402 cpu_us=16.60 server_cores=1.79 load_cores=1.35 verified=yes
-RESULT system=somedb accounts=10000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=343 p99_us=844 p999_us=3402 max_us=5209 cpu_us=100.20 server_cores=1.00 load_cores=2.00 verified=yes
+# dimedb: 10000000 accounts in 112 s
+RESULT system=dimedb accounts=10000000 scenario=read connections=64 rate=0 ops_s=153761 p50_us=412 p99_us=589 p999_us=863 max_us=6142 cpu_us=12.98 server_cores=2.00 load_cores=1.81 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=256 rate=0 ops_s=102011 p50_us=2341 p99_us=5893 p999_us=8513 max_us=30865 cpu_us=17.41 server_cores=1.78 load_cores=1.41 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=1000 rate=0 ops_s=105395 p50_us=9022 p99_us=19065 p999_us=27052 max_us=32765 cpu_us=18.01 server_cores=1.90 load_cores=1.48 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=mixed connections=256 rate=0 ops_s=139048 p50_us=1579 p99_us=5900 p999_us=8416 max_us=12698 cpu_us=14.17 server_cores=1.97 load_cores=1.72 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=380 p99_us=1144 p999_us=3182 max_us=7053 cpu_us=50.00 server_cores=0.50 load_cores=2.00 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=fee connections=256 rate=0 ops_s=107927 p50_us=2230 p99_us=5463 p999_us=8572 max_us=31402 cpu_us=16.60 server_cores=1.79 load_cores=1.35 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=343 p99_us=844 p999_us=3402 max_us=5209 cpu_us=100.20 server_cores=1.00 load_cores=2.00 verified=yes
 # repetition 2, load before: 3.37 2.40 1.40
-# somedb: 10000000 accounts in 114 s
-RESULT system=somedb accounts=10000000 scenario=read connections=64 rate=0 ops_s=146752 p50_us=429 p99_us=584 p999_us=900 max_us=4480 cpu_us=13.60 server_cores=2.00 load_cores=1.77 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=256 rate=0 ops_s=105167 p50_us=2262 p99_us=5564 p999_us=7606 max_us=25244 cpu_us=16.55 server_cores=1.74 load_cores=1.34 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=1000 rate=0 ops_s=114865 p50_us=8154 p99_us=18013 p999_us=26452 max_us=29132 cpu_us=16.51 server_cores=1.90 load_cores=1.52 verified=yes
-RESULT system=somedb accounts=10000000 scenario=mixed connections=256 rate=0 ops_s=127384 p50_us=1697 p99_us=6382 p999_us=8964 max_us=13863 cpu_us=15.45 server_cores=1.97 load_cores=1.65 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=349 p99_us=723 p999_us=2935 max_us=6167 cpu_us=48.60 server_cores=0.49 load_cores=2.00 verified=yes
-RESULT system=somedb accounts=10000000 scenario=fee connections=256 rate=0 ops_s=102547 p50_us=2322 p99_us=6004 p999_us=11343 max_us=25168 cpu_us=17.01 server_cores=1.74 load_cores=1.36 verified=yes
-RESULT system=somedb accounts=10000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=329 p99_us=1598 p999_us=5387 max_us=9258 cpu_us=141.60 server_cores=1.42 load_cores=2.00 verified=yes
+# dimedb: 10000000 accounts in 114 s
+RESULT system=dimedb accounts=10000000 scenario=read connections=64 rate=0 ops_s=146752 p50_us=429 p99_us=584 p999_us=900 max_us=4480 cpu_us=13.60 server_cores=2.00 load_cores=1.77 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=256 rate=0 ops_s=105167 p50_us=2262 p99_us=5564 p999_us=7606 max_us=25244 cpu_us=16.55 server_cores=1.74 load_cores=1.34 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=1000 rate=0 ops_s=114865 p50_us=8154 p99_us=18013 p999_us=26452 max_us=29132 cpu_us=16.51 server_cores=1.90 load_cores=1.52 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=mixed connections=256 rate=0 ops_s=127384 p50_us=1697 p99_us=6382 p999_us=8964 max_us=13863 cpu_us=15.45 server_cores=1.97 load_cores=1.65 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=349 p99_us=723 p999_us=2935 max_us=6167 cpu_us=48.60 server_cores=0.49 load_cores=2.00 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=fee connections=256 rate=0 ops_s=102547 p50_us=2322 p99_us=6004 p999_us=11343 max_us=25168 cpu_us=17.01 server_cores=1.74 load_cores=1.36 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=329 p99_us=1598 p999_us=5387 max_us=9258 cpu_us=141.60 server_cores=1.42 load_cores=2.00 verified=yes
 # repetition 3, load before: 2.94 2.84 1.77
-# somedb: 10000000 accounts in 114 s
-RESULT system=somedb accounts=10000000 scenario=read connections=64 rate=0 ops_s=145125 p50_us=432 p99_us=586 p999_us=849 max_us=9046 cpu_us=13.75 server_cores=2.00 load_cores=1.76 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=256 rate=0 ops_s=99325 p50_us=2422 p99_us=5812 p999_us=8355 max_us=24499 cpu_us=17.86 server_cores=1.77 load_cores=1.32 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=1000 rate=0 ops_s=115911 p50_us=8153 p99_us=16423 p999_us=21082 max_us=23306 cpu_us=16.17 server_cores=1.87 load_cores=1.46 verified=yes
-RESULT system=somedb accounts=10000000 scenario=mixed connections=256 rate=0 ops_s=134827 p50_us=1608 p99_us=6475 p999_us=9104 max_us=22489 cpu_us=14.80 server_cores=2.00 load_cores=1.72 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=332 p99_us=1161 p999_us=5074 max_us=8773 cpu_us=103.80 server_cores=1.04 load_cores=1.99 verified=yes
-RESULT system=somedb accounts=10000000 scenario=fee connections=256 rate=0 ops_s=101422 p50_us=2346 p99_us=6422 p999_us=11143 max_us=27352 cpu_us=17.49 server_cores=1.77 load_cores=1.34 verified=yes
-RESULT system=somedb accounts=10000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=328 p99_us=1352 p999_us=7295 max_us=15495 cpu_us=91.20 server_cores=0.91 load_cores=2.00 verified=yes
+# dimedb: 10000000 accounts in 114 s
+RESULT system=dimedb accounts=10000000 scenario=read connections=64 rate=0 ops_s=145125 p50_us=432 p99_us=586 p999_us=849 max_us=9046 cpu_us=13.75 server_cores=2.00 load_cores=1.76 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=256 rate=0 ops_s=99325 p50_us=2422 p99_us=5812 p999_us=8355 max_us=24499 cpu_us=17.86 server_cores=1.77 load_cores=1.32 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=1000 rate=0 ops_s=115911 p50_us=8153 p99_us=16423 p999_us=21082 max_us=23306 cpu_us=16.17 server_cores=1.87 load_cores=1.46 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=mixed connections=256 rate=0 ops_s=134827 p50_us=1608 p99_us=6475 p999_us=9104 max_us=22489 cpu_us=14.80 server_cores=2.00 load_cores=1.72 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=332 p99_us=1161 p999_us=5074 max_us=8773 cpu_us=103.80 server_cores=1.04 load_cores=1.99 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=fee connections=256 rate=0 ops_s=101422 p50_us=2346 p99_us=6422 p999_us=11143 max_us=27352 cpu_us=17.49 server_cores=1.77 load_cores=1.34 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=328 p99_us=1352 p999_us=7295 max_us=15495 cpu_us=91.20 server_cores=0.91 load_cores=2.00 verified=yes

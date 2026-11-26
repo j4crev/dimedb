@@ -4,21 +4,21 @@
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
 # repetition 1, load before: 1.72 2.23 1.67
 RESULT system=disk scenario=flush4k p50_us=158 p99_us=284
-RESULT system=somedb scenario=hot mode=group outstanding=1 ops_s=4298 p50_us=223 p99_us=385 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=16 ops_s=65707 p50_us=232 p99_us=397 batch=15.9 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=64 ops_s=217943 p50_us=264 p99_us=520 batch=60.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=256 ops_s=558802 p50_us=451 p99_us=705 batch=156.1 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=1000 ops_s=1213081 p50_us=626 p99_us=999 batch=439.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=10000 ops_s=1179438 p50_us=6071 p99_us=8474 batch=455.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1 ops_s=4213 p50_us=229 p99_us=382 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=16 ops_s=4758 p50_us=3291 p99_us=4571 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=64 ops_s=4732 p50_us=13345 p99_us=16762 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=256 ops_s=4515 p50_us=56354 p99_us=69142 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1000 ops_s=4527 p50_us=219649 p99_us=244754 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=10000 ops_s=4680 p50_us=2129075 p99_us=2208657 batch=1.0 verified=yes
-RESULT system=somedb scenario=rush outstanding=10000 total_ms=2.0 winners=500 p50_us=1172 p99_us=1413 verified=yes
-RESULT system=somedb scenario=rush outstanding=250 total_ms=7.7 winners=500 p50_us=72 p99_us=786 verified=yes
-RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=331 read_p99_block_ns=685 writes_s=430120
+RESULT system=dimedb scenario=hot mode=group outstanding=1 ops_s=4298 p50_us=223 p99_us=385 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=16 ops_s=65707 p50_us=232 p99_us=397 batch=15.9 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=64 ops_s=217943 p50_us=264 p99_us=520 batch=60.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=256 ops_s=558802 p50_us=451 p99_us=705 batch=156.1 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=1000 ops_s=1213081 p50_us=626 p99_us=999 batch=439.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=10000 ops_s=1179438 p50_us=6071 p99_us=8474 batch=455.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1 ops_s=4213 p50_us=229 p99_us=382 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=16 ops_s=4758 p50_us=3291 p99_us=4571 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=64 ops_s=4732 p50_us=13345 p99_us=16762 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=256 ops_s=4515 p50_us=56354 p99_us=69142 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1000 ops_s=4527 p50_us=219649 p99_us=244754 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=10000 ops_s=4680 p50_us=2129075 p99_us=2208657 batch=1.0 verified=yes
+RESULT system=dimedb scenario=rush outstanding=10000 total_ms=2.0 winners=500 p50_us=1172 p99_us=1413 verified=yes
+RESULT system=dimedb scenario=rush outstanding=250 total_ms=7.7 winners=500 p50_us=72 p99_us=786 verified=yes
+RESULT system=dimedb scenario=reads accounts=1000000 read_p50_ns=331 read_p99_block_ns=685 writes_s=430120
 # postgres: 18.7 (Debian 18.7-1.pgdg13+5); fsync=on synchronous_commit=on wal_sync_method=fdatasync
 RESULT system=postgres scenario=hot mode=naive outstanding=1 clients=1 ops_s=3368 p50_us=288 p99_us=427 verified=yes
 RESULT system=postgres scenario=hot mode=naive outstanding=16 clients=16 ops_s=2886 p50_us=4013 p99_us=23151 verified=yes
@@ -45,21 +45,21 @@ RESULT system=redis scenario=hot mode=lua-always outstanding=10000 clients=1000 
 RESULT system=redis scenario=rush outstanding=250 total_ms=137.0 winners=500 p50_us=1671 p99_us=6351 verified=yes
 # repetition 2, load before: 3.84 3.24 2.19
 RESULT system=disk scenario=flush4k p50_us=153 p99_us=240
-RESULT system=somedb scenario=hot mode=group outstanding=1 ops_s=4704 p50_us=206 p99_us=324 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=16 ops_s=67998 p50_us=225 p99_us=389 batch=15.9 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=64 ops_s=214725 p50_us=267 p99_us=548 batch=59.5 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=256 ops_s=535878 p50_us=469 p99_us=752 batch=155.7 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=1000 ops_s=1284518 p50_us=563 p99_us=906 batch=462.5 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=10000 ops_s=1209962 p50_us=5355 p99_us=9218 batch=461.8 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1 ops_s=4645 p50_us=209 p99_us=322 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=16 ops_s=4656 p50_us=3406 p99_us=4454 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=64 ops_s=4593 p50_us=13816 p99_us=17070 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=256 ops_s=4501 p50_us=56456 p99_us=71020 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1000 ops_s=4673 p50_us=211781 p99_us=240355 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=10000 ops_s=4760 p50_us=2080507 p99_us=2163203 batch=1.0 verified=yes
-RESULT system=somedb scenario=rush outstanding=10000 total_ms=1.8 winners=500 p50_us=903 p99_us=1119 verified=yes
-RESULT system=somedb scenario=rush outstanding=250 total_ms=7.8 winners=500 p50_us=54 p99_us=744 verified=yes
-RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=327 read_p99_block_ns=646 writes_s=457450
+RESULT system=dimedb scenario=hot mode=group outstanding=1 ops_s=4704 p50_us=206 p99_us=324 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=16 ops_s=67998 p50_us=225 p99_us=389 batch=15.9 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=64 ops_s=214725 p50_us=267 p99_us=548 batch=59.5 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=256 ops_s=535878 p50_us=469 p99_us=752 batch=155.7 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=1000 ops_s=1284518 p50_us=563 p99_us=906 batch=462.5 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=10000 ops_s=1209962 p50_us=5355 p99_us=9218 batch=461.8 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1 ops_s=4645 p50_us=209 p99_us=322 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=16 ops_s=4656 p50_us=3406 p99_us=4454 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=64 ops_s=4593 p50_us=13816 p99_us=17070 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=256 ops_s=4501 p50_us=56456 p99_us=71020 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1000 ops_s=4673 p50_us=211781 p99_us=240355 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=10000 ops_s=4760 p50_us=2080507 p99_us=2163203 batch=1.0 verified=yes
+RESULT system=dimedb scenario=rush outstanding=10000 total_ms=1.8 winners=500 p50_us=903 p99_us=1119 verified=yes
+RESULT system=dimedb scenario=rush outstanding=250 total_ms=7.8 winners=500 p50_us=54 p99_us=744 verified=yes
+RESULT system=dimedb scenario=reads accounts=1000000 read_p50_ns=327 read_p99_block_ns=646 writes_s=457450
 # postgres: 18.7 (Debian 18.7-1.pgdg13+5); fsync=on synchronous_commit=on wal_sync_method=fdatasync
 RESULT system=postgres scenario=hot mode=naive outstanding=1 clients=1 ops_s=3570 p50_us=272 p99_us=398 verified=yes
 RESULT system=postgres scenario=hot mode=naive outstanding=16 clients=16 ops_s=2888 p50_us=4042 p99_us=22753 verified=yes
@@ -86,21 +86,21 @@ RESULT system=redis scenario=hot mode=lua-always outstanding=10000 clients=1000 
 RESULT system=redis scenario=rush outstanding=250 total_ms=147.0 winners=500 p50_us=1911 p99_us=5863 verified=yes
 # repetition 3, load before: 3.65 3.45 2.50
 RESULT system=disk scenario=flush4k p50_us=166 p99_us=317
-RESULT system=somedb scenario=hot mode=group outstanding=1 ops_s=4314 p50_us=221 p99_us=414 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=16 ops_s=72350 p50_us=212 p99_us=334 batch=16.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=64 ops_s=230984 p50_us=247 p99_us=497 batch=59.5 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=256 ops_s=555563 p50_us=460 p99_us=692 batch=156.6 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=1000 ops_s=1217775 p50_us=552 p99_us=851 batch=461.4 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=10000 ops_s=1221298 p50_us=5617 p99_us=9069 batch=448.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1 ops_s=4829 p50_us=201 p99_us=315 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=16 ops_s=4778 p50_us=3302 p99_us=4326 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=64 ops_s=4452 p50_us=14300 p99_us=17620 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=256 ops_s=4535 p50_us=55933 p99_us=67111 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1000 ops_s=4908 p50_us=203775 p99_us=218538 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=10000 ops_s=4924 p50_us=2041008 p99_us=2101809 batch=1.0 verified=yes
-RESULT system=somedb scenario=rush outstanding=10000 total_ms=2.0 winners=500 p50_us=956 p99_us=1329 verified=yes
-RESULT system=somedb scenario=rush outstanding=250 total_ms=6.6 winners=500 p50_us=56 p99_us=598 verified=yes
-RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=327 read_p99_block_ns=609 writes_s=435935
+RESULT system=dimedb scenario=hot mode=group outstanding=1 ops_s=4314 p50_us=221 p99_us=414 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=16 ops_s=72350 p50_us=212 p99_us=334 batch=16.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=64 ops_s=230984 p50_us=247 p99_us=497 batch=59.5 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=256 ops_s=555563 p50_us=460 p99_us=692 batch=156.6 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=1000 ops_s=1217775 p50_us=552 p99_us=851 batch=461.4 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=10000 ops_s=1221298 p50_us=5617 p99_us=9069 batch=448.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1 ops_s=4829 p50_us=201 p99_us=315 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=16 ops_s=4778 p50_us=3302 p99_us=4326 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=64 ops_s=4452 p50_us=14300 p99_us=17620 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=256 ops_s=4535 p50_us=55933 p99_us=67111 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1000 ops_s=4908 p50_us=203775 p99_us=218538 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=10000 ops_s=4924 p50_us=2041008 p99_us=2101809 batch=1.0 verified=yes
+RESULT system=dimedb scenario=rush outstanding=10000 total_ms=2.0 winners=500 p50_us=956 p99_us=1329 verified=yes
+RESULT system=dimedb scenario=rush outstanding=250 total_ms=6.6 winners=500 p50_us=56 p99_us=598 verified=yes
+RESULT system=dimedb scenario=reads accounts=1000000 read_p50_ns=327 read_p99_block_ns=609 writes_s=435935
 # postgres: 18.7 (Debian 18.7-1.pgdg13+5); fsync=on synchronous_commit=on wal_sync_method=fdatasync
 RESULT system=postgres scenario=hot mode=naive outstanding=1 clients=1 ops_s=3272 p50_us=292 p99_us=524 verified=yes
 RESULT system=postgres scenario=hot mode=naive outstanding=16 clients=16 ops_s=2985 p50_us=3875 p99_us=22276 verified=yes

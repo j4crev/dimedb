@@ -2,16 +2,16 @@
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
 # ext4 rw,relatime,discard,errors=remount-ro
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
-# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=1 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=1 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
 # repetition 1, load before: 2.85 3.83 3.77
-# somedb: 10000000 accounts in 117 s
-RESULT system=somedb accounts=10000000 scenario=read connections=64 rate=0 ops_s=147721 p50_us=427 p99_us=603 p999_us=819 max_us=5098 cpu_us=13.51 server_cores=2.00 load_cores=1.84 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=256 rate=0 ops_s=82594 p50_us=2643 p99_us=7523 p999_us=11181 max_us=16445 cpu_us=22.33 server_cores=1.84 load_cores=1.18 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=1000 rate=0 ops_s=82076 p50_us=10453 p99_us=25324 p999_us=36728 max_us=45548 cpu_us=22.59 server_cores=1.85 load_cores=1.20 verified=yes
-RESULT system=somedb accounts=10000000 scenario=mixed connections=256 rate=0 ops_s=127600 p50_us=1729 p99_us=6486 p999_us=9079 max_us=12952 cpu_us=15.61 server_cores=1.99 load_cores=1.68 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=417 p99_us=3349 p999_us=17622 max_us=21172 cpu_us=117.80 server_cores=1.18 load_cores=2.00 verified=yes
-RESULT system=somedb accounts=10000000 scenario=fee connections=256 rate=0 ops_s=83273 p50_us=2516 p99_us=7874 p999_us=12159 max_us=17054 cpu_us=22.77 server_cores=1.90 load_cores=1.14 verified=yes
-RESULT system=somedb accounts=10000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=399 p99_us=4187 p999_us=10599 max_us=18107 cpu_us=103.80 server_cores=1.04 load_cores=2.00 verified=yes
+# dimedb: 10000000 accounts in 117 s
+RESULT system=dimedb accounts=10000000 scenario=read connections=64 rate=0 ops_s=147721 p50_us=427 p99_us=603 p999_us=819 max_us=5098 cpu_us=13.51 server_cores=2.00 load_cores=1.84 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=256 rate=0 ops_s=82594 p50_us=2643 p99_us=7523 p999_us=11181 max_us=16445 cpu_us=22.33 server_cores=1.84 load_cores=1.18 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=1000 rate=0 ops_s=82076 p50_us=10453 p99_us=25324 p999_us=36728 max_us=45548 cpu_us=22.59 server_cores=1.85 load_cores=1.20 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=mixed connections=256 rate=0 ops_s=127600 p50_us=1729 p99_us=6486 p999_us=9079 max_us=12952 cpu_us=15.61 server_cores=1.99 load_cores=1.68 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=417 p99_us=3349 p999_us=17622 max_us=21172 cpu_us=117.80 server_cores=1.18 load_cores=2.00 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=fee connections=256 rate=0 ops_s=83273 p50_us=2516 p99_us=7874 p999_us=12159 max_us=17054 cpu_us=22.77 server_cores=1.90 load_cores=1.14 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=399 p99_us=4187 p999_us=10599 max_us=18107 cpu_us=103.80 server_cores=1.04 load_cores=2.00 verified=yes
 # TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
 # tigerbeetle: 10000000 accounts in 46 s
 RESULT system=tigerbeetle accounts=10000000 scenario=read connections=64 rate=0 ops_s=43505 p50_us=1377 p99_us=2948 p999_us=5242 max_us=6592 cpu_us=28.32 server_cores=1.23 load_cores=0.69 verified=yes
@@ -40,14 +40,14 @@ RESULT system=redis accounts=10000000 scenario=spread connections=256 rate=10000
 RESULT system=redis accounts=10000000 scenario=fee connections=256 rate=0 ops_s=52316 p50_us=4766 p99_us=8506 p999_us=11168 max_us=15744 cpu_us=28.86 server_cores=1.51 load_cores=0.77 verified=yes
 RESULT system=redis accounts=10000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=1109 p99_us=3344 p999_us=6720 max_us=8373 cpu_us=73.60 server_cores=0.74 load_cores=2.00 verified=yes
 # repetition 2, load before: 4.64 4.40 4.07
-# somedb: 10000000 accounts in 118 s
-RESULT system=somedb accounts=10000000 scenario=read connections=64 rate=0 ops_s=146353 p50_us=424 p99_us=640 p999_us=1399 max_us=5419 cpu_us=13.61 server_cores=1.99 load_cores=1.80 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=256 rate=0 ops_s=97347 p50_us=2324 p99_us=6406 p999_us=13379 max_us=31576 cpu_us=18.59 server_cores=1.81 load_cores=1.27 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=1000 rate=0 ops_s=94523 p50_us=9130 p99_us=23274 p999_us=32716 max_us=35239 cpu_us=20.10 server_cores=1.90 load_cores=1.30 verified=yes
-RESULT system=somedb accounts=10000000 scenario=mixed connections=256 rate=0 ops_s=139143 p50_us=1597 p99_us=5873 p999_us=8206 max_us=12522 cpu_us=14.24 server_cores=1.98 load_cores=1.72 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=381 p99_us=14146 p999_us=24951 max_us=26525 cpu_us=112.60 server_cores=1.13 load_cores=2.00 verified=yes
-RESULT system=somedb accounts=10000000 scenario=fee connections=256 rate=0 ops_s=80041 p50_us=2727 p99_us=7888 p999_us=17558 max_us=23813 cpu_us=23.24 server_cores=1.86 load_cores=1.15 verified=yes
-RESULT system=somedb accounts=10000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=353 p99_us=3942 p999_us=8399 max_us=11598 cpu_us=176.40 server_cores=1.76 load_cores=2.00 verified=yes
+# dimedb: 10000000 accounts in 118 s
+RESULT system=dimedb accounts=10000000 scenario=read connections=64 rate=0 ops_s=146353 p50_us=424 p99_us=640 p999_us=1399 max_us=5419 cpu_us=13.61 server_cores=1.99 load_cores=1.80 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=256 rate=0 ops_s=97347 p50_us=2324 p99_us=6406 p999_us=13379 max_us=31576 cpu_us=18.59 server_cores=1.81 load_cores=1.27 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=1000 rate=0 ops_s=94523 p50_us=9130 p99_us=23274 p999_us=32716 max_us=35239 cpu_us=20.10 server_cores=1.90 load_cores=1.30 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=mixed connections=256 rate=0 ops_s=139143 p50_us=1597 p99_us=5873 p999_us=8206 max_us=12522 cpu_us=14.24 server_cores=1.98 load_cores=1.72 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=381 p99_us=14146 p999_us=24951 max_us=26525 cpu_us=112.60 server_cores=1.13 load_cores=2.00 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=fee connections=256 rate=0 ops_s=80041 p50_us=2727 p99_us=7888 p999_us=17558 max_us=23813 cpu_us=23.24 server_cores=1.86 load_cores=1.15 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=353 p99_us=3942 p999_us=8399 max_us=11598 cpu_us=176.40 server_cores=1.76 load_cores=2.00 verified=yes
 # TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
 # tigerbeetle: 10000000 accounts in 46 s
 RESULT system=tigerbeetle accounts=10000000 scenario=read connections=64 rate=0 ops_s=47655 p50_us=1265 p99_us=2447 p999_us=4049 max_us=5148 cpu_us=27.78 server_cores=1.32 load_cores=0.72 verified=yes
@@ -76,14 +76,14 @@ RESULT system=redis accounts=10000000 scenario=spread connections=256 rate=10000
 RESULT system=redis accounts=10000000 scenario=fee connections=256 rate=0 ops_s=55699 p50_us=4481 p99_us=7848 p999_us=10607 max_us=16526 cpu_us=28.26 server_cores=1.57 load_cores=0.78 verified=yes
 RESULT system=redis accounts=10000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=1068 p99_us=2749 p999_us=4730 max_us=5996 cpu_us=130.80 server_cores=1.31 load_cores=2.00 verified=yes
 # repetition 3, load before: 4.19 3.93 3.93
-# somedb: 10000000 accounts in 119 s
-RESULT system=somedb accounts=10000000 scenario=read connections=64 rate=0 ops_s=135499 p50_us=459 p99_us=682 p999_us=1435 max_us=12750 cpu_us=14.75 server_cores=2.00 load_cores=1.78 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=256 rate=0 ops_s=89086 p50_us=2527 p99_us=6850 p999_us=10846 max_us=18051 cpu_us=20.43 server_cores=1.82 load_cores=1.25 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=1000 rate=0 ops_s=81880 p50_us=10996 p99_us=23902 p999_us=35069 max_us=37945 cpu_us=23.84 server_cores=1.95 load_cores=1.29 verified=yes
-RESULT system=somedb accounts=10000000 scenario=mixed connections=256 rate=0 ops_s=90491 p50_us=1942 p99_us=11080 p999_us=16741 max_us=28549 cpu_us=21.90 server_cores=1.98 load_cores=1.27 verified=yes
-RESULT system=somedb accounts=10000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=437 p99_us=3294 p999_us=16710 max_us=19958 cpu_us=103.80 server_cores=1.04 load_cores=2.00 verified=yes
-RESULT system=somedb accounts=10000000 scenario=fee connections=256 rate=0 ops_s=89237 p50_us=2384 p99_us=7858 p999_us=10437 max_us=15119 cpu_us=20.51 server_cores=1.83 load_cores=1.21 verified=yes
-RESULT system=somedb accounts=10000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=416 p99_us=4171 p999_us=10939 max_us=14008 cpu_us=125.20 server_cores=1.25 load_cores=2.00 verified=yes
+# dimedb: 10000000 accounts in 119 s
+RESULT system=dimedb accounts=10000000 scenario=read connections=64 rate=0 ops_s=135499 p50_us=459 p99_us=682 p999_us=1435 max_us=12750 cpu_us=14.75 server_cores=2.00 load_cores=1.78 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=256 rate=0 ops_s=89086 p50_us=2527 p99_us=6850 p999_us=10846 max_us=18051 cpu_us=20.43 server_cores=1.82 load_cores=1.25 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=1000 rate=0 ops_s=81880 p50_us=10996 p99_us=23902 p999_us=35069 max_us=37945 cpu_us=23.84 server_cores=1.95 load_cores=1.29 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=mixed connections=256 rate=0 ops_s=90491 p50_us=1942 p99_us=11080 p999_us=16741 max_us=28549 cpu_us=21.90 server_cores=1.98 load_cores=1.27 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=437 p99_us=3294 p999_us=16710 max_us=19958 cpu_us=103.80 server_cores=1.04 load_cores=2.00 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=fee connections=256 rate=0 ops_s=89237 p50_us=2384 p99_us=7858 p999_us=10437 max_us=15119 cpu_us=20.51 server_cores=1.83 load_cores=1.21 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=416 p99_us=4171 p999_us=10939 max_us=14008 cpu_us=125.20 server_cores=1.25 load_cores=2.00 verified=yes
 # TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
 # tigerbeetle: 10000000 accounts in 45 s
 RESULT system=tigerbeetle accounts=10000000 scenario=read connections=64 rate=0 ops_s=47984 p50_us=1250 p99_us=2526 p999_us=4399 max_us=6273 cpu_us=26.51 server_cores=1.27 load_cores=0.71 verified=yes

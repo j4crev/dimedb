@@ -281,6 +281,26 @@ fn snapshots_store_only_what_changed() {
 }
 
 #[test]
+fn a_database_made_before_the_rename_refuses_to_open() {
+    let dir = dir("renamed");
+    let db = open(&dir);
+    db.call(1, CREATE).unwrap();
+    drop(db);
+    let path = dir.join(FIRST_LOG);
+    let mut log = fs::read(&path).unwrap();
+    // The header as it was then: the old magic number, with its checksum.
+    log[..8].copy_from_slice(b"somedb02");
+    let crc = crc32c::crc32c(&log[..48]);
+    log[48..52].copy_from_slice(&crc.to_le_bytes());
+    fs::write(&path, &log).unwrap();
+    match Engine::<App>::open(&dir, small()) {
+        Err(OpenError::Corrupt(why)) => assert!(why.contains("earlier version"), "{why}"),
+        Err(e) => panic!("unexpected error: {e}"),
+        Ok(_) => panic!("opened a database in the old format"),
+    }
+}
+
+#[test]
 fn a_damaged_snapshot_refuses_to_open() {
     let dir = dir("snapshot");
     let options = Options {
@@ -837,7 +857,7 @@ fn decoding_noise_never_panics() {
                 })
                 .collect();
             if len >= 16 && rng.chance(80) {
-                snapshot[..8].copy_from_slice(b"somesna4");
+                snapshot[..8].copy_from_slice(b"dimesna1");
                 snapshot[8..16].fill(0);
             }
             // Often with a right length and checksum, to get past them.

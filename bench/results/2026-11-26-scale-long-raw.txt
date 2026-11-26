@@ -60,8 +60,8 @@ SAMPLE log_mb=64 window_s=600 t=58 debits=7221403 generation=17 logs=1 snapshot_
 SAMPLE log_mb=64 window_s=600 t=59 debits=7360981 generation=17 logs=1 snapshot_generation=17 snapshot_mb=30 disk_mb=533 rss_mb=1201 accounts=1000000
 SAMPLE log_mb=64 window_s=600 t=60 debits=7511167 generation=17 logs=1 snapshot_generation=17 snapshot_mb=30 disk_mb=533 rss_mb=1201 accounts=1000000
 SAMPLE log_mb=64 window_s=600 t=61 debits=7627156 generation=17 logs=1 snapshot_generation=17 snapshot_mb=30 disk_mb=533 rss_mb=1201 accounts=1000000
-RESULT system=somedb accounts=1000000 log_mb=64 window_s=600 seconds=60 scenario=hot connections=256 rate=0 ops_s=124971 p50_us=1863 p99_us=5721 p999_us=8931 max_us=44843 cpu_us=15.02 server_cores=1.88 load_cores=1.58 verified=yes
-RESULT system=somedb accounts=1000000 scenario=reopen log_mb=64 window_s=600 logs_left=1 open_ms=3337 balance_kept=yes
+RESULT system=dimedb accounts=1000000 log_mb=64 window_s=600 seconds=60 scenario=hot connections=256 rate=0 ops_s=124971 p50_us=1863 p99_us=5721 p999_us=8931 max_us=44843 cpu_us=15.02 server_cores=1.88 load_cores=1.58 verified=yes
+RESULT system=dimedb accounts=1000000 scenario=reopen log_mb=64 window_s=600 logs_left=1 open_ms=3337 balance_kept=yes
 SAMPLE log_mb=64 window_s=600 t=0 debits=2550 generation=24 logs=1 snapshot_generation=24 snapshot_mb=295 disk_mb=801 rss_mb=2805 accounts=10000000
 SAMPLE log_mb=64 window_s=600 t=1 debits=121830 generation=24 logs=1 snapshot_generation=24 snapshot_mb=295 disk_mb=801 rss_mb=2868 accounts=10000000
 SAMPLE log_mb=64 window_s=600 t=2 debits=215436 generation=25 logs=2 snapshot_generation=24 snapshot_mb=295 disk_mb=865 rss_mb=3163 accounts=10000000
@@ -123,5 +123,5 @@ SAMPLE log_mb=64 window_s=600 t=57 debits=5581170 generation=35 logs=1 snapshot_
 SAMPLE log_mb=64 window_s=600 t=58 debits=5708465 generation=35 logs=1 snapshot_generation=35 snapshot_mb=305 disk_mb=1069 rss_mb=3350 accounts=10000000
 SAMPLE log_mb=64 window_s=600 t=59 debits=5797216 generation=36 logs=2 snapshot_generation=35 snapshot_mb=305 disk_mb=1133 rss_mb=3656 accounts=10000000
 SAMPLE log_mb=64 window_s=600 t=60 debits=5863866 generation=36 logs=2 snapshot_generation=35 snapshot_mb=305 disk_mb=1178 rss_mb=3656 accounts=10000000
-RESULT system=somedb accounts=10000000 log_mb=64 window_s=600 seconds=60 scenario=hot connections=256 rate=0 ops_s=96623 p50_us=2092 p99_us=7947 p999_us=12407 max_us=68373 cpu_us=19.67 server_cores=1.90 load_cores=1.30 verified=yes
-RESULT system=somedb accounts=10000000 scenario=reopen log_mb=64 window_s=600 logs_left=2 open_ms=7234 balance_kept=yes
+RESULT system=dimedb accounts=10000000 log_mb=64 window_s=600 seconds=60 scenario=hot connections=256 rate=0 ops_s=96623 p50_us=2092 p99_us=7947 p999_us=12407 max_us=68373 cpu_us=19.67 server_cores=1.90 load_cores=1.30 verified=yes
+RESULT system=dimedb accounts=10000000 scenario=reopen log_mb=64 window_s=600 logs_left=2 open_ms=7234 balance_kept=yes

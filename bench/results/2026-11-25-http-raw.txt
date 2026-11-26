@@ -4,22 +4,22 @@
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
 # PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2
 # repetition 1, load before: 2.63 3.20 2.24
-RESULT system=somedb scenario=health connections=64 rate=0 ops_s=183495 p50_us=348 p99_us=509 p999_us=734 cpu_us=10.83 server_cores=1.99 load_cores=1.92 verified=yes
-RESULT system=somedb scenario=read connections=64 rate=0 ops_s=180261 p50_us=350 p99_us=513 p999_us=725 cpu_us=11.05 server_cores=1.99 load_cores=1.94 verified=yes
-RESULT system=somedb scenario=read connections=256 rate=0 ops_s=155666 p50_us=1603 p99_us=2197 p999_us=4902 cpu_us=12.75 server_cores=1.98 load_cores=1.87 verified=yes
-RESULT system=somedb scenario=mixed connections=64 rate=0 ops_s=134842 p50_us=370 p99_us=2665 p999_us=4379 cpu_us=14.52 server_cores=1.96 load_cores=1.74 verified=yes
-RESULT system=somedb scenario=mixed connections=256 rate=0 ops_s=151596 p50_us=1464 p99_us=5554 p999_us=8215 cpu_us=13.18 server_cores=2.00 load_cores=1.80 verified=yes
-RESULT system=somedb scenario=spread connections=1 rate=0 ops_s=3168 p50_us=307 p99_us=509 p999_us=1014 cpu_us=111.10 server_cores=0.35 load_cores=0.16 verified=yes
-RESULT system=somedb scenario=spread connections=64 rate=0 ops_s=77069 p50_us=757 p99_us=1627 p999_us=2588 cpu_us=15.73 server_cores=1.21 load_cores=0.99 verified=yes
-RESULT system=somedb scenario=spread connections=256 rate=0 ops_s=118005 p50_us=2071 p99_us=4359 p999_us=6399 cpu_us=15.64 server_cores=1.85 load_cores=1.54 verified=yes
-RESULT system=somedb scenario=spread connections=1000 rate=0 ops_s=125997 p50_us=7722 p99_us=12912 p999_us=14825 cpu_us=15.13 server_cores=1.91 load_cores=1.57 verified=yes
-RESULT system=somedb scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=349 p99_us=742 p999_us=1377 cpu_us=45.00 server_cores=0.45 load_cores=2.00 verified=yes
-RESULT system=somedb scenario=hot connections=1 rate=0 ops_s=3264 p50_us=297 p99_us=521 p999_us=980 cpu_us=100.50 server_cores=0.33 load_cores=0.14 verified=yes
-RESULT system=somedb scenario=hot connections=64 rate=0 ops_s=79955 p50_us=733 p99_us=1534 p999_us=2322 cpu_us=15.56 server_cores=1.24 load_cores=1.07 verified=yes
-RESULT system=somedb scenario=hot connections=256 rate=0 ops_s=137242 p50_us=1774 p99_us=3962 p999_us=6519 cpu_us=13.68 server_cores=1.88 load_cores=1.64 verified=yes
-RESULT system=somedb scenario=hot connections=1000 rate=0 ops_s=97402 p50_us=8409 p99_us=27916 p999_us=43193 cpu_us=17.60 server_cores=1.71 load_cores=1.21 verified=yes
-RESULT system=somedb scenario=hot connections=256 rate=1000 ops_s=1000 p50_us=327 p99_us=612 p999_us=1652 cpu_us=380.00 server_cores=0.38 load_cores=2.00 verified=yes
-RESULT system=somedb scenario=hot connections=256 rate=10000 ops_s=10000 p50_us=344 p99_us=967 p999_us=2881 cpu_us=43.40 server_cores=0.43 load_cores=2.00 verified=yes
+RESULT system=dimedb scenario=health connections=64 rate=0 ops_s=183495 p50_us=348 p99_us=509 p999_us=734 cpu_us=10.83 server_cores=1.99 load_cores=1.92 verified=yes
+RESULT system=dimedb scenario=read connections=64 rate=0 ops_s=180261 p50_us=350 p99_us=513 p999_us=725 cpu_us=11.05 server_cores=1.99 load_cores=1.94 verified=yes
+RESULT system=dimedb scenario=read connections=256 rate=0 ops_s=155666 p50_us=1603 p99_us=2197 p999_us=4902 cpu_us=12.75 server_cores=1.98 load_cores=1.87 verified=yes
+RESULT system=dimedb scenario=mixed connections=64 rate=0 ops_s=134842 p50_us=370 p99_us=2665 p999_us=4379 cpu_us=14.52 server_cores=1.96 load_cores=1.74 verified=yes
+RESULT system=dimedb scenario=mixed connections=256 rate=0 ops_s=151596 p50_us=1464 p99_us=5554 p999_us=8215 cpu_us=13.18 server_cores=2.00 load_cores=1.80 verified=yes
+RESULT system=dimedb scenario=spread connections=1 rate=0 ops_s=3168 p50_us=307 p99_us=509 p999_us=1014 cpu_us=111.10 server_cores=0.35 load_cores=0.16 verified=yes
+RESULT system=dimedb scenario=spread connections=64 rate=0 ops_s=77069 p50_us=757 p99_us=1627 p999_us=2588 cpu_us=15.73 server_cores=1.21 load_cores=0.99 verified=yes
+RESULT system=dimedb scenario=spread connections=256 rate=0 ops_s=118005 p50_us=2071 p99_us=4359 p999_us=6399 cpu_us=15.64 server_cores=1.85 load_cores=1.54 verified=yes
+RESULT system=dimedb scenario=spread connections=1000 rate=0 ops_s=125997 p50_us=7722 p99_us=12912 p999_us=14825 cpu_us=15.13 server_cores=1.91 load_cores=1.57 verified=yes
+RESULT system=dimedb scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=349 p99_us=742 p999_us=1377 cpu_us=45.00 server_cores=0.45 load_cores=2.00 verified=yes
+RESULT system=dimedb scenario=hot connections=1 rate=0 ops_s=3264 p50_us=297 p99_us=521 p999_us=980 cpu_us=100.50 server_cores=0.33 load_cores=0.14 verified=yes
+RESULT system=dimedb scenario=hot connections=64 rate=0 ops_s=79955 p50_us=733 p99_us=1534 p999_us=2322 cpu_us=15.56 server_cores=1.24 load_cores=1.07 verified=yes
+RESULT system=dimedb scenario=hot connections=256 rate=0 ops_s=137242 p50_us=1774 p99_us=3962 p999_us=6519 cpu_us=13.68 server_cores=1.88 load_cores=1.64 verified=yes
+RESULT system=dimedb scenario=hot connections=1000 rate=0 ops_s=97402 p50_us=8409 p99_us=27916 p999_us=43193 cpu_us=17.60 server_cores=1.71 load_cores=1.21 verified=yes
+RESULT system=dimedb scenario=hot connections=256 rate=1000 ops_s=1000 p50_us=327 p99_us=612 p999_us=1652 cpu_us=380.00 server_cores=0.38 load_cores=2.00 verified=yes
+RESULT system=dimedb scenario=hot connections=256 rate=10000 ops_s=10000 p50_us=344 p99_us=967 p999_us=2881 cpu_us=43.40 server_cores=0.43 load_cores=2.00 verified=yes
 # postgres 18.7 (Debian 18.7-1.pgdg13+5) fsync=on synchronous_commit=on wal_sync_method=fdatasync
 RESULT system=postgres scenario=read connections=64 rate=0 ops_s=58381 p50_us=1043 p99_us=2243 p999_us=3017 cpu_us=32.44 server_cores=1.89 load_cores=0.80 verified=yes
 RESULT system=postgres scenario=read connections=256 rate=0 ops_s=62112 p50_us=3944 p99_us=8301 p999_us=10118 cpu_us=30.56 server_cores=1.90 load_cores=0.85 verified=yes
@@ -69,22 +69,22 @@ RESULT system=redis scenario=hot connections=1000 rate=0 ops_s=60089 p50_us=1633
 RESULT system=redis scenario=hot connections=256 rate=1000 ops_s=1000 p50_us=779 p99_us=1830 p999_us=2795 cpu_us=372.00 server_cores=0.37 load_cores=2.00 verified=yes
 RESULT system=redis scenario=hot connections=256 rate=10000 ops_s=10000 p50_us=1028 p99_us=2302 p999_us=3214 cpu_us=72.40 server_cores=0.72 load_cores=2.00 verified=yes
 # repetition 2, load before: 3.55 4.04 3.13
-RESULT system=somedb scenario=health connections=64 rate=0 ops_s=173744 p50_us=357 p99_us=524 p999_us=827 cpu_us=11.42 server_cores=1.98 load_cores=1.95 verified=yes
-RESULT system=somedb scenario=read connections=64 rate=0 ops_s=159385 p50_us=391 p99_us=551 p999_us=804 cpu_us=12.51 server_cores=1.99 load_cores=1.88 verified=yes
-RESULT system=somedb scenario=read connections=256 rate=0 ops_s=161722 p50_us=1565 p99_us=2123 p999_us=2577 cpu_us=12.32 server_cores=1.99 load_cores=1.93 verified=yes
-RESULT system=somedb scenario=mixed connections=64 rate=0 ops_s=141073 p50_us=353 p99_us=2532 p999_us=4551 cpu_us=13.81 server_cores=1.95 load_cores=1.75 verified=yes
-RESULT system=somedb scenario=mixed connections=256 rate=0 ops_s=148035 p50_us=1513 p99_us=5501 p999_us=7822 cpu_us=13.48 server_cores=2.00 load_cores=1.90 verified=yes
-RESULT system=somedb scenario=spread connections=1 rate=0 ops_s=3196 p50_us=299 p99_us=544 p999_us=1846 cpu_us=135.78 server_cores=0.43 load_cores=0.24 verified=yes
-RESULT system=somedb scenario=spread connections=64 rate=0 ops_s=75679 p50_us=766 p99_us=1800 p999_us=2719 cpu_us=16.68 server_cores=1.26 load_cores=1.08 verified=yes
-RESULT system=somedb scenario=spread connections=256 rate=0 ops_s=127368 p50_us=1954 p99_us=3333 p999_us=5185 cpu_us=14.92 server_cores=1.90 load_cores=1.60 verified=yes
-RESULT system=somedb scenario=spread connections=1000 rate=0 ops_s=145652 p50_us=6656 p99_us=11168 p999_us=13041 cpu_us=13.14 server_cores=1.91 load_cores=1.61 verified=yes
-RESULT system=somedb scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=331 p99_us=69372 p999_us=116367 cpu_us=50.00 server_cores=0.50 load_cores=1.99 verified=yes
-RESULT system=somedb scenario=hot connections=1 rate=0 ops_s=3478 p50_us=280 p99_us=439 p999_us=1080 cpu_us=87.98 server_cores=0.31 load_cores=0.14 verified=yes
-RESULT system=somedb scenario=hot connections=64 rate=0 ops_s=77121 p50_us=756 p99_us=1471 p999_us=1826 cpu_us=16.34 server_cores=1.26 load_cores=1.03 verified=yes
-RESULT system=somedb scenario=hot connections=256 rate=0 ops_s=134858 p50_us=1818 p99_us=3713 p999_us=5834 cpu_us=13.84 server_cores=1.87 load_cores=1.63 verified=yes
-RESULT system=somedb scenario=hot connections=1000 rate=0 ops_s=136246 p50_us=7102 p99_us=12138 p999_us=17470 cpu_us=14.22 server_cores=1.94 load_cores=1.69 verified=yes
-RESULT system=somedb scenario=hot connections=256 rate=1000 ops_s=1000 p50_us=340 p99_us=701 p999_us=1705 cpu_us=296.00 server_cores=0.30 load_cores=2.00 verified=yes
-RESULT system=somedb scenario=hot connections=256 rate=10000 ops_s=10000 p50_us=338 p99_us=779 p999_us=1580 cpu_us=52.40 server_cores=0.52 load_cores=2.00 verified=yes
+RESULT system=dimedb scenario=health connections=64 rate=0 ops_s=173744 p50_us=357 p99_us=524 p999_us=827 cpu_us=11.42 server_cores=1.98 load_cores=1.95 verified=yes
+RESULT system=dimedb scenario=read connections=64 rate=0 ops_s=159385 p50_us=391 p99_us=551 p999_us=804 cpu_us=12.51 server_cores=1.99 load_cores=1.88 verified=yes
+RESULT system=dimedb scenario=read connections=256 rate=0 ops_s=161722 p50_us=1565 p99_us=2123 p999_us=2577 cpu_us=12.32 server_cores=1.99 load_cores=1.93 verified=yes
+RESULT system=dimedb scenario=mixed connections=64 rate=0 ops_s=141073 p50_us=353 p99_us=2532 p999_us=4551 cpu_us=13.81 server_cores=1.95 load_cores=1.75 verified=yes
+RESULT system=dimedb scenario=mixed connections=256 rate=0 ops_s=148035 p50_us=1513 p99_us=5501 p999_us=7822 cpu_us=13.48 server_cores=2.00 load_cores=1.90 verified=yes
+RESULT system=dimedb scenario=spread connections=1 rate=0 ops_s=3196 p50_us=299 p99_us=544 p999_us=1846 cpu_us=135.78 server_cores=0.43 load_cores=0.24 verified=yes
+RESULT system=dimedb scenario=spread connections=64 rate=0 ops_s=75679 p50_us=766 p99_us=1800 p999_us=2719 cpu_us=16.68 server_cores=1.26 load_cores=1.08 verified=yes
+RESULT system=dimedb scenario=spread connections=256 rate=0 ops_s=127368 p50_us=1954 p99_us=3333 p999_us=5185 cpu_us=14.92 server_cores=1.90 load_cores=1.60 verified=yes
+RESULT system=dimedb scenario=spread connections=1000 rate=0 ops_s=145652 p50_us=6656 p99_us=11168 p999_us=13041 cpu_us=13.14 server_cores=1.91 load_cores=1.61 verified=yes
+RESULT system=dimedb scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=331 p99_us=69372 p999_us=116367 cpu_us=50.00 server_cores=0.50 load_cores=1.99 verified=yes
+RESULT system=dimedb scenario=hot connections=1 rate=0 ops_s=3478 p50_us=280 p99_us=439 p999_us=1080 cpu_us=87.98 server_cores=0.31 load_cores=0.14 verified=yes
+RESULT system=dimedb scenario=hot connections=64 rate=0 ops_s=77121 p50_us=756 p99_us=1471 p999_us=1826 cpu_us=16.34 server_cores=1.26 load_cores=1.03 verified=yes
+RESULT system=dimedb scenario=hot connections=256 rate=0 ops_s=134858 p50_us=1818 p99_us=3713 p999_us=5834 cpu_us=13.84 server_cores=1.87 load_cores=1.63 verified=yes
+RESULT system=dimedb scenario=hot connections=1000 rate=0 ops_s=136246 p50_us=7102 p99_us=12138 p999_us=17470 cpu_us=14.22 server_cores=1.94 load_cores=1.69 verified=yes
+RESULT system=dimedb scenario=hot connections=256 rate=1000 ops_s=1000 p50_us=340 p99_us=701 p999_us=1705 cpu_us=296.00 server_cores=0.30 load_cores=2.00 verified=yes
+RESULT system=dimedb scenario=hot connections=256 rate=10000 ops_s=10000 p50_us=338 p99_us=779 p999_us=1580 cpu_us=52.40 server_cores=0.52 load_cores=2.00 verified=yes
 # postgres 18.7 (Debian 18.7-1.pgdg13+5) fsync=on synchronous_commit=on wal_sync_method=fdatasync
 RESULT system=postgres scenario=read connections=64 rate=0 ops_s=61668 p50_us=998 p99_us=2035 p999_us=2603 cpu_us=30.55 server_cores=1.88 load_cores=0.82 verified=yes
 RESULT system=postgres scenario=read connections=256 rate=0 ops_s=67477 p50_us=3634 p99_us=7662 p999_us=9959 cpu_us=28.07 server_cores=1.89 load_cores=0.88 verified=yes
@@ -134,22 +134,22 @@ RESULT system=redis scenario=hot connections=1000 rate=0 ops_s=63570 p50_us=1549
 RESULT system=redis scenario=hot connections=256 rate=1000 ops_s=1000 p50_us=788 p99_us=1708 p999_us=2653 cpu_us=690.00 server_cores=0.69 load_cores=2.00 verified=yes
 RESULT system=redis scenario=hot connections=256 rate=10000 ops_s=10000 p50_us=886 p99_us=1458 p999_us=2079 cpu_us=93.80 server_cores=0.94 load_cores=2.00 verified=yes
 # repetition 3, load before: 3.85 4.19 3.60
-RESULT system=somedb scenario=health connections=64 rate=0 ops_s=172115 p50_us=361 p99_us=518 p999_us=836 cpu_us=11.54 server_cores=1.99 load_cores=1.95 verified=yes
-RESULT system=somedb scenario=read connections=64 rate=0 ops_s=162811 p50_us=384 p99_us=551 p999_us=781 cpu_us=12.24 server_cores=1.99 load_cores=1.91 verified=yes
-RESULT system=somedb scenario=read connections=256 rate=0 ops_s=161032 p50_us=1557 p99_us=2073 p999_us=3305 cpu_us=12.41 server_cores=2.00 load_cores=1.95 verified=yes
-RESULT system=somedb scenario=mixed connections=64 rate=0 ops_s=146548 p50_us=338 p99_us=2424 p999_us=4058 cpu_us=13.31 server_cores=1.95 load_cores=1.77 verified=yes
-RESULT system=somedb scenario=mixed connections=256 rate=0 ops_s=152415 p50_us=1461 p99_us=5461 p999_us=7984 cpu_us=13.11 server_cores=2.00 load_cores=1.86 verified=yes
-RESULT system=somedb scenario=spread connections=1 rate=0 ops_s=3429 p50_us=285 p99_us=441 p999_us=860 cpu_us=95.66 server_cores=0.33 load_cores=0.15 verified=yes
-RESULT system=somedb scenario=spread connections=64 rate=0 ops_s=71520 p50_us=824 p99_us=1817 p999_us=2862 cpu_us=17.28 server_cores=1.24 load_cores=1.03 verified=yes
-RESULT system=somedb scenario=spread connections=256 rate=0 ops_s=133586 p50_us=1850 p99_us=3790 p999_us=5979 cpu_us=13.95 server_cores=1.86 load_cores=1.63 verified=yes
-RESULT system=somedb scenario=spread connections=1000 rate=0 ops_s=135164 p50_us=7229 p99_us=11401 p999_us=13406 cpu_us=14.20 server_cores=1.92 load_cores=1.64 verified=yes
-RESULT system=somedb scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=302 p99_us=763 p999_us=2225 cpu_us=80.80 server_cores=0.81 load_cores=2.00 verified=yes
-RESULT system=somedb scenario=hot connections=1 rate=0 ops_s=3290 p50_us=298 p99_us=451 p999_us=703 cpu_us=108.20 server_cores=0.36 load_cores=0.14 verified=yes
-RESULT system=somedb scenario=hot connections=64 rate=0 ops_s=84610 p50_us=696 p99_us=1417 p999_us=1831 cpu_us=15.67 server_cores=1.33 load_cores=1.11 verified=yes
-RESULT system=somedb scenario=hot connections=256 rate=0 ops_s=125581 p50_us=1954 p99_us=3670 p999_us=4886 cpu_us=14.87 server_cores=1.87 load_cores=1.55 verified=yes
-RESULT system=somedb scenario=hot connections=1000 rate=0 ops_s=131637 p50_us=7358 p99_us=12338 p999_us=15074 cpu_us=14.51 server_cores=1.91 load_cores=1.67 verified=yes
-RESULT system=somedb scenario=hot connections=256 rate=1000 ops_s=1000 p50_us=356 p99_us=692 p999_us=1445 cpu_us=76.00 server_cores=0.08 load_cores=2.00 verified=yes
-RESULT system=somedb scenario=hot connections=256 rate=10000 ops_s=10000 p50_us=362 p99_us=1126 p999_us=2589 cpu_us=44.20 server_cores=0.44 load_cores=2.00 verified=yes
+RESULT system=dimedb scenario=health connections=64 rate=0 ops_s=172115 p50_us=361 p99_us=518 p999_us=836 cpu_us=11.54 server_cores=1.99 load_cores=1.95 verified=yes
+RESULT system=dimedb scenario=read connections=64 rate=0 ops_s=162811 p50_us=384 p99_us=551 p999_us=781 cpu_us=12.24 server_cores=1.99 load_cores=1.91 verified=yes
+RESULT system=dimedb scenario=read connections=256 rate=0 ops_s=161032 p50_us=1557 p99_us=2073 p999_us=3305 cpu_us=12.41 server_cores=2.00 load_cores=1.95 verified=yes
+RESULT system=dimedb scenario=mixed connections=64 rate=0 ops_s=146548 p50_us=338 p99_us=2424 p999_us=4058 cpu_us=13.31 server_cores=1.95 load_cores=1.77 verified=yes
+RESULT system=dimedb scenario=mixed connections=256 rate=0 ops_s=152415 p50_us=1461 p99_us=5461 p999_us=7984 cpu_us=13.11 server_cores=2.00 load_cores=1.86 verified=yes
+RESULT system=dimedb scenario=spread connections=1 rate=0 ops_s=3429 p50_us=285 p99_us=441 p999_us=860 cpu_us=95.66 server_cores=0.33 load_cores=0.15 verified=yes
+RESULT system=dimedb scenario=spread connections=64 rate=0 ops_s=71520 p50_us=824 p99_us=1817 p999_us=2862 cpu_us=17.28 server_cores=1.24 load_cores=1.03 verified=yes
+RESULT system=dimedb scenario=spread connections=256 rate=0 ops_s=133586 p50_us=1850 p99_us=3790 p999_us=5979 cpu_us=13.95 server_cores=1.86 load_cores=1.63 verified=yes
+RESULT system=dimedb scenario=spread connections=1000 rate=0 ops_s=135164 p50_us=7229 p99_us=11401 p999_us=13406 cpu_us=14.20 server_cores=1.92 load_cores=1.64 verified=yes
+RESULT system=dimedb scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=302 p99_us=763 p999_us=2225 cpu_us=80.80 server_cores=0.81 load_cores=2.00 verified=yes
+RESULT system=dimedb scenario=hot connections=1 rate=0 ops_s=3290 p50_us=298 p99_us=451 p999_us=703 cpu_us=108.20 server_cores=0.36 load_cores=0.14 verified=yes
+RESULT system=dimedb scenario=hot connections=64 rate=0 ops_s=84610 p50_us=696 p99_us=1417 p999_us=1831 cpu_us=15.67 server_cores=1.33 load_cores=1.11 verified=yes
+RESULT system=dimedb scenario=hot connections=256 rate=0 ops_s=125581 p50_us=1954 p99_us=3670 p999_us=4886 cpu_us=14.87 server_cores=1.87 load_cores=1.55 verified=yes
+RESULT system=dimedb scenario=hot connections=1000 rate=0 ops_s=131637 p50_us=7358 p99_us=12338 p999_us=15074 cpu_us=14.51 server_cores=1.91 load_cores=1.67 verified=yes
+RESULT system=dimedb scenario=hot connections=256 rate=1000 ops_s=1000 p50_us=356 p99_us=692 p999_us=1445 cpu_us=76.00 server_cores=0.08 load_cores=2.00 verified=yes
+RESULT system=dimedb scenario=hot connections=256 rate=10000 ops_s=10000 p50_us=362 p99_us=1126 p999_us=2589 cpu_us=44.20 server_cores=0.44 load_cores=2.00 verified=yes
 # postgres 18.7 (Debian 18.7-1.pgdg13+5) fsync=on synchronous_commit=on wal_sync_method=fdatasync
 RESULT system=postgres scenario=read connections=64 rate=0 ops_s=56394 p50_us=1091 p99_us=2229 p999_us=2849 cpu_us=33.34 server_cores=1.88 load_cores=0.83 verified=yes
 RESULT system=postgres scenario=read connections=256 rate=0 ops_s=59830 p50_us=4101 p99_us=8505 p999_us=10749 cpu_us=31.82 server_cores=1.90 load_cores=0.80 verified=yes

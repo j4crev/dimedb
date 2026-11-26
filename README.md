@@ -1,6 +1,7 @@
 # dimeDB
 
-**D**urable **I**n-**M**emory **E**mbedded **D**ata**B**ase.
+**D**urable **I**n-**M**emory **E**mbedded **D**ata**B**ase. Called somedb until
+2026-11-26.
 
 An experiment: a database compiled together with its application, so that
 there is no query language, protocol or process boundary between them. This is
@@ -163,9 +164,9 @@ forgotten IDs refuses to open that way.
 | `spare` | Zeros, ready to become the next log |
 | `LOCK` | Keeps a second process out |
 
-The log size is `Options::log_size`, or `--log-mb` (64). Directories made by the
-first version are refused, as are those holding a snapshot made before deltas.
-There is no conversion.
+The log size is `Options::log_size`, or `--log-mb` (64). Directories made before
+the rename to dimeDB are refused, as are those made by earlier formats. There is
+no conversion.
 
 ## Use it as a library
 
@@ -294,8 +295,6 @@ cargo run --release --bin bench -- recover data/recover   # opening, snapshots
 `ACCOUNTS` sets how many accounts `compare-http.sh` and `long-run.sh` use (10000);
 `compare-scale.sh` takes a list in `ACCOUNTS_LIST`. At 10 million, TigerBeetle as
 set up here reserves 8 GiB of memory.
-
-Results from before the rename on 2026-11-26 call it somedb.
 
 Results: [dimeDB against the others in one chart](bench/results/2026-11-26-dimedb-vs-rivals.html)
 (synthetic, from the next two),

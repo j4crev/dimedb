@@ -4,11 +4,11 @@
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
 # TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB; net.core.rmem_max=8388608 wmem_max=8388608
 # accounts 1000000, repetition 1, load before: 1.74 2.23 1.89
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=1 ops_s=4004 p50_us=241 p99_us=405 batch=1.0 reopen_ms=5040 fill_s=1 peak_rss_mb=1599 snapshot_ms=293 snapshot_mb=30 verified=yes
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=16 ops_s=36481 p50_us=423 p99_us=757 batch=8.0 reopen_ms=5040 fill_s=1 peak_rss_mb=1599 snapshot_ms=256 snapshot_mb=30 verified=yes
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=256 ops_s=369759 p50_us=612 p99_us=2999 batch=126.4 reopen_ms=5040 fill_s=1 peak_rss_mb=1599 snapshot_ms=516 snapshot_mb=30 verified=yes
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=1000 ops_s=601472 p50_us=1360 p99_us=8168 batch=308.9 reopen_ms=5040 fill_s=1 peak_rss_mb=1599 snapshot_ms=552 snapshot_mb=30 verified=yes
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=10000 ops_s=608124 p50_us=14647 p99_us=81587 batch=269.1 reopen_ms=5040 fill_s=1 peak_rss_mb=1599 snapshot_ms=574 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=1 ops_s=4004 p50_us=241 p99_us=405 batch=1.0 reopen_ms=5040 fill_s=1 peak_rss_mb=1599 snapshot_ms=293 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=16 ops_s=36481 p50_us=423 p99_us=757 batch=8.0 reopen_ms=5040 fill_s=1 peak_rss_mb=1599 snapshot_ms=256 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=256 ops_s=369759 p50_us=612 p99_us=2999 batch=126.4 reopen_ms=5040 fill_s=1 peak_rss_mb=1599 snapshot_ms=516 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=1000 ops_s=601472 p50_us=1360 p99_us=8168 batch=308.9 reopen_ms=5040 fill_s=1 peak_rss_mb=1599 snapshot_ms=552 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=10000 ops_s=608124 p50_us=14647 p99_us=81587 batch=269.1 reopen_ms=5040 fill_s=1 peak_rss_mb=1599 snapshot_ms=574 snapshot_mb=30 verified=yes
 RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=1 ops_s=3074 p50_us=296 p99_us=654 batch=1.0 reopen_ms=0 fill_s=0 verified=yes
 RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=16 ops_s=13542 p50_us=924 p99_us=11120 batch=8.2 reopen_ms=0 fill_s=0 verified=yes
 RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=256 ops_s=30123 p50_us=5775 p99_us=19902 batch=128.3 reopen_ms=0 fill_s=0 verified=yes
@@ -30,11 +30,11 @@ RESULT system=tigerbeetle-direct scenario=hot accounts=1000000 mode=plain outsta
 RESULT system=tigerbeetle-own scenario=spread accounts=1000000 batch=8189 ops_s=200847 batch_p50_ms=34 batch_p99_ms=64
 # tigerbeetle own accounts=1000000: peak_rss_mb=6168 file_mb=4144 buffer_warnings=0
 # accounts 1000000, repetition 2, load before: 1.19 1.71 1.75
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=1 ops_s=4022 p50_us=238 p99_us=442 batch=1.0 reopen_ms=5785 fill_s=1 peak_rss_mb=1569 snapshot_ms=371 snapshot_mb=30 verified=yes
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=16 ops_s=36712 p50_us=414 p99_us=825 batch=8.0 reopen_ms=5785 fill_s=1 peak_rss_mb=1569 snapshot_ms=249 snapshot_mb=30 verified=yes
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=256 ops_s=391172 p50_us=591 p99_us=2159 batch=126.2 reopen_ms=5785 fill_s=1 peak_rss_mb=1569 snapshot_ms=491 snapshot_mb=30 verified=yes
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=1000 ops_s=554719 p50_us=1576 p99_us=8979 batch=239.4 reopen_ms=5785 fill_s=1 peak_rss_mb=1569 snapshot_ms=668 snapshot_mb=30 verified=yes
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=10000 ops_s=492036 p50_us=15996 p99_us=109165 batch=242.5 reopen_ms=5785 fill_s=1 peak_rss_mb=1569 snapshot_ms=546 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=1 ops_s=4022 p50_us=238 p99_us=442 batch=1.0 reopen_ms=5785 fill_s=1 peak_rss_mb=1569 snapshot_ms=371 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=16 ops_s=36712 p50_us=414 p99_us=825 batch=8.0 reopen_ms=5785 fill_s=1 peak_rss_mb=1569 snapshot_ms=249 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=256 ops_s=391172 p50_us=591 p99_us=2159 batch=126.2 reopen_ms=5785 fill_s=1 peak_rss_mb=1569 snapshot_ms=491 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=1000 ops_s=554719 p50_us=1576 p99_us=8979 batch=239.4 reopen_ms=5785 fill_s=1 peak_rss_mb=1569 snapshot_ms=668 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=10000 ops_s=492036 p50_us=15996 p99_us=109165 batch=242.5 reopen_ms=5785 fill_s=1 peak_rss_mb=1569 snapshot_ms=546 snapshot_mb=30 verified=yes
 RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=1 ops_s=2737 p50_us=317 p99_us=1315 batch=1.0 reopen_ms=0 fill_s=0 verified=yes
 RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=16 ops_s=16130 p50_us=796 p99_us=10146 batch=8.4 reopen_ms=0 fill_s=0 verified=yes
 RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=256 ops_s=29790 p50_us=5734 p99_us=19881 batch=128.2 reopen_ms=0 fill_s=0 verified=yes
@@ -56,11 +56,11 @@ RESULT system=tigerbeetle-direct scenario=hot accounts=1000000 mode=plain outsta
 RESULT system=tigerbeetle-own scenario=spread accounts=1000000 batch=8189 ops_s=219774 batch_p50_ms=31 batch_p99_ms=64
 # tigerbeetle own accounts=1000000: peak_rss_mb=6168 file_mb=4146 buffer_warnings=0
 # accounts 1000000, repetition 3, load before: 2.07 1.80 1.76
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=1 ops_s=3886 p50_us=246 p99_us=454 batch=1.0 reopen_ms=4764 fill_s=0 peak_rss_mb=1556 snapshot_ms=282 snapshot_mb=30 verified=yes
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=16 ops_s=37369 p50_us=416 p99_us=672 batch=8.0 reopen_ms=4764 fill_s=0 peak_rss_mb=1556 snapshot_ms=322 snapshot_mb=30 verified=yes
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=256 ops_s=390771 p50_us=582 p99_us=2529 batch=126.6 reopen_ms=4764 fill_s=0 peak_rss_mb=1556 snapshot_ms=592 snapshot_mb=30 verified=yes
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=1000 ops_s=566133 p50_us=1568 p99_us=9091 batch=252.9 reopen_ms=4764 fill_s=0 peak_rss_mb=1556 snapshot_ms=581 snapshot_mb=30 verified=yes
-RESULT system=somedb scenario=spread accounts=1000000 mode=group outstanding=10000 ops_s=509220 p50_us=16343 p99_us=104472 batch=246.8 reopen_ms=4764 fill_s=0 peak_rss_mb=1556 snapshot_ms=570 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=1 ops_s=3886 p50_us=246 p99_us=454 batch=1.0 reopen_ms=4764 fill_s=0 peak_rss_mb=1556 snapshot_ms=282 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=16 ops_s=37369 p50_us=416 p99_us=672 batch=8.0 reopen_ms=4764 fill_s=0 peak_rss_mb=1556 snapshot_ms=322 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=256 ops_s=390771 p50_us=582 p99_us=2529 batch=126.6 reopen_ms=4764 fill_s=0 peak_rss_mb=1556 snapshot_ms=592 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=1000 ops_s=566133 p50_us=1568 p99_us=9091 batch=252.9 reopen_ms=4764 fill_s=0 peak_rss_mb=1556 snapshot_ms=581 snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=spread accounts=1000000 mode=group outstanding=10000 ops_s=509220 p50_us=16343 p99_us=104472 batch=246.8 reopen_ms=4764 fill_s=0 peak_rss_mb=1556 snapshot_ms=570 snapshot_mb=30 verified=yes
 RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=1 ops_s=3221 p50_us=289 p99_us=496 batch=1.0 reopen_ms=0 fill_s=0 verified=yes
 RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=16 ops_s=15216 p50_us=846 p99_us=10377 batch=8.0 reopen_ms=0 fill_s=0 verified=yes
 RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=256 ops_s=29911 p50_us=5983 p99_us=19718 batch=128.2 reopen_ms=0 fill_s=0 verified=yes
@@ -82,11 +82,11 @@ RESULT system=tigerbeetle-direct scenario=hot accounts=1000000 mode=plain outsta
 RESULT system=tigerbeetle-own scenario=spread accounts=1000000 batch=8189 ops_s=218230 batch_p50_ms=31 batch_p99_ms=65
 # tigerbeetle own accounts=1000000: peak_rss_mb=6168 file_mb=4151 buffer_warnings=0
 # accounts 10000000, repetition 1, load before: 1.58 1.65 1.71
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=1 ops_s=4283 p50_us=220 p99_us=429 batch=1.0 reopen_ms=10083 fill_s=10 peak_rss_mb=4291 snapshot_ms=1901 snapshot_mb=305 verified=yes
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=16 ops_s=36833 p50_us=419 p99_us=689 batch=8.0 reopen_ms=10083 fill_s=10 peak_rss_mb=4291 snapshot_ms=1545 snapshot_mb=305 verified=yes
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=256 ops_s=338848 p50_us=698 p99_us=2023 batch=125.6 reopen_ms=10083 fill_s=10 peak_rss_mb=4291 snapshot_ms=2135 snapshot_mb=305 verified=yes
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=1000 ops_s=464394 p50_us=1850 p99_us=7848 batch=280.3 reopen_ms=10083 fill_s=10 peak_rss_mb=4291 snapshot_ms=3231 snapshot_mb=305 verified=yes
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=10000 ops_s=459522 p50_us=18600 p99_us=94333 batch=293.2 reopen_ms=10083 fill_s=10 peak_rss_mb=4291 snapshot_ms=3121 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=1 ops_s=4283 p50_us=220 p99_us=429 batch=1.0 reopen_ms=10083 fill_s=10 peak_rss_mb=4291 snapshot_ms=1901 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=16 ops_s=36833 p50_us=419 p99_us=689 batch=8.0 reopen_ms=10083 fill_s=10 peak_rss_mb=4291 snapshot_ms=1545 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=256 ops_s=338848 p50_us=698 p99_us=2023 batch=125.6 reopen_ms=10083 fill_s=10 peak_rss_mb=4291 snapshot_ms=2135 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=1000 ops_s=464394 p50_us=1850 p99_us=7848 batch=280.3 reopen_ms=10083 fill_s=10 peak_rss_mb=4291 snapshot_ms=3231 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=10000 ops_s=459522 p50_us=18600 p99_us=94333 batch=293.2 reopen_ms=10083 fill_s=10 peak_rss_mb=4291 snapshot_ms=3121 snapshot_mb=305 verified=yes
 RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=1 ops_s=3019 p50_us=299 p99_us=676 batch=1.0 reopen_ms=0 fill_s=3 verified=yes
 RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=16 ops_s=15711 p50_us=779 p99_us=12179 batch=8.3 reopen_ms=0 fill_s=3 verified=yes
 RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=256 ops_s=27773 p50_us=5571 p99_us=23255 batch=128.3 reopen_ms=0 fill_s=3 verified=yes
@@ -108,11 +108,11 @@ RESULT system=tigerbeetle-direct scenario=hot accounts=10000000 mode=plain outst
 RESULT system=tigerbeetle-own scenario=spread accounts=10000000 batch=8189 ops_s=39288 batch_p50_ms=217 batch_p99_ms=293
 # tigerbeetle own accounts=10000000: peak_rss_mb=6168 file_mb=10439 buffer_warnings=0
 # accounts 10000000, repetition 2, load before: 2.61 2.01 1.81
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=1 ops_s=4136 p50_us=231 p99_us=436 batch=1.0 reopen_ms=9027 fill_s=11 peak_rss_mb=4170 snapshot_ms=1751 snapshot_mb=305 verified=yes
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=16 ops_s=36630 p50_us=419 p99_us=780 batch=8.0 reopen_ms=9027 fill_s=11 peak_rss_mb=4170 snapshot_ms=1744 snapshot_mb=305 verified=yes
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=256 ops_s=338982 p50_us=700 p99_us=2349 batch=126.1 reopen_ms=9027 fill_s=11 peak_rss_mb=4170 snapshot_ms=2224 snapshot_mb=305 verified=yes
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=1000 ops_s=494895 p50_us=1786 p99_us=5583 batch=314.8 reopen_ms=9027 fill_s=11 peak_rss_mb=4170 snapshot_ms=1985 snapshot_mb=305 verified=yes
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=10000 ops_s=449907 p50_us=18993 p99_us=90297 batch=267.2 reopen_ms=9027 fill_s=11 peak_rss_mb=4170 snapshot_ms=3776 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=1 ops_s=4136 p50_us=231 p99_us=436 batch=1.0 reopen_ms=9027 fill_s=11 peak_rss_mb=4170 snapshot_ms=1751 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=16 ops_s=36630 p50_us=419 p99_us=780 batch=8.0 reopen_ms=9027 fill_s=11 peak_rss_mb=4170 snapshot_ms=1744 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=256 ops_s=338982 p50_us=700 p99_us=2349 batch=126.1 reopen_ms=9027 fill_s=11 peak_rss_mb=4170 snapshot_ms=2224 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=1000 ops_s=494895 p50_us=1786 p99_us=5583 batch=314.8 reopen_ms=9027 fill_s=11 peak_rss_mb=4170 snapshot_ms=1985 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=10000 ops_s=449907 p50_us=18993 p99_us=90297 batch=267.2 reopen_ms=9027 fill_s=11 peak_rss_mb=4170 snapshot_ms=3776 snapshot_mb=305 verified=yes
 RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=1 ops_s=3355 p50_us=277 p99_us=434 batch=1.0 reopen_ms=0 fill_s=3 verified=yes
 RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=16 ops_s=15021 p50_us=824 p99_us=12141 batch=8.3 reopen_ms=0 fill_s=3 verified=yes
 RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=256 ops_s=26637 p50_us=6012 p99_us=23809 batch=128.2 reopen_ms=0 fill_s=3 verified=yes
@@ -134,11 +134,11 @@ RESULT system=tigerbeetle-direct scenario=hot accounts=10000000 mode=plain outst
 RESULT system=tigerbeetle-own scenario=spread accounts=10000000 batch=8189 ops_s=40468 batch_p50_ms=211 batch_p99_ms=300
 # tigerbeetle own accounts=10000000: peak_rss_mb=6168 file_mb=10437 buffer_warnings=0
 # accounts 10000000, repetition 3, load before: 1.90 3.92 2.92
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=1 ops_s=4115 p50_us=230 p99_us=471 batch=1.0 reopen_ms=10053 fill_s=11 peak_rss_mb=4635 snapshot_ms=1747 snapshot_mb=305 verified=yes
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=16 ops_s=39863 p50_us=388 p99_us=670 batch=8.0 reopen_ms=10053 fill_s=11 peak_rss_mb=4635 snapshot_ms=1908 snapshot_mb=305 verified=yes
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=256 ops_s=343194 p50_us=688 p99_us=1918 batch=125.7 reopen_ms=10053 fill_s=11 peak_rss_mb=4635 snapshot_ms=1877 snapshot_mb=305 verified=yes
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=1000 ops_s=503786 p50_us=1756 p99_us=5430 batch=252.1 reopen_ms=10053 fill_s=11 peak_rss_mb=4635 snapshot_ms=3041 snapshot_mb=305 verified=yes
-RESULT system=somedb scenario=spread accounts=10000000 mode=group outstanding=10000 ops_s=497521 p50_us=18223 p99_us=62714 batch=252.5 reopen_ms=10053 fill_s=11 peak_rss_mb=4635 snapshot_ms=3344 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=1 ops_s=4115 p50_us=230 p99_us=471 batch=1.0 reopen_ms=10053 fill_s=11 peak_rss_mb=4635 snapshot_ms=1747 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=16 ops_s=39863 p50_us=388 p99_us=670 batch=8.0 reopen_ms=10053 fill_s=11 peak_rss_mb=4635 snapshot_ms=1908 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=256 ops_s=343194 p50_us=688 p99_us=1918 batch=125.7 reopen_ms=10053 fill_s=11 peak_rss_mb=4635 snapshot_ms=1877 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=1000 ops_s=503786 p50_us=1756 p99_us=5430 batch=252.1 reopen_ms=10053 fill_s=11 peak_rss_mb=4635 snapshot_ms=3041 snapshot_mb=305 verified=yes
+RESULT system=dimedb scenario=spread accounts=10000000 mode=group outstanding=10000 ops_s=497521 p50_us=18223 p99_us=62714 batch=252.5 reopen_ms=10053 fill_s=11 peak_rss_mb=4635 snapshot_ms=3344 snapshot_mb=305 verified=yes
 RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=1 ops_s=3257 p50_us=283 p99_us=486 batch=1.0 reopen_ms=0 fill_s=3 verified=yes
 RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=16 ops_s=15888 p50_us=774 p99_us=11666 batch=8.4 reopen_ms=0 fill_s=3 verified=yes
 RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=256 ops_s=28618 p50_us=5444 p99_us=22148 batch=128.3 reopen_ms=0 fill_s=3 verified=yes

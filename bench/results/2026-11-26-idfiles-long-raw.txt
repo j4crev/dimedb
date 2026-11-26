@@ -60,8 +60,8 @@ SAMPLE log_mb=64 window_s=10 t=58 debits=7699576 generation=15 logs=1 snapshot_m
 SAMPLE log_mb=64 window_s=10 t=59 debits=7822547 generation=15 logs=1 snapshot_mb=0 disk_mb=477 rss_mb=148
 SAMPLE log_mb=64 window_s=10 t=60 debits=7949573 generation=16 logs=2 snapshot_mb=0 disk_mb=541 rss_mb=148
 SAMPLE log_mb=64 window_s=10 t=61 debits=8063744 generation=16 logs=1 snapshot_mb=0 disk_mb=499 rss_mb=148
-RESULT system=somedb log_mb=64 window_s=10 seconds=60 scenario=hot connections=256 rate=0 ops_s=132093 p50_us=1828 p99_us=5013 p999_us=7542 max_us=16411 cpu_us=14.34 server_cores=1.89 load_cores=1.63 verified=yes
-RESULT system=somedb scenario=reopen log_mb=64 window_s=10 logs_left=1 open_ms=325 balance_kept=yes
+RESULT system=dimedb log_mb=64 window_s=10 seconds=60 scenario=hot connections=256 rate=0 ops_s=132093 p50_us=1828 p99_us=5013 p999_us=7542 max_us=16411 cpu_us=14.34 server_cores=1.89 load_cores=1.63 verified=yes
+RESULT system=dimedb scenario=reopen log_mb=64 window_s=10 logs_left=1 open_ms=325 balance_kept=yes
 SAMPLE log_mb=64 window_s=600 t=0 debits=0 generation=0 logs=1 snapshot_mb=0 disk_mb=128 rss_mb=5
 SAMPLE log_mb=64 window_s=600 t=1 debits=124716 generation=0 logs=1 snapshot_mb=0 disk_mb=128 rss_mb=22
 SAMPLE log_mb=64 window_s=600 t=2 debits=260844 generation=0 logs=1 snapshot_mb=0 disk_mb=128 rss_mb=40
@@ -124,5 +124,5 @@ SAMPLE log_mb=64 window_s=600 t=58 debits=7637309 generation=15 logs=1 snapshot_
 SAMPLE log_mb=64 window_s=600 t=59 debits=7768532 generation=15 logs=1 snapshot_mb=0 disk_mb=477 rss_mb=806
 SAMPLE log_mb=64 window_s=600 t=60 debits=7899798 generation=15 logs=1 snapshot_mb=0 disk_mb=477 rss_mb=806
 SAMPLE log_mb=64 window_s=600 t=61 debits=8004003 generation=16 logs=1 snapshot_mb=0 disk_mb=500 rss_mb=806
-RESULT system=somedb log_mb=64 window_s=600 seconds=60 scenario=hot connections=256 rate=0 ops_s=131111 p50_us=1838 p99_us=4808 p999_us=7484 max_us=14821 cpu_us=14.42 server_cores=1.89 load_cores=1.59 verified=yes
-RESULT system=somedb scenario=reopen log_mb=64 window_s=600 logs_left=1 open_ms=2680 balance_kept=yes
+RESULT system=dimedb log_mb=64 window_s=600 seconds=60 scenario=hot connections=256 rate=0 ops_s=131111 p50_us=1838 p99_us=4808 p999_us=7484 max_us=14821 cpu_us=14.42 server_cores=1.89 load_cores=1.59 verified=yes
+RESULT system=dimedb scenario=reopen log_mb=64 window_s=600 logs_left=1 open_ms=2680 balance_kept=yes

@@ -1,12 +1,12 @@
 # Waiting before a flush, and snapshots, 2026-11-26
 
 Same machine as [the HTTP comparison](2026-11-25-http.md): 4 vCPUs, KVM virtual
-machine, virtual disk. Only somedb was run today. Postgres and Redis figures
+machine, virtual disk. Only dimeDB was run today. Postgres and Redis figures
 quoted here are yesterday's.
 
 ## Waiting before a flush: tried and removed
 
-In-process, somedb had become slower at 16 and 64 in flight, because the flusher
+In-process, dimeDB had become slower at 16 and 64 in flight, because the flusher
 started on the first command instead of waiting for the others. The fix tried:
 wait up to 100 µs for those just answered to ask again, unless more than 128
 were expected.
@@ -65,9 +65,9 @@ to fill. Raw: [64 MiB](2026-11-26-snapshots-http-raw.txt),
 | One account at 10,000/s, p99 ms | **5.2** | 0.57 | 9× | **1.65** |
 | Random accounts at 10,000/s, p99 ms | 1.9 | 0.55 | 3.5× | 2.3 |
 
-**With snapshots running, somedb's 99th percentile on one account at 10,000/s is
+**With snapshots running, dimeDB's 99th percentile on one account at 10,000/s is
 about three times that of Redis or batched Postgres.** Yesterday's runs, without
-snapshots, had somedb ahead (0.97 ms).
+snapshots, had dimeDB ahead (0.97 ms).
 
 The rivals never paid the matching cost: Redis's log rewriting was off, and
 Postgres was checkpointed just before a 5-second run. So neither day's table is

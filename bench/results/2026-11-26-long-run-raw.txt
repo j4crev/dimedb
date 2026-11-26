@@ -60,8 +60,8 @@ SAMPLE log_mb=8 t=58 generation=71 logs=6 snapshot_mb=197 disk_mb=245 rss_mb=124
 SAMPLE log_mb=8 t=59 generation=72 logs=4 snapshot_mb=207 disk_mb=239 rss_mb=1307
 SAMPLE log_mb=8 t=60 generation=73 logs=5 snapshot_mb=207 disk_mb=247 rss_mb=1361
 SAMPLE log_mb=8 t=61 generation=74 logs=4 snapshot_mb=213 disk_mb=245 rss_mb=1313
-RESULT system=somedb log_mb=8 seconds=60 scenario=hot connections=256 rate=0 ops_s=77177 p50_us=3013 p99_us=8516 p999_us=13048 max_us=23222 cpu_us=25.17 server_cores=1.94 load_cores=1.04 verified=yes
-RESULT system=somedb scenario=reopen log_mb=8 logs_left=4 open_ms=2126 balance_kept=yes
+RESULT system=dimedb log_mb=8 seconds=60 scenario=hot connections=256 rate=0 ops_s=77177 p50_us=3013 p99_us=8516 p999_us=13048 max_us=23222 cpu_us=25.17 server_cores=1.94 load_cores=1.04 verified=yes
+RESULT system=dimedb scenario=reopen log_mb=8 logs_left=4 open_ms=2126 balance_kept=yes
 SAMPLE log_mb=64 t=0 generation=0 logs=1 snapshot_mb=0 disk_mb=128 rss_mb=5
 SAMPLE log_mb=64 t=1 generation=0 logs=1 snapshot_mb=0 disk_mb=128 rss_mb=23
 SAMPLE log_mb=64 t=2 generation=0 logs=1 snapshot_mb=0 disk_mb=128 rss_mb=41
@@ -124,8 +124,8 @@ SAMPLE log_mb=64 t=58 generation=12 logs=1 snapshot_mb=283 disk_mb=411 rss_mb=10
 SAMPLE log_mb=64 t=59 generation=12 logs=1 snapshot_mb=283 disk_mb=411 rss_mb=1085
 SAMPLE log_mb=64 t=60 generation=13 logs=2 snapshot_mb=283 disk_mb=475 rss_mb=1368
 SAMPLE log_mb=64 t=61 generation=13 logs=2 snapshot_mb=283 disk_mb=475 rss_mb=1422
-RESULT system=somedb log_mb=64 seconds=60 scenario=hot connections=256 rate=0 ops_s=109220 p50_us=1945 p99_us=6549 p999_us=9894 max_us=26932 cpu_us=17.52 server_cores=1.91 load_cores=1.37 verified=yes
-RESULT system=somedb scenario=reopen log_mb=64 logs_left=2 open_ms=2878 balance_kept=yes
+RESULT system=dimedb log_mb=64 seconds=60 scenario=hot connections=256 rate=0 ops_s=109220 p50_us=1945 p99_us=6549 p999_us=9894 max_us=26932 cpu_us=17.52 server_cores=1.91 load_cores=1.37 verified=yes
+RESULT system=dimedb scenario=reopen log_mb=64 logs_left=2 open_ms=2878 balance_kept=yes
 SAMPLE log_mb=2048 t=0 generation=0 logs=1 snapshot_mb=0 disk_mb=2346 rss_mb=5
 SAMPLE log_mb=2048 t=1 generation=0 logs=1 snapshot_mb=0 disk_mb=3668 rss_mb=13
 SAMPLE log_mb=2048 t=2 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=24
@@ -188,5 +188,5 @@ SAMPLE log_mb=2048 t=58 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=10
 SAMPLE log_mb=2048 t=59 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1118
 SAMPLE log_mb=2048 t=60 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1138
 SAMPLE log_mb=2048 t=61 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1142
-RESULT system=somedb log_mb=2048 seconds=60 scenario=hot connections=256 rate=0 ops_s=130669 p50_us=1876 p99_us=3752 p999_us=5961 max_us=25872 cpu_us=14.34 server_cores=1.87 load_cores=1.58 verified=yes
-RESULT system=somedb scenario=reopen log_mb=2048 logs_left=1 open_ms=6026 balance_kept=yes
+RESULT system=dimedb log_mb=2048 seconds=60 scenario=hot connections=256 rate=0 ops_s=130669 p50_us=1876 p99_us=3752 p999_us=5961 max_us=25872 cpu_us=14.34 server_cores=1.87 load_cores=1.58 verified=yes
+RESULT system=dimedb scenario=reopen log_mb=2048 logs_left=1 open_ms=6026 balance_kept=yes

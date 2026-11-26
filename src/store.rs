@@ -60,16 +60,15 @@ use crate::wire::{Reader, put_u32, put_u64, put_u128};
 /// The smallest log: a header, and one block to write batches in.
 pub const MIN_LOG: u64 = 2 * BLOCK as u64;
 
-// The magic numbers spell the old name, somedb. They mark the format on disk,
-// so renaming them would refuse every existing database.
-const SNAPSHOT_MAGIC: u64 = u64::from_le_bytes(*b"somesna4");
-/// Before request IDs could expire, before ID files, and before deltas.
-const OLD_SNAPSHOT_MAGICS: [[u8; 8]; 3] = [*b"somesnap", *b"somesna2", *b"somesna3"];
+const SNAPSHOT_MAGIC: u64 = u64::from_le_bytes(*b"dimesna1");
+/// Before request IDs could expire, before ID files, before deltas, and before
+/// the rename to dimeDB.
+const OLD_SNAPSHOT_MAGICS: [[u8; 8]; 4] = [*b"somesnap", *b"somesna2", *b"somesna3", *b"somesna4"];
 /// magic, generation, last change, time, retry window, horizon, first ID file,
 /// kept from, the snapshot built on (its own generation if whole), that one's
 /// last change, body length
 const SNAPSHOT_HEADER: usize = 11 * 8;
-const IDS_MAGIC: u64 = u64::from_le_bytes(*b"someids1");
+const IDS_MAGIC: u64 = u64::from_le_bytes(*b"dimeids1");
 /// magic, generation, oldest key, newest key, count, body length, and a
 /// checksum of those
 const IDS_HEADER: usize = 6 * 8 + 4;

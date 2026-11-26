@@ -42,8 +42,9 @@ pub const MAX_BATCH: usize = 1 << 20;
 /// magic, log id, batch number, first seq, count, payload len, crc
 pub const FRAME_HEADER: usize = 4 + 8 + 8 + 8 + 4 + 4 + 4;
 
-// Spells the old name: it marks the format on disk, so it stays.
-const LOG_MAGIC: u64 = u64::from_le_bytes(*b"somedb02");
+const LOG_MAGIC: u64 = u64::from_le_bytes(*b"dimedb01");
+/// Before the rename to dimeDB.
+const OLD_LOG_MAGIC: u64 = u64::from_le_bytes(*b"somedb02");
 const FRAME_MAGIC: u32 = u32::from_le_bytes(*b"btch");
 const CRC_AT: usize = FRAME_HEADER - 4;
 /// What the header's checksum covers.
@@ -100,6 +101,11 @@ fn read_header(disk: &mut impl Disk) -> Result<Header, OpenError> {
     let (Some(capacity), Some(max_batch), Some(crc)) = (r.u64(), r.u64(), r.u32()) else {
         return Err(OpenError::Corrupt("unreadable header".into()));
     };
+    if magic == OLD_LOG_MAGIC {
+        return Err(OpenError::Corrupt(
+            "it was made by an earlier version, called somedb".into(),
+        ));
+    }
     if magic != LOG_MAGIC || crc != crc32c::crc32c(&head[..HEADER_BYTES]) {
         return Err(OpenError::Corrupt("a log has a bad header".into()));
     }

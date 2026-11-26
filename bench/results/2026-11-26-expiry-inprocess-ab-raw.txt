@@ -6,21 +6,21 @@
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
 # repetition 1, load before: 1.36 1.67 2.25
 RESULT system=disk scenario=flush4k p50_us=151 p99_us=248
-RESULT system=somedb scenario=hot mode=group outstanding=1 ops_s=4399 p50_us=215 p99_us=417 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=16 ops_s=40315 p50_us=381 p99_us=669 batch=8.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=64 ops_s=165663 p50_us=371 p99_us=654 batch=32.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=256 ops_s=581715 p50_us=409 p99_us=878 batch=126.9 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=1000 ops_s=955987 p50_us=926 p99_us=2237 batch=231.7 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=10000 ops_s=1036260 p50_us=8635 p99_us=20050 batch=232.6 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1 ops_s=4851 p50_us=200 p99_us=315 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=16 ops_s=5570 p50_us=2807 p99_us=4105 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=64 ops_s=5288 p50_us=11960 p99_us=15167 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=256 ops_s=5231 p50_us=48377 p99_us=62296 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1000 ops_s=5675 p50_us=174297 p99_us=206000 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=10000 ops_s=4425 p50_us=1879263 p99_us=1942253 batch=1.0 verified=yes
-RESULT system=somedb scenario=rush outstanding=10000 total_ms=2.9 winners=500 p50_us=1372 p99_us=2180 verified=yes
-RESULT system=somedb scenario=rush outstanding=250 total_ms=12.9 winners=500 p50_us=279 p99_us=570 verified=yes
-RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=439 read_p99_block_ns=966 writes_s=533534
+RESULT system=dimedb scenario=hot mode=group outstanding=1 ops_s=4399 p50_us=215 p99_us=417 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=16 ops_s=40315 p50_us=381 p99_us=669 batch=8.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=64 ops_s=165663 p50_us=371 p99_us=654 batch=32.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=256 ops_s=581715 p50_us=409 p99_us=878 batch=126.9 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=1000 ops_s=955987 p50_us=926 p99_us=2237 batch=231.7 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=10000 ops_s=1036260 p50_us=8635 p99_us=20050 batch=232.6 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1 ops_s=4851 p50_us=200 p99_us=315 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=16 ops_s=5570 p50_us=2807 p99_us=4105 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=64 ops_s=5288 p50_us=11960 p99_us=15167 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=256 ops_s=5231 p50_us=48377 p99_us=62296 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1000 ops_s=5675 p50_us=174297 p99_us=206000 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=10000 ops_s=4425 p50_us=1879263 p99_us=1942253 batch=1.0 verified=yes
+RESULT system=dimedb scenario=rush outstanding=10000 total_ms=2.9 winners=500 p50_us=1372 p99_us=2180 verified=yes
+RESULT system=dimedb scenario=rush outstanding=250 total_ms=12.9 winners=500 p50_us=279 p99_us=570 verified=yes
+RESULT system=dimedb scenario=reads accounts=1000000 read_p50_ns=439 read_p99_block_ns=966 writes_s=533534
 # old repetition 2
 # 2026-11-26T04:46:43+00:00 reps=1 seconds=5
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
@@ -28,21 +28,21 @@ RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=439 read_p99_bl
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
 # repetition 1, load before: 1.01 1.34 1.96
 RESULT system=disk scenario=flush4k p50_us=175 p99_us=299
-RESULT system=somedb scenario=hot mode=group outstanding=1 ops_s=4676 p50_us=206 p99_us=351 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=16 ops_s=39845 p50_us=385 p99_us=710 batch=8.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=64 ops_s=149794 p50_us=398 p99_us=1041 batch=32.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=256 ops_s=569983 p50_us=418 p99_us=975 batch=126.9 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=1000 ops_s=901052 p50_us=950 p99_us=2376 batch=221.6 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=10000 ops_s=923031 p50_us=9452 p99_us=23380 batch=222.2 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1 ops_s=4613 p50_us=208 p99_us=379 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=16 ops_s=5574 p50_us=2806 p99_us=4326 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=64 ops_s=5186 p50_us=11960 p99_us=19562 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=256 ops_s=4994 p50_us=50839 p99_us=60662 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1000 ops_s=5058 p50_us=196300 p99_us=232908 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=10000 ops_s=4252 p50_us=1928486 p99_us=1983572 batch=1.0 verified=yes
-RESULT system=somedb scenario=rush outstanding=10000 total_ms=3.0 winners=500 p50_us=1399 p99_us=2268 verified=yes
-RESULT system=somedb scenario=rush outstanding=250 total_ms=12.4 winners=500 p50_us=236 p99_us=778 verified=yes
-RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=339 read_p99_block_ns=630 writes_s=533644
+RESULT system=dimedb scenario=hot mode=group outstanding=1 ops_s=4676 p50_us=206 p99_us=351 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=16 ops_s=39845 p50_us=385 p99_us=710 batch=8.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=64 ops_s=149794 p50_us=398 p99_us=1041 batch=32.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=256 ops_s=569983 p50_us=418 p99_us=975 batch=126.9 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=1000 ops_s=901052 p50_us=950 p99_us=2376 batch=221.6 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=10000 ops_s=923031 p50_us=9452 p99_us=23380 batch=222.2 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1 ops_s=4613 p50_us=208 p99_us=379 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=16 ops_s=5574 p50_us=2806 p99_us=4326 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=64 ops_s=5186 p50_us=11960 p99_us=19562 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=256 ops_s=4994 p50_us=50839 p99_us=60662 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1000 ops_s=5058 p50_us=196300 p99_us=232908 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=10000 ops_s=4252 p50_us=1928486 p99_us=1983572 batch=1.0 verified=yes
+RESULT system=dimedb scenario=rush outstanding=10000 total_ms=3.0 winners=500 p50_us=1399 p99_us=2268 verified=yes
+RESULT system=dimedb scenario=rush outstanding=250 total_ms=12.4 winners=500 p50_us=236 p99_us=778 verified=yes
+RESULT system=dimedb scenario=reads accounts=1000000 read_p50_ns=339 read_p99_block_ns=630 writes_s=533644
 # old repetition 3
 # 2026-11-26T04:51:17+00:00 reps=1 seconds=5
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
@@ -50,21 +50,21 @@ RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=339 read_p99_bl
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
 # repetition 1, load before: 0.93 1.22 1.76
 RESULT system=disk scenario=flush4k p50_us=160 p99_us=276
-RESULT system=somedb scenario=hot mode=group outstanding=1 ops_s=4373 p50_us=221 p99_us=374 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=16 ops_s=41203 p50_us=375 p99_us=611 batch=8.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=64 ops_s=162499 p50_us=378 p99_us=664 batch=32.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=256 ops_s=609844 p50_us=390 p99_us=784 batch=125.9 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=1000 ops_s=1050999 p50_us=796 p99_us=2148 batch=260.2 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=10000 ops_s=1041851 p50_us=8666 p99_us=23910 batch=245.7 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1 ops_s=4434 p50_us=216 p99_us=392 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=16 ops_s=5053 p50_us=3134 p99_us=4181 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=64 ops_s=5305 p50_us=11964 p99_us=16404 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=256 ops_s=5125 p50_us=49637 p99_us=62832 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1000 ops_s=5385 p50_us=185824 p99_us=235587 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=10000 ops_s=4070 p50_us=1942892 p99_us=2020964 batch=1.0 verified=yes
-RESULT system=somedb scenario=rush outstanding=10000 total_ms=3.8 winners=500 p50_us=1836 p99_us=2909 verified=yes
-RESULT system=somedb scenario=rush outstanding=250 total_ms=10.2 winners=500 p50_us=237 p99_us=601 verified=yes
-RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=353 read_p99_block_ns=623 writes_s=524180
+RESULT system=dimedb scenario=hot mode=group outstanding=1 ops_s=4373 p50_us=221 p99_us=374 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=16 ops_s=41203 p50_us=375 p99_us=611 batch=8.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=64 ops_s=162499 p50_us=378 p99_us=664 batch=32.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=256 ops_s=609844 p50_us=390 p99_us=784 batch=125.9 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=1000 ops_s=1050999 p50_us=796 p99_us=2148 batch=260.2 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=10000 ops_s=1041851 p50_us=8666 p99_us=23910 batch=245.7 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1 ops_s=4434 p50_us=216 p99_us=392 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=16 ops_s=5053 p50_us=3134 p99_us=4181 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=64 ops_s=5305 p50_us=11964 p99_us=16404 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=256 ops_s=5125 p50_us=49637 p99_us=62832 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1000 ops_s=5385 p50_us=185824 p99_us=235587 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=10000 ops_s=4070 p50_us=1942892 p99_us=2020964 batch=1.0 verified=yes
+RESULT system=dimedb scenario=rush outstanding=10000 total_ms=3.8 winners=500 p50_us=1836 p99_us=2909 verified=yes
+RESULT system=dimedb scenario=rush outstanding=250 total_ms=10.2 winners=500 p50_us=237 p99_us=601 verified=yes
+RESULT system=dimedb scenario=reads accounts=1000000 read_p50_ns=353 read_p99_block_ns=623 writes_s=524180
 # new repetition 1
 # 2026-11-26T04:44:23+00:00 reps=1 seconds=5
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
@@ -72,21 +72,21 @@ RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=353 read_p99_bl
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
 # repetition 1, load before: 0.90 1.45 2.09
 RESULT system=disk scenario=flush4k p50_us=175 p99_us=290
-RESULT system=somedb scenario=hot mode=group outstanding=1 ops_s=4706 p50_us=205 p99_us=335 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=16 ops_s=41094 p50_us=380 p99_us=588 batch=8.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=64 ops_s=170505 p50_us=363 p99_us=590 batch=32.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=256 ops_s=618103 p50_us=382 p99_us=851 batch=125.7 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=1000 ops_s=960046 p50_us=870 p99_us=2332 batch=268.3 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=10000 ops_s=1059684 p50_us=8488 p99_us=16913 batch=256.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1 ops_s=4779 p50_us=200 p99_us=329 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=16 ops_s=5506 p50_us=2847 p99_us=4094 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=64 ops_s=5698 p50_us=11212 p99_us=16274 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=256 ops_s=5322 p50_us=47658 p99_us=59013 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1000 ops_s=4658 p50_us=210229 p99_us=321788 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=10000 ops_s=4313 p50_us=1851680 p99_us=1994092 batch=1.0 verified=yes
-RESULT system=somedb scenario=rush outstanding=10000 total_ms=2.8 winners=500 p50_us=1460 p99_us=2012 verified=yes
-RESULT system=somedb scenario=rush outstanding=250 total_ms=10.0 winners=500 p50_us=93 p99_us=834 verified=yes
-RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=408 read_p99_block_ns=720 writes_s=538479
+RESULT system=dimedb scenario=hot mode=group outstanding=1 ops_s=4706 p50_us=205 p99_us=335 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=16 ops_s=41094 p50_us=380 p99_us=588 batch=8.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=64 ops_s=170505 p50_us=363 p99_us=590 batch=32.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=256 ops_s=618103 p50_us=382 p99_us=851 batch=125.7 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=1000 ops_s=960046 p50_us=870 p99_us=2332 batch=268.3 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=10000 ops_s=1059684 p50_us=8488 p99_us=16913 batch=256.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1 ops_s=4779 p50_us=200 p99_us=329 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=16 ops_s=5506 p50_us=2847 p99_us=4094 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=64 ops_s=5698 p50_us=11212 p99_us=16274 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=256 ops_s=5322 p50_us=47658 p99_us=59013 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1000 ops_s=4658 p50_us=210229 p99_us=321788 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=10000 ops_s=4313 p50_us=1851680 p99_us=1994092 batch=1.0 verified=yes
+RESULT system=dimedb scenario=rush outstanding=10000 total_ms=2.8 winners=500 p50_us=1460 p99_us=2012 verified=yes
+RESULT system=dimedb scenario=rush outstanding=250 total_ms=10.0 winners=500 p50_us=93 p99_us=834 verified=yes
+RESULT system=dimedb scenario=reads accounts=1000000 read_p50_ns=408 read_p99_block_ns=720 writes_s=538479
 # new repetition 2
 # 2026-11-26T04:49:00+00:00 reps=1 seconds=5
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
@@ -94,21 +94,21 @@ RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=408 read_p99_bl
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
 # repetition 1, load before: 1.01 1.32 1.87
 RESULT system=disk scenario=flush4k p50_us=167 p99_us=308
-RESULT system=somedb scenario=hot mode=group outstanding=1 ops_s=4797 p50_us=201 p99_us=323 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=16 ops_s=41838 p50_us=371 p99_us=569 batch=8.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=64 ops_s=165268 p50_us=374 p99_us=645 batch=32.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=256 ops_s=602083 p50_us=394 p99_us=826 batch=126.7 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=1000 ops_s=983677 p50_us=898 p99_us=2176 batch=239.5 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=10000 ops_s=1051045 p50_us=8040 p99_us=21469 batch=242.2 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1 ops_s=4473 p50_us=217 p99_us=339 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=16 ops_s=5338 p50_us=2949 p99_us=3941 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=64 ops_s=5228 p50_us=12033 p99_us=15712 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=256 ops_s=5292 p50_us=48125 p99_us=59163 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1000 ops_s=5219 p50_us=188302 p99_us=212972 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=10000 ops_s=4376 p50_us=1868805 p99_us=1920658 batch=1.0 verified=yes
-RESULT system=somedb scenario=rush outstanding=10000 total_ms=5.1 winners=500 p50_us=3265 p99_us=4171 verified=yes
-RESULT system=somedb scenario=rush outstanding=250 total_ms=12.4 winners=500 p50_us=240 p99_us=756 verified=yes
-RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=371 read_p99_block_ns=652 writes_s=511570
+RESULT system=dimedb scenario=hot mode=group outstanding=1 ops_s=4797 p50_us=201 p99_us=323 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=16 ops_s=41838 p50_us=371 p99_us=569 batch=8.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=64 ops_s=165268 p50_us=374 p99_us=645 batch=32.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=256 ops_s=602083 p50_us=394 p99_us=826 batch=126.7 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=1000 ops_s=983677 p50_us=898 p99_us=2176 batch=239.5 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=10000 ops_s=1051045 p50_us=8040 p99_us=21469 batch=242.2 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1 ops_s=4473 p50_us=217 p99_us=339 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=16 ops_s=5338 p50_us=2949 p99_us=3941 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=64 ops_s=5228 p50_us=12033 p99_us=15712 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=256 ops_s=5292 p50_us=48125 p99_us=59163 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1000 ops_s=5219 p50_us=188302 p99_us=212972 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=10000 ops_s=4376 p50_us=1868805 p99_us=1920658 batch=1.0 verified=yes
+RESULT system=dimedb scenario=rush outstanding=10000 total_ms=5.1 winners=500 p50_us=3265 p99_us=4171 verified=yes
+RESULT system=dimedb scenario=rush outstanding=250 total_ms=12.4 winners=500 p50_us=240 p99_us=756 verified=yes
+RESULT system=dimedb scenario=reads accounts=1000000 read_p50_ns=371 read_p99_block_ns=652 writes_s=511570
 # new repetition 3
 # 2026-11-26T04:53:39+00:00 reps=1 seconds=5
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
@@ -116,18 +116,18 @@ RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=371 read_p99_bl
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
 # repetition 1, load before: 0.94 1.18 1.67
 RESULT system=disk scenario=flush4k p50_us=163 p99_us=249
-RESULT system=somedb scenario=hot mode=group outstanding=1 ops_s=4644 p50_us=208 p99_us=357 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=16 ops_s=40462 p50_us=385 p99_us=636 batch=8.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=64 ops_s=156900 p50_us=383 p99_us=798 batch=32.0 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=256 ops_s=582476 p50_us=402 p99_us=990 batch=126.3 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=1000 ops_s=1010664 p50_us=844 p99_us=2244 batch=248.7 verified=yes
-RESULT system=somedb scenario=hot mode=group outstanding=10000 ops_s=953883 p50_us=9485 p99_us=18925 batch=235.5 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1 ops_s=4766 p50_us=202 p99_us=335 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=16 ops_s=5432 p50_us=2899 p99_us=3972 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=64 ops_s=4683 p50_us=13368 p99_us=23179 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=256 ops_s=5431 p50_us=46280 p99_us=57849 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=1000 ops_s=5371 p50_us=185597 p99_us=208015 batch=1.0 verified=yes
-RESULT system=somedb scenario=hot mode=single outstanding=10000 ops_s=4364 p50_us=1855222 p99_us=1960230 batch=1.0 verified=yes
-RESULT system=somedb scenario=rush outstanding=10000 total_ms=2.9 winners=500 p50_us=1369 p99_us=2118 verified=yes
-RESULT system=somedb scenario=rush outstanding=250 total_ms=9.9 winners=500 p50_us=187 p99_us=647 verified=yes
-RESULT system=somedb scenario=reads accounts=1000000 read_p50_ns=332 read_p99_block_ns=609 writes_s=563740
+RESULT system=dimedb scenario=hot mode=group outstanding=1 ops_s=4644 p50_us=208 p99_us=357 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=16 ops_s=40462 p50_us=385 p99_us=636 batch=8.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=64 ops_s=156900 p50_us=383 p99_us=798 batch=32.0 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=256 ops_s=582476 p50_us=402 p99_us=990 batch=126.3 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=1000 ops_s=1010664 p50_us=844 p99_us=2244 batch=248.7 verified=yes
+RESULT system=dimedb scenario=hot mode=group outstanding=10000 ops_s=953883 p50_us=9485 p99_us=18925 batch=235.5 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1 ops_s=4766 p50_us=202 p99_us=335 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=16 ops_s=5432 p50_us=2899 p99_us=3972 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=64 ops_s=4683 p50_us=13368 p99_us=23179 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=256 ops_s=5431 p50_us=46280 p99_us=57849 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=1000 ops_s=5371 p50_us=185597 p99_us=208015 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot mode=single outstanding=10000 ops_s=4364 p50_us=1855222 p99_us=1960230 batch=1.0 verified=yes
+RESULT system=dimedb scenario=rush outstanding=10000 total_ms=2.9 winners=500 p50_us=1369 p99_us=2118 verified=yes
+RESULT system=dimedb scenario=rush outstanding=250 total_ms=9.9 winners=500 p50_us=187 p99_us=647 verified=yes
+RESULT system=dimedb scenario=reads accounts=1000000 read_p50_ns=332 read_p99_block_ns=609 writes_s=563740

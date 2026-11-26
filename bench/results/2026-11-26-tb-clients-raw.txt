@@ -4,7 +4,7 @@
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
 # ext4 rw,relatime,discard,errors=remount-ro
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
-# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=1 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=1 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
 # repetition 1, load before: 0.99 1.76 1.58
 # TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, run directly; Allocated 6158MiB during replica init; net.core.rmem_max=8388608
 # tigerbeetle: 10000 accounts in 1 s
@@ -17,7 +17,7 @@ RESULT clients_used=1 system=tigerbeetle accounts=10000 scenario=spread connecti
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
 # ext4 rw,relatime,discard,errors=remount-ro
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
-# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=2 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=2 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
 # repetition 1, load before: 1.46 1.78 1.60
 # TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, run directly; Allocated 6158MiB during replica init; net.core.rmem_max=8388608
 # tigerbeetle: 10000 accounts in 0 s
@@ -30,7 +30,7 @@ RESULT clients_used=2 system=tigerbeetle accounts=10000 scenario=spread connecti
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
 # ext4 rw,relatime,discard,errors=remount-ro
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
-# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=3 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=3 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
 # repetition 1, load before: 1.89 1.86 1.63
 # TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, run directly; Allocated 6158MiB during replica init; net.core.rmem_max=8388608
 # tigerbeetle: 10000 accounts in 1 s
@@ -43,7 +43,7 @@ RESULT clients_used=3 system=tigerbeetle accounts=10000 scenario=spread connecti
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
 # ext4 rw,relatime,discard,errors=remount-ro
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
-# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=2 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=2 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
 # repetition 1, load before: 2.28 1.97 1.68
 # TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, run directly; Allocated 6158MiB during replica init; net.core.rmem_max=8388608
 # tigerbeetle: 10000 accounts in 0 s
@@ -56,7 +56,7 @@ RESULT clients_used=2 system=tigerbeetle accounts=10000 scenario=spread connecti
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
 # ext4 rw,relatime,discard,errors=remount-ro
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
-# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=3 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=3 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
 # repetition 1, load before: 2.37 2.06 1.73
 # TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, run directly; Allocated 6158MiB during replica init; net.core.rmem_max=8388608
 # tigerbeetle: 10000 accounts in 1 s
@@ -69,7 +69,7 @@ RESULT clients_used=3 system=tigerbeetle accounts=10000 scenario=spread connecti
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
 # ext4 rw,relatime,discard,errors=remount-ro
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
-# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=1 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=1 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
 # repetition 1, load before: 2.49 2.14 1.77
 # TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, run directly; Allocated 6158MiB during replica init; net.core.rmem_max=8388608
 # tigerbeetle: 10000 accounts in 0 s
@@ -82,7 +82,7 @@ RESULT clients_used=1 system=tigerbeetle accounts=10000 scenario=spread connecti
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
 # ext4 rw,relatime,discard,errors=remount-ro
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
-# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=3 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=3 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
 # repetition 1, load before: 2.92 2.31 1.84
 # TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, run directly; Allocated 6158MiB during replica init; net.core.rmem_max=8388608
 # tigerbeetle: 10000 accounts in 0 s
@@ -95,7 +95,7 @@ RESULT clients_used=3 system=tigerbeetle accounts=10000 scenario=spread connecti
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
 # ext4 rw,relatime,discard,errors=remount-ro
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
-# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=1 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=1 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
 # repetition 1, load before: 3.04 2.41 1.90
 # TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, run directly; Allocated 6158MiB during replica init; net.core.rmem_max=8388608
 # tigerbeetle: 10000 accounts in 1 s
@@ -108,7 +108,7 @@ RESULT clients_used=1 system=tigerbeetle accounts=10000 scenario=spread connecti
 # Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
 # ext4 rw,relatime,discard,errors=remount-ro
 # cargo 1.100.0 (3acc79c0c 2026-11-05)
-# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=2 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=2 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
 # repetition 1, load before: 2.54 2.38 1.91
 # TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, run directly; Allocated 6158MiB during replica init; net.core.rmem_max=8388608
 # tigerbeetle: 10000 accounts in 1 s

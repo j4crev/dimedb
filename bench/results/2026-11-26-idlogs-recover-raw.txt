@@ -1,10 +1,10 @@
 # 2026-11-26T12:06:17+00:00 bench recover, 3 runs
-RESULT system=somedb scenario=recover mode=one-log open_ms=1742 disk_mb=2048 rotations=0 inline_logs=1 snapshots=0 last_snapshot_ms=0 last_snapshot_mb=0 verified=yes
-RESULT system=somedb scenario=recover mode=snapshots open_ms=855 disk_mb=217 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=825 last_snapshot_mb=89 verified=yes
-RESULT system=somedb scenario=recover mode=window open_ms=938 disk_mb=286 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=205 last_snapshot_mb=30 verified=yes
-RESULT system=somedb scenario=recover mode=one-log open_ms=1749 disk_mb=2048 rotations=0 inline_logs=1 snapshots=0 last_snapshot_ms=0 last_snapshot_mb=0 verified=yes
-RESULT system=somedb scenario=recover mode=snapshots open_ms=840 disk_mb=217 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=813 last_snapshot_mb=89 verified=yes
-RESULT system=somedb scenario=recover mode=window open_ms=835 disk_mb=286 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=252 last_snapshot_mb=30 verified=yes
-RESULT system=somedb scenario=recover mode=one-log open_ms=1704 disk_mb=2048 rotations=0 inline_logs=1 snapshots=0 last_snapshot_ms=0 last_snapshot_mb=0 verified=yes
-RESULT system=somedb scenario=recover mode=snapshots open_ms=846 disk_mb=218 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=798 last_snapshot_mb=90 verified=yes
-RESULT system=somedb scenario=recover mode=window open_ms=844 disk_mb=286 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=268 last_snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=recover mode=one-log open_ms=1742 disk_mb=2048 rotations=0 inline_logs=1 snapshots=0 last_snapshot_ms=0 last_snapshot_mb=0 verified=yes
+RESULT system=dimedb scenario=recover mode=snapshots open_ms=855 disk_mb=217 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=825 last_snapshot_mb=89 verified=yes
+RESULT system=dimedb scenario=recover mode=window open_ms=938 disk_mb=286 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=205 last_snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=recover mode=one-log open_ms=1749 disk_mb=2048 rotations=0 inline_logs=1 snapshots=0 last_snapshot_ms=0 last_snapshot_mb=0 verified=yes
+RESULT system=dimedb scenario=recover mode=snapshots open_ms=840 disk_mb=217 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=813 last_snapshot_mb=89 verified=yes
+RESULT system=dimedb scenario=recover mode=window open_ms=835 disk_mb=286 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=252 last_snapshot_mb=30 verified=yes
+RESULT system=dimedb scenario=recover mode=one-log open_ms=1704 disk_mb=2048 rotations=0 inline_logs=1 snapshots=0 last_snapshot_ms=0 last_snapshot_mb=0 verified=yes
+RESULT system=dimedb scenario=recover mode=snapshots open_ms=846 disk_mb=218 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=798 last_snapshot_mb=90 verified=yes
+RESULT system=dimedb scenario=recover mode=window open_ms=844 disk_mb=286 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=268 last_snapshot_mb=30 verified=yes
