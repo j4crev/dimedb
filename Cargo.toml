@@ -1,0 +1,20 @@
+[workspace]
+members = ["bench/rivals"]
+
+[package]
+name = "somedb"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+crc32c = "0.6.9"
+httparse = "1.10.1"
+mio = { version = "1.2.5", features = ["os-poll", "net"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[profile.release]
+debug = 1
+
+# A panic leaves the state in doubt; recovery from the log does not.
+panic = "abort"

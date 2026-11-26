@@ -1,0 +1,56 @@
+# 2026-11-26T02:42:03+00:00 reps=3 seconds=5 accounts=10000
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2
+# repetition 1, load before: 1.33 1.73 1.95
+RESULT system=somedb scenario=health connections=64 rate=0 ops_s=174218 p50_us=360 p99_us=504 p999_us=739 max_us=2500 cpu_us=11.42 server_cores=1.99 load_cores=1.94 verified=yes
+RESULT system=somedb scenario=read connections=64 rate=0 ops_s=163779 p50_us=382 p99_us=525 p999_us=800 max_us=5764 cpu_us=12.16 server_cores=1.99 load_cores=1.89 verified=yes
+RESULT system=somedb scenario=read connections=256 rate=0 ops_s=162103 p50_us=1553 p99_us=2078 p999_us=2316 max_us=2855 cpu_us=12.33 server_cores=2.00 load_cores=1.91 verified=yes
+RESULT system=somedb scenario=mixed connections=64 rate=0 ops_s=139580 p50_us=351 p99_us=2748 p999_us=4562 max_us=11925 cpu_us=14.07 server_cores=1.96 load_cores=1.74 verified=yes
+RESULT system=somedb scenario=mixed connections=256 rate=0 ops_s=154222 p50_us=1434 p99_us=5607 p999_us=8294 max_us=18079 cpu_us=12.94 server_cores=2.00 load_cores=1.82 verified=yes
+RESULT system=somedb scenario=spread connections=1 rate=0 ops_s=3560 p50_us=273 p99_us=428 p999_us=843 max_us=5669 cpu_us=97.75 server_cores=0.35 load_cores=0.15 verified=yes
+RESULT system=somedb scenario=spread connections=64 rate=0 ops_s=79426 p50_us=732 p99_us=1518 p999_us=2910 max_us=5773 cpu_us=16.59 server_cores=1.32 load_cores=1.08 verified=yes
+RESULT system=somedb scenario=spread connections=256 rate=0 ops_s=118933 p50_us=1917 p99_us=6330 p999_us=9792 max_us=13187 cpu_us=15.72 server_cores=1.87 load_cores=1.47 verified=yes
+RESULT system=somedb scenario=spread connections=1000 rate=0 ops_s=122921 p50_us=7160 p99_us=19317 p999_us=24454 max_us=30407 cpu_us=15.55 server_cores=1.91 load_cores=1.44 verified=yes
+RESULT system=somedb scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=322 p99_us=2817 p999_us=10743 max_us=16756 cpu_us=87.00 server_cores=0.87 load_cores=2.00 verified=yes
+RESULT system=somedb scenario=hot connections=1 rate=0 ops_s=3745 p50_us=258 p99_us=395 p999_us=954 max_us=5813 cpu_us=162.88 server_cores=0.61 load_cores=0.17 verified=yes
+RESULT system=somedb scenario=hot connections=64 rate=0 ops_s=75259 p50_us=768 p99_us=1638 p999_us=3787 max_us=12334 cpu_us=19.32 server_cores=1.45 load_cores=1.04 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=0 ops_s=112485 p50_us=1947 p99_us=6179 p999_us=9903 max_us=17209 cpu_us=17.05 server_cores=1.92 load_cores=1.40 verified=yes
+RESULT system=somedb scenario=hot connections=1000 rate=0 ops_s=112014 p50_us=7477 p99_us=21757 p999_us=32385 max_us=43093 cpu_us=17.28 server_cores=1.94 load_cores=1.39 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=1000 ops_s=1000 p50_us=308 p99_us=1239 p999_us=14188 max_us=18161 cpu_us=576.00 server_cores=0.58 load_cores=2.00 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=10000 ops_s=10000 p50_us=338 p99_us=3529 p999_us=11911 max_us=15058 cpu_us=98.80 server_cores=0.99 load_cores=2.00 verified=yes
+# repetition 2, load before: 2.74 2.12 2.07
+RESULT system=somedb scenario=health connections=64 rate=0 ops_s=167850 p50_us=370 p99_us=517 p999_us=737 max_us=4535 cpu_us=11.89 server_cores=2.00 load_cores=1.91 verified=yes
+RESULT system=somedb scenario=read connections=64 rate=0 ops_s=163826 p50_us=381 p99_us=539 p999_us=784 max_us=5313 cpu_us=12.18 server_cores=2.00 load_cores=1.88 verified=yes
+RESULT system=somedb scenario=read connections=256 rate=0 ops_s=172650 p50_us=1445 p99_us=1925 p999_us=2236 max_us=5098 cpu_us=11.51 server_cores=1.99 load_cores=1.97 verified=yes
+RESULT system=somedb scenario=mixed connections=64 rate=0 ops_s=137507 p50_us=357 p99_us=2742 p999_us=4575 max_us=12293 cpu_us=14.27 server_cores=1.96 load_cores=1.73 verified=yes
+RESULT system=somedb scenario=mixed connections=256 rate=0 ops_s=144672 p50_us=1519 p99_us=5850 p999_us=8529 max_us=16191 cpu_us=13.82 server_cores=2.00 load_cores=1.81 verified=yes
+RESULT system=somedb scenario=spread connections=1 rate=0 ops_s=3552 p50_us=274 p99_us=421 p999_us=827 max_us=5313 cpu_us=100.78 server_cores=0.36 load_cores=0.16 verified=yes
+RESULT system=somedb scenario=spread connections=64 rate=0 ops_s=85762 p50_us=668 p99_us=1379 p999_us=2421 max_us=5577 cpu_us=14.86 server_cores=1.27 load_cores=1.00 verified=yes
+RESULT system=somedb scenario=spread connections=256 rate=0 ops_s=124487 p50_us=1834 p99_us=5705 p999_us=9448 max_us=12953 cpu_us=15.09 server_cores=1.88 load_cores=1.48 verified=yes
+RESULT system=somedb scenario=spread connections=1000 rate=0 ops_s=120402 p50_us=7280 p99_us=19426 p999_us=25938 max_us=32203 cpu_us=15.91 server_cores=1.92 load_cores=1.44 verified=yes
+RESULT system=somedb scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=332 p99_us=1938 p999_us=12560 max_us=20428 cpu_us=87.20 server_cores=0.87 load_cores=2.00 verified=yes
+RESULT system=somedb scenario=hot connections=1 rate=0 ops_s=3549 p50_us=270 p99_us=454 p999_us=912 max_us=13824 cpu_us=154.42 server_cores=0.55 load_cores=0.17 verified=yes
+RESULT system=somedb scenario=hot connections=64 rate=0 ops_s=78276 p50_us=740 p99_us=1530 p999_us=3577 max_us=8003 cpu_us=18.65 server_cores=1.46 load_cores=1.00 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=0 ops_s=116894 p50_us=1850 p99_us=6191 p999_us=9745 max_us=16015 cpu_us=16.36 server_cores=1.91 load_cores=1.43 verified=yes
+RESULT system=somedb scenario=hot connections=1000 rate=0 ops_s=104097 p50_us=7853 p99_us=22725 p999_us=32479 max_us=43030 cpu_us=18.46 server_cores=1.92 load_cores=1.37 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=1000 ops_s=1000 p50_us=347 p99_us=531 p999_us=2608 max_us=6221 cpu_us=118.00 server_cores=0.12 load_cores=2.00 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=10000 ops_s=10000 p50_us=347 p99_us=5176 p999_us=26433 max_us=30754 cpu_us=107.20 server_cores=1.07 load_cores=1.99 verified=yes
+# repetition 3, load before: 3.18 2.53 2.23
+RESULT system=somedb scenario=health connections=64 rate=0 ops_s=180688 p50_us=350 p99_us=487 p999_us=710 max_us=4986 cpu_us=11.04 server_cores=1.99 load_cores=1.92 verified=yes
+RESULT system=somedb scenario=read connections=64 rate=0 ops_s=161832 p50_us=385 p99_us=539 p999_us=819 max_us=2697 cpu_us=12.33 server_cores=2.00 load_cores=1.88 verified=yes
+RESULT system=somedb scenario=read connections=256 rate=0 ops_s=162896 p50_us=1544 p99_us=2033 p999_us=2668 max_us=9822 cpu_us=12.25 server_cores=2.00 load_cores=1.93 verified=yes
+RESULT system=somedb scenario=mixed connections=64 rate=0 ops_s=138274 p50_us=351 p99_us=2812 p999_us=4872 max_us=12263 cpu_us=14.17 server_cores=1.96 load_cores=1.74 verified=yes
+RESULT system=somedb scenario=mixed connections=256 rate=0 ops_s=143195 p50_us=1532 p99_us=5895 p999_us=8716 max_us=15529 cpu_us=13.94 server_cores=2.00 load_cores=1.77 verified=yes
+RESULT system=somedb scenario=spread connections=1 rate=0 ops_s=3474 p50_us=283 p99_us=406 p999_us=647 max_us=5212 cpu_us=108.24 server_cores=0.38 load_cores=0.15 verified=yes
+RESULT system=somedb scenario=spread connections=64 rate=0 ops_s=82777 p50_us=700 p99_us=1477 p999_us=2252 max_us=7739 cpu_us=16.12 server_cores=1.33 load_cores=1.05 verified=yes
+RESULT system=somedb scenario=spread connections=256 rate=0 ops_s=120006 p50_us=1857 p99_us=6291 p999_us=10011 max_us=15360 cpu_us=15.85 server_cores=1.90 load_cores=1.44 verified=yes
+RESULT system=somedb scenario=spread connections=1000 rate=0 ops_s=115246 p50_us=7704 p99_us=20294 p999_us=27748 max_us=34815 cpu_us=16.68 server_cores=1.92 load_cores=1.45 verified=yes
+RESULT system=somedb scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=322 p99_us=1907 p999_us=5753 max_us=10890 cpu_us=128.60 server_cores=1.29 load_cores=2.00 verified=yes
+RESULT system=somedb scenario=hot connections=1 rate=0 ops_s=3568 p50_us=271 p99_us=420 p999_us=888 max_us=14138 cpu_us=150.80 server_cores=0.54 load_cores=0.15 verified=yes
+RESULT system=somedb scenario=hot connections=64 rate=0 ops_s=76404 p50_us=746 p99_us=1593 p999_us=3914 max_us=7428 cpu_us=18.51 server_cores=1.41 load_cores=1.00 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=0 ops_s=108558 p50_us=1963 p99_us=6795 p999_us=9792 max_us=24177 cpu_us=17.50 server_cores=1.90 load_cores=1.35 verified=yes
+RESULT system=somedb scenario=hot connections=1000 rate=0 ops_s=109842 p50_us=7575 p99_us=21445 p999_us=34686 max_us=48990 cpu_us=17.37 server_cores=1.91 load_cores=1.34 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=1000 ops_s=1000 p50_us=330 p99_us=591 p999_us=2344 max_us=3937 cpu_us=122.00 server_cores=0.12 load_cores=1.99 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=10000 ops_s=10000 p50_us=324 p99_us=6293 p999_us=24505 max_us=29409 cpu_us=83.20 server_cores=0.83 load_cores=1.99 verified=yes

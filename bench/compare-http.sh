@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# The same HTTP API on somedb, Postgres and Redis, one at a time.
+#
+#   bench/compare-http.sh [repetitions] [seconds per measurement]
+#
+# SOMEDB_LOG_MB sets somedb's log size (64), and RETRY_WINDOW_S how long it
+# keeps request IDs (600; 0 for ever).
+# SYSTEMS picks what runs ("somedb postgres postgres-batch redis"), LOADS what
+# is measured ("scenario:connections:rate ..."), OUT where raw results go.
+# PG_CONNECTIONS, PG_BATCHERS and REDIS_CONNECTIONS tune the rivals. Their
+# defaults come from a sweep (1 to 64, 1 to 4 and 1 to 4); none was best at
+# every load.
+#
+# The server, and its database if that is another process, share CPUs 0 and 1
+# (set inside the container: some Docker hosts ignore --cpuset-cpus).
+# The load generator has CPUs 2 and 3. Needs cargo, Docker and 4 CPUs.
+set -euo pipefail
+
+REPS=${1:-3}
+SECONDS_EACH=${2:-5}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+DATA="$ROOT/data"
+OUT=${OUT:-"$ROOT/bench/results/$(date +%F)-http-raw.txt"}
+SYSTEMS=${SYSTEMS:-"somedb postgres postgres-batch redis"}
+LOADS=${LOADS:-"health:64:0 read:64:0 read:256:0 mixed:64:0 mixed:256:0
+    spread:1:0 spread:64:0 spread:256:0 spread:1000:0 spread:256:10000
+    hot:1:0 hot:64:0 hot:256:0 hot:1000:0 hot:256:1000 hot:256:10000"}
+PG_CONNECTIONS=${PG_CONNECTIONS:-16}
+PG_BATCHERS=${PG_BATCHERS:-2}
+REDIS_CONNECTIONS=${REDIS_CONNECTIONS:-2}
+ACCOUNTS=10000
+# somedb's log size. A snapshot is made each time a log fills.
+SOMEDB_LOG_MB=${SOMEDB_LOG_MB:-64}
+RETRY_WINDOW_S=${RETRY_WINDOW_S:-600}
+ADDRESS=127.0.0.1:18080
+PG=somedb-bench-pg-$$
+REDIS=somedb-bench-redis-$$
+SERVER=
+
+stop_server() {
+    if [ -n "$SERVER" ]; then
+        kill "$SERVER" 2>/dev/null || true
+        wait "$SERVER" 2>/dev/null || true
+        SERVER=
+    fi
+}
+
+cleanup() {
+    stop_server
+    docker rm -f "$PG" "$REDIS" >/dev/null 2>&1 || true
+    rm -rf "$DATA/http-$$"
+    if [ -d "$DATA" ]; then
+        # The containers' files belong to other users.
+        docker run --rm --network none -v "$DATA":/data busybox \
+            rm -rf "/data/pg-$$" "/data/redis-$$" "/data/sock-$$" >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+ulimit -n 65536
+mkdir -p "$DATA" "$(dirname "$OUT")"
+cargo build --release --manifest-path "$ROOT/Cargo.toml" --workspace
+BIN=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps |
+    python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release
+
+{
+    echo "# $(date -Is) reps=$REPS seconds=$SECONDS_EACH accounts=$ACCOUNTS"
+    echo "# $(uname -sr), $(nproc) vCPUs, $(lscpu | sed -n 's/^Model name: *//p')"
+    echo "# $(findmnt -no FSTYPE,OPTIONS -T "$DATA")"
+    echo "# $(cargo --version)"
+    echo "# PG_CONNECTIONS=$PG_CONNECTIONS PG_BATCHERS=$PG_BATCHERS REDIS_CONNECTIONS=$REDIS_CONNECTIONS SOMEDB_LOG_MB=$SOMEDB_LOG_MB RETRY_WINDOW_S=$RETRY_WINDOW_S"
+} >"$OUT"
+
+start_postgres() {
+    docker run -d --name "$PG" --network none --shm-size 1g --entrypoint taskset \
+        -e POSTGRES_HOST_AUTH_METHOD=trust \
+        -v "$DATA/pg-$$":/var/lib/postgresql \
+        -v "$DATA/sock-$$":/var/run/postgresql \
+        postgres:18 -c 0,1 docker-entrypoint.sh postgres -c max_connections=300 -c shared_buffers=1GB -c max_wal_size=8GB >/dev/null
+    # Over TCP: the temporary server used during setup does not listen there.
+    for _ in $(seq 120); do
+        docker exec "$PG" pg_isready -q -h 127.0.0.1 2>/dev/null && break
+        sleep 0.5
+    done
+    local show="docker exec $PG psql -U postgres -XqtA -c"
+    echo "# postgres $($show 'show server_version') fsync=$($show 'show fsync')" \
+        "synchronous_commit=$($show 'show synchronous_commit') wal_sync_method=$($show 'show wal_sync_method')" >>"$OUT"
+}
+
+start_redis() {
+    docker run -d --name "$REDIS" --network none --entrypoint taskset \
+        -v "$DATA/redis-$$":/data -v "$DATA/sock-$$":/sock \
+        redis:8 -c 0,1 docker-entrypoint.sh redis-server --appendonly yes --appendfsync always --save '' \
+        --auto-aof-rewrite-percentage 0 --unixsocket /sock/redis.sock --unixsocketperm 777 >/dev/null
+    for _ in $(seq 120); do
+        docker exec "$REDIS" redis-cli -s /sock/redis.sock ping 2>/dev/null | grep -q PONG && break
+        sleep 0.5
+    done
+    local get="docker exec $REDIS redis-cli -s /sock/redis.sock"
+    echo "# redis $($get info server | tr -d '\r' | sed -n 's/^redis_version://p')" \
+        "appendonly=$($get config get appendonly | tail -1) appendfsync=$($get config get appendfsync | tail -1)" \
+        "io-threads=$($get config get io-threads | tail -1)" >>"$OUT"
+}
+
+pinned() { # pinned <container>: fails unless it really is confined
+    local got
+    got=$(docker exec "$1" sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/1/status)
+    if [ "$got" != 0-1 ]; then
+        echo "$1 may use CPUs $got" >&2
+        exit 1
+    fi
+}
+
+measure() { # measure <system>
+    local system=$1 load scenario connections rate line window=
+    mkdir -p "$DATA/http-$$" "$DATA/sock-$$"
+    chmod 777 "$DATA/sock-$$"
+    case $system in
+    somedb)
+        taskset -c 0,1 "$BIN/somedb-server" "$DATA/http-$$/db" \
+            --listen "$ADDRESS" --workers 2 --log-mb "$SOMEDB_LOG_MB" \
+            --retry-window "$RETRY_WINDOW_S" &
+        # Only somedb's keys expire.
+        window=$RETRY_WINDOW_S
+        ;;
+    postgres)
+        start_postgres
+        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 postgres "$DATA/sock-$$" "$PG_CONNECTIONS" &
+        ;;
+    postgres-batch)
+        start_postgres
+        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 postgres-batch "$DATA/sock-$$" "$PG_BATCHERS" &
+        ;;
+    redis)
+        start_redis
+        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 redis "$DATA/sock-$$/redis.sock" "$REDIS_CONNECTIONS" &
+        ;;
+    *)
+        echo "unknown system: $system" >&2
+        exit 2
+        ;;
+    esac
+    SERVER=$!
+    case $system in
+    postgres*) pinned "$PG" ;;
+    redis) pinned "$REDIS" ;;
+    esac
+    for _ in $(seq 100); do
+        curl -sf -o /dev/null "http://$ADDRESS/health" && break
+        sleep 0.2
+    done
+    python3 -I "$ROOT/bench/check-api.py" "$ADDRESS" $window
+    "$BIN/load" setup "$ADDRESS" "$ACCOUNTS"
+    if [ "$system" = postgres ] || [ "$system" = postgres-batch ]; then
+        docker exec "$PG" psql -U postgres -Xq -c 'vacuum analyze' -c checkpoint
+    fi
+    for load in $LOADS; do
+        IFS=: read -r scenario connections rate <<<"$load"
+        # Answered before any database is asked, so the same for all of them.
+        if [ "$scenario" = health ] && [ "$system" != somedb ]; then continue; fi
+        sleep 1
+        line=$(taskset -c 2,3 "$BIN/load" run "$ADDRESS" "$ACCOUNTS" \
+            "$scenario" "$connections" "$SECONDS_EACH" "$rate" 0,1)
+        echo "RESULT system=$system $line" | tee -a "$OUT"
+    done
+    cleanup
+}
+
+for rep in $(seq "$REPS"); do
+    echo "# repetition $rep, load before: $(cut -d' ' -f1-3 /proc/loadavg)" | tee -a "$OUT"
+    for system in $SYSTEMS; do measure "$system"; done
+done
+
+python3 -I "$ROOT/bench/summarize.py" "$OUT"
+echo "raw results: $OUT"

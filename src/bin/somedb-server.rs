@@ -1,0 +1,68 @@
+//! The example application as one program: HTTP API and database.
+//!
+//! ```text
+//! somedb-server <dir> [--listen 127.0.0.1:8080] [--workers n] [--log-mb n]
+//!                     [--retry-window seconds]
+//! ```
+//!
+//! `--retry-window` is how long a request can be retried with the same key (600).
+//! 0 keeps every key for ever.
+
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::exit;
+use std::sync::Arc;
+
+use somedb::api::Api;
+use somedb::http::{Config, Server};
+use somedb::{Engine, Options};
+
+const RETRY_WINDOW_S: u64 = 600;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let Some(dir) = args.next().filter(|a| !a.starts_with("--")) else {
+        usage();
+    };
+    let mut listen = String::from("127.0.0.1:8080");
+    let mut config = Config::default();
+    let mut options = Options::default();
+    options.limits.retry_window_ms = Some(RETRY_WINDOW_S * 1000);
+    while let Some(flag) = args.next() {
+        let value = args.next().unwrap_or_else(|| usage());
+        match flag.as_str() {
+            "--listen" => listen = value,
+            "--workers" => config.workers = value.parse().unwrap_or_else(|_| usage()),
+            "--log-mb" => {
+                let mb: u32 = value.parse().unwrap_or_else(|_| usage());
+                options.log_size = u64::from(mb) << 20;
+            }
+            "--retry-window" => {
+                let seconds: u32 = value.parse().unwrap_or_else(|_| usage());
+                options.limits.retry_window_ms = (seconds > 0).then(|| u64::from(seconds) * 1000);
+            }
+            _ => usage(),
+        }
+    }
+
+    let listener = TcpListener::bind(&listen).unwrap_or_else(|e| fail(&listen, e));
+    let db = Engine::open(Path::new(&dir), options).unwrap_or_else(|e| fail(&dir, e));
+    let server = Server::start(listener, Arc::new(Api::new(db)), config)
+        .unwrap_or_else(|e| fail(&listen, e));
+    eprintln!("somedb: {dir} on http://{}", server.address());
+    // Runs until killed, which is safe: whatever was acknowledged is on disk.
+    server.join();
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: somedb-server <dir> [--listen addr] [--workers n] [--log-mb n] \
+         [--retry-window seconds]"
+    );
+    exit(2);
+}
+
+fn fail(what: &str, why: impl std::fmt::Display) -> ! {
+    eprintln!("somedb: {what}: {why}");
+    exit(1);
+}

@@ -1,0 +1,434 @@
+//! Load for the engine, in-process: no protocol, no network.
+//!
+//! ```text
+//! bench flush <dir>              time fdatasync on this disk
+//! bench run   <dir> [seconds]    the three experiments
+//! bench recover <dir>            how long opening takes, and what snapshots cost
+//! ```
+//!
+//! Results are printed as `RESULT key=value ...` lines.
+
+use std::fs::{self, File};
+use std::hint::black_box;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use somedb::app::{App, Command, Reply, Seat};
+use somedb::{Engine, Limits, Options, Outcome, completions};
+
+const START: u64 = 1_000_000_000_000;
+const HOT: u64 = 1;
+const WARMUP: Duration = Duration::from_secs(1);
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        ["flush", dir] => flush(Path::new(dir)),
+        ["run", dir] => run(Path::new(dir), 5),
+        ["run", dir, seconds] => run(Path::new(dir), seconds.parse().expect("seconds")),
+        ["recover", dir] => recover(Path::new(dir)),
+        _ => {
+            eprintln!("usage: bench flush <dir> | bench run <dir> [seconds] | bench recover <dir>");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run(dir: &Path, seconds: u64) {
+    for (mode, max_batch_ops) in [("group", usize::MAX), ("single", 1)] {
+        for outstanding in [1, 16, 64, 256, 1000, 10_000] {
+            hot(&dir.join("hot"), mode, max_batch_ops, outstanding, seconds);
+        }
+    }
+    for outstanding in [10_000, 250] {
+        rush(&dir.join("rush"), outstanding);
+    }
+    reads(&dir.join("reads"), seconds);
+}
+
+/// The value `p` percent of the way up a sorted list.
+fn percentile(sorted: &[u64], p: usize) -> u64 {
+    sorted
+        .get((sorted.len() * p / 100).min(sorted.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(0)
+}
+
+fn flush(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    let path = dir.join("flush-probe");
+    let file = File::create(&path).unwrap();
+    file.write_all_at(&vec![0; 16 << 20], 0).unwrap();
+    file.sync_all().unwrap();
+    let block = [7u8; 4096];
+    let mut times: Vec<u64> = (0..3000u64)
+        .map(|i| {
+            let start = Instant::now();
+            file.write_all_at(&block, i % 4096 * 4096).unwrap();
+            file.sync_data().unwrap();
+            start.elapsed().as_micros() as u64
+        })
+        .collect();
+    times.sort_unstable();
+    println!(
+        "RESULT system=disk scenario=flush4k p50_us={} p99_us={}",
+        percentile(&times, 50),
+        percentile(&times, 99)
+    );
+    fs::remove_file(path).unwrap();
+}
+
+fn fresh(dir: &Path, options: Options) -> Engine<App> {
+    let _ = fs::remove_dir_all(dir);
+    let db = Engine::open(dir, options).expect("open");
+    // Let the disk settle after creating the log.
+    thread::sleep(Duration::from_secs(1));
+    db
+}
+
+fn done(db: &Engine<App>, id: u128, command: Command) {
+    let outcome = db.call(id, command).expect("running");
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+}
+
+struct Load {
+    /// Debits confirmed, warm-up and tail included.
+    confirmed: u64,
+    per_second: u64,
+    p50_us: u64,
+    p99_us: u64,
+    mean_batch: f64,
+}
+
+/// Debits one account, keeping `outstanding` requests in flight.
+fn debit_loop(db: &Engine<App>, outstanding: usize, seconds: u64) -> Load {
+    let (to, from) = completions();
+    let mut next_id: u128 = 1000;
+    let mut send = |slot: usize| {
+        next_id += 1;
+        let command = Command::Debit {
+            account: HOT,
+            amount: 1,
+        };
+        db.submit(next_id, command, slot as u64, to.clone())
+            .expect("running");
+    };
+    let begin = Instant::now();
+    let from_time = begin + WARMUP;
+    let until = from_time + Duration::from_secs(seconds);
+    let mut sent: Vec<Instant> = (0..outstanding)
+        .map(|slot| {
+            let at = Instant::now();
+            send(slot);
+            at
+        })
+        .collect();
+    let mut in_flight = outstanding;
+    let mut confirmed = 0;
+    let mut latencies = Vec::new();
+    let mut first = None;
+    let mut last = None;
+    while in_flight > 0 {
+        let (slot, outcome) = from.recv_timeout(Duration::from_secs(30)).expect("a reply");
+        assert!(
+            matches!(outcome, Outcome::Done(Reply::Balance(_))),
+            "{outcome:?}"
+        );
+        confirmed += 1;
+        let slot = slot as usize;
+        let now = Instant::now();
+        if now >= from_time && now < until {
+            first.get_or_insert_with(|| db.stats());
+            latencies.push((now - sent[slot]).as_micros() as u64);
+        }
+        if now < until {
+            sent[slot] = now;
+            send(slot);
+        } else {
+            last.get_or_insert_with(|| db.stats());
+            in_flight -= 1;
+        }
+    }
+    latencies.sort_unstable();
+    let (first, last) = (first.expect("no replies"), last.expect("no replies"));
+    Load {
+        confirmed,
+        per_second: latencies.len() as u64 / seconds,
+        p50_us: percentile(&latencies, 50),
+        p99_us: percentile(&latencies, 99),
+        mean_batch: (last.changes - first.changes) as f64
+            / (last.batches - first.batches).max(1) as f64,
+    }
+}
+
+/// Experiment A: every request debits the same account.
+fn hot(dir: &Path, mode: &str, max_batch_ops: usize, outstanding: usize, seconds: u64) {
+    let options = Options {
+        limits: Limits {
+            max_batch_ops,
+            ..Limits::default()
+        },
+        ..Options::default()
+    };
+    let db = fresh(dir, options);
+    let create = Command::CreateAccount {
+        account: HOT,
+        balance: START,
+    };
+    done(&db, 1, create);
+    let load = debit_loop(&db, outstanding, seconds);
+    let want = START - load.confirmed;
+    assert_eq!(db.read(|s| s.accounts[&HOT].balance), want);
+    drop(db);
+    let db: Engine<App> = Engine::open(dir, options).expect("reopen");
+    assert_eq!(db.read(|s| s.accounts[&HOT].balance), want, "after reopen");
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+    println!(
+        "RESULT system=somedb scenario=hot mode={mode} outstanding={outstanding} ops_s={} p50_us={} p99_us={} batch={:.1} verified=yes",
+        load.per_second, load.p50_us, load.p99_us, load.mean_batch
+    );
+}
+
+/// Experiment B: 10,000 buyers each ask once for one of 500 seats.
+fn rush(dir: &Path, outstanding: usize) {
+    const BUYERS: u64 = 10_000;
+    const SEATS: u64 = 500;
+    let options = Options::default();
+    let db = fresh(dir, options);
+    done(&db, 1, Command::CreateSeats { count: SEATS });
+    let mut random = 0x2545f4914f6cdd1du64;
+    let (to, from) = completions();
+    let begin = Instant::now();
+    let mut sent = Vec::with_capacity(BUYERS as usize);
+    let mut send = |sent: &mut Vec<Instant>| {
+        let buyer = sent.len() as u64;
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        let command = Command::Reserve {
+            seat: random % SEATS,
+            buyer,
+            hold_ms: 600_000,
+        };
+        sent.push(Instant::now());
+        db.submit(u128::from(100 + buyer), command, buyer, to.clone())
+            .expect("running");
+    };
+    for _ in 0..outstanding.min(BUYERS as usize) {
+        send(&mut sent);
+    }
+    let mut winners = 0;
+    let mut latencies = Vec::new();
+    while latencies.len() < BUYERS as usize {
+        let (buyer, outcome) = from.recv_timeout(Duration::from_secs(30)).expect("a reply");
+        latencies.push(sent[buyer as usize].elapsed().as_micros() as u64);
+        match outcome {
+            Outcome::Done(Reply::Held { .. }) => winners += 1,
+            Outcome::Rejected(Reply::Taken) => {}
+            other => panic!("{other:?}"),
+        }
+        if sent.len() < BUYERS as usize {
+            send(&mut sent);
+        }
+    }
+    let total = begin.elapsed();
+    latencies.sort_unstable();
+    let held = |db: &Engine<App>| {
+        db.read(|s| {
+            assert!(s.by_buyer.values().all(|seats| seats.len() == 1));
+            s.seats
+                .iter()
+                .filter(|seat| matches!(seat, Seat::Held { .. }))
+                .count()
+        })
+    };
+    assert!(winners <= SEATS as usize);
+    assert_eq!(held(&db), winners);
+    drop(db);
+    let db: Engine<App> = Engine::open(dir, options).expect("reopen");
+    assert_eq!(held(&db), winners, "after reopen");
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+    println!(
+        "RESULT system=somedb scenario=rush outstanding={outstanding} total_ms={:.1} winners={winners} p50_us={} p99_us={} verified=yes",
+        total.as_secs_f64() * 1000.0,
+        percentile(&latencies, 50),
+        percentile(&latencies, 99)
+    );
+}
+
+/// Experiment C: indexed reads among a million accounts while one is debited.
+fn reads(dir: &Path, seconds: u64) {
+    const ACCOUNTS: u64 = 1_000_000;
+    const BLOCK: u64 = 100;
+    let options = Options::default();
+    let db = fresh(dir, options);
+    let (to, from) = completions();
+    for account in 0..ACCOUNTS {
+        if account >= 5000 {
+            from.recv().expect("a reply");
+        }
+        let command = Command::CreateAccount {
+            account,
+            balance: START,
+        };
+        db.submit(1_000_000_000 + u128::from(account), command, 0, to.clone())
+            .expect("running");
+    }
+    for _ in 0..5000 {
+        from.recv().expect("a reply");
+    }
+    let stop = AtomicBool::new(false);
+    let (load, mut samples) = thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut samples = Vec::new();
+            let mut random = 0x9e3779b97f4a7c15u64;
+            while !stop.load(Ordering::Relaxed) {
+                let start = Instant::now();
+                for _ in 0..BLOCK {
+                    random ^= random << 13;
+                    random ^= random >> 7;
+                    random ^= random << 17;
+                    let account = random % ACCOUNTS;
+                    black_box(db.read(|s| s.accounts[&account].balance));
+                }
+                samples.push(start.elapsed().as_nanos() as u64 / BLOCK);
+            }
+            samples
+        });
+        let load = debit_loop(&db, 256, seconds);
+        stop.store(true, Ordering::Relaxed);
+        (load, reader.join().expect("reader"))
+    });
+    samples.sort_unstable();
+    println!(
+        "RESULT system=somedb scenario=reads accounts={ACCOUNTS} read_p50_ns={} read_p99_block_ns={} writes_s={}",
+        percentile(&samples, 50),
+        percentile(&samples, 99),
+        load.per_second
+    );
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The names and sizes of the files in a directory that is being changed.
+fn files(dir: &Path) -> Vec<(String, u64)> {
+    let mut files: Vec<(String, u64)> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.unwrap();
+            // It may be gone by now.
+            let len = entry.metadata().ok()?.len();
+            Some((entry.file_name().to_string_lossy().into_owned(), len))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Experiment D: a million accounts and a million debits, then how long it
+/// takes to open: with everything in one log, with snapshots, and with
+/// snapshots and request IDs that expire.
+fn recover(dir: &Path) {
+    const ACCOUNTS: u64 = 1_000_000;
+    const DEBITS: u64 = 1_000_000;
+    for (mode, log_size, retry_window_ms) in [
+        ("one-log", 1u64 << 30, None),
+        ("snapshots", 64 << 20, None),
+        ("window", 64 << 20, Some(600_000)),
+    ] {
+        let mut options = Options {
+            log_size,
+            ..Options::default()
+        };
+        options.limits.retry_window_ms = retry_window_ms;
+        let db = fresh(dir, options);
+        let (to, from) = completions();
+        for n in 0..ACCOUNTS + DEBITS {
+            if n >= 1000 {
+                from.recv().expect("a reply");
+            }
+            let command = if n < ACCOUNTS {
+                Command::CreateAccount {
+                    account: n,
+                    balance: START,
+                }
+            } else {
+                Command::Debit {
+                    account: n % ACCOUNTS,
+                    amount: 1,
+                }
+            };
+            // With a window, an ID says when it was made.
+            let made = retry_window_ms.map_or(0, |_| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("a clock")
+                    .as_millis()
+            });
+            db.submit(made << 80 | u128::from(1 + n), command, 0, to.clone())
+                .expect("running");
+        }
+        for _ in 0..1000 {
+            from.recv().expect("a reply");
+        }
+        // Wait for the housekeeper to catch up. Without a window, until one log
+        // is left. With one, logs are kept, so until the files stop changing.
+        if retry_window_ms.is_none() {
+            let logs = || {
+                files(dir)
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("log-"))
+                    .count()
+            };
+            while logs() > 1 {
+                thread::sleep(Duration::from_millis(100));
+            }
+        } else {
+            let mut before = Vec::new();
+            let mut since = Instant::now();
+            while since.elapsed() < Duration::from_secs(3) {
+                thread::sleep(Duration::from_millis(100));
+                let now = files(dir);
+                if now != before || now.iter().any(|(name, _)| name.ends_with(".tmp")) {
+                    before = now;
+                    since = Instant::now();
+                }
+            }
+        }
+        let stats = db.stats();
+        drop(db);
+        let bytes: u64 = fs::read_dir(dir)
+            .unwrap()
+            .map(|f| f.unwrap().metadata().unwrap().len())
+            .sum();
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let begin = Instant::now();
+            let db: Engine<App> = Engine::open(dir, options).expect("reopen");
+            times.push(begin.elapsed().as_millis() as u64);
+            db.read(|s| {
+                assert_eq!(s.accounts.len() as u64, ACCOUNTS);
+                let total: u64 = s.accounts.values().map(|a| a.debited).sum();
+                assert_eq!(total, DEBITS);
+            });
+        }
+        times.sort_unstable();
+        println!(
+            "RESULT system=somedb scenario=recover mode={mode} open_ms={} disk_mb={} rotations={} inline_logs={} snapshots={} last_snapshot_ms={} last_snapshot_mb={} verified=yes",
+            times[1],
+            bytes >> 20,
+            stats.rotations,
+            stats.inline_logs,
+            stats.snapshots,
+            stats.snapshot_ms,
+            stats.snapshot_bytes >> 20,
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

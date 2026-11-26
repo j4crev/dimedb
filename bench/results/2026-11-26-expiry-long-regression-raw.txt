@@ -1,0 +1,587 @@
+# 2 GiB logs, 60 s, 3 alternating repetitions: old = build before expiry, new600 = 600 s window, new0 = keep IDs for ever
+# old repetition 1
+SAMPLE log_mb=2048 t=0 generation=0 logs=1 snapshot_mb=0 disk_mb=2412 rss_mb=5
+SAMPLE log_mb=2048 t=1 generation=0 logs=1 snapshot_mb=0 disk_mb=3560 rss_mb=14
+SAMPLE log_mb=2048 t=2 generation=0 logs=1 snapshot_mb=0 disk_mb=4091 rss_mb=24
+SAMPLE log_mb=2048 t=3 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=41
+SAMPLE log_mb=2048 t=4 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=48
+SAMPLE log_mb=2048 t=5 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=77
+SAMPLE log_mb=2048 t=6 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=78
+SAMPLE log_mb=2048 t=7 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=80
+SAMPLE log_mb=2048 t=8 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=121
+SAMPLE log_mb=2048 t=9 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 t=10 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 t=11 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 t=12 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 t=13 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 t=14 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=159
+SAMPLE log_mb=2048 t=15 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=218
+SAMPLE log_mb=2048 t=16 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=279
+SAMPLE log_mb=2048 t=17 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=18 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=19 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=20 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=21 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=22 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=23 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=24 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=25 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=26 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=27 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=298
+SAMPLE log_mb=2048 t=28 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=349
+SAMPLE log_mb=2048 t=29 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=459
+SAMPLE log_mb=2048 t=30 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=542
+SAMPLE log_mb=2048 t=31 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=570
+SAMPLE log_mb=2048 t=32 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=33 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=34 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=35 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=36 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=37 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=38 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=39 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=40 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=41 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=42 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=43 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=44 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=45 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=46 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=47 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=48 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=49 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=50 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=51 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=574
+SAMPLE log_mb=2048 t=52 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=575
+SAMPLE log_mb=2048 t=53 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=582
+SAMPLE log_mb=2048 t=54 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=607
+SAMPLE log_mb=2048 t=55 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=676
+SAMPLE log_mb=2048 t=56 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=793
+SAMPLE log_mb=2048 t=57 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=876
+SAMPLE log_mb=2048 t=58 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=945
+SAMPLE log_mb=2048 t=59 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1011
+SAMPLE log_mb=2048 t=60 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1071
+SAMPLE log_mb=2048 t=61 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1108
+RESULT system=somedb log_mb=2048 seconds=60 scenario=hot connections=256 rate=0 ops_s=125524 p50_us=1892 p99_us=5820 p999_us=12510 max_us=24404 cpu_us=14.72 server_cores=1.85 load_cores=1.54 verified=yes
+RESULT system=somedb scenario=reopen log_mb=2048 logs_left=1 open_ms=6163 balance_kept=yes
+# old repetition 2
+SAMPLE log_mb=2048 t=0 generation=0 logs=1 snapshot_mb=0 disk_mb=2344 rss_mb=5
+SAMPLE log_mb=2048 t=1 generation=0 logs=1 snapshot_mb=0 disk_mb=3610 rss_mb=13
+SAMPLE log_mb=2048 t=2 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=24
+SAMPLE log_mb=2048 t=3 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=42
+SAMPLE log_mb=2048 t=4 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=51
+SAMPLE log_mb=2048 t=5 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=76
+SAMPLE log_mb=2048 t=6 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=78
+SAMPLE log_mb=2048 t=7 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=80
+SAMPLE log_mb=2048 t=8 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=121
+SAMPLE log_mb=2048 t=9 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=147
+SAMPLE log_mb=2048 t=10 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 t=11 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 t=12 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 t=13 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 t=14 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=164
+SAMPLE log_mb=2048 t=15 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=228
+SAMPLE log_mb=2048 t=16 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=280
+SAMPLE log_mb=2048 t=17 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=18 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=19 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=20 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=21 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=22 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=23 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=24 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=25 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=26 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=291
+SAMPLE log_mb=2048 t=27 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=295
+SAMPLE log_mb=2048 t=28 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=332
+SAMPLE log_mb=2048 t=29 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=414
+SAMPLE log_mb=2048 t=30 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=510
+SAMPLE log_mb=2048 t=31 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=558
+SAMPLE log_mb=2048 t=32 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=33 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=34 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=35 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=36 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=37 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=38 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=39 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=40 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=41 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=42 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=43 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=44 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=45 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=46 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=47 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=48 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=49 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=50 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=51 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=52 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=53 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=54 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=577
+SAMPLE log_mb=2048 t=55 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=604
+SAMPLE log_mb=2048 t=56 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=690
+SAMPLE log_mb=2048 t=57 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=828
+SAMPLE log_mb=2048 t=58 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=953
+SAMPLE log_mb=2048 t=59 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1060
+SAMPLE log_mb=2048 t=60 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1117
+SAMPLE log_mb=2048 t=61 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1135
+RESULT system=somedb log_mb=2048 seconds=60 scenario=hot connections=256 rate=0 ops_s=128158 p50_us=1906 p99_us=4104 p999_us=6240 max_us=48135 cpu_us=14.63 server_cores=1.88 load_cores=1.59 verified=yes
+RESULT system=somedb scenario=reopen log_mb=2048 logs_left=1 open_ms=5884 balance_kept=yes
+# old repetition 3
+SAMPLE log_mb=2048 t=0 generation=0 logs=1 snapshot_mb=0 disk_mb=2365 rss_mb=5
+SAMPLE log_mb=2048 t=1 generation=0 logs=1 snapshot_mb=0 disk_mb=3733 rss_mb=15
+SAMPLE log_mb=2048 t=2 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=27
+SAMPLE log_mb=2048 t=3 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=42
+SAMPLE log_mb=2048 t=4 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=67
+SAMPLE log_mb=2048 t=5 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=78
+SAMPLE log_mb=2048 t=6 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=78
+SAMPLE log_mb=2048 t=7 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=104
+SAMPLE log_mb=2048 t=8 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=145
+SAMPLE log_mb=2048 t=9 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 t=10 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 t=11 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 t=12 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 t=13 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=166
+SAMPLE log_mb=2048 t=14 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=233
+SAMPLE log_mb=2048 t=15 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=282
+SAMPLE log_mb=2048 t=16 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=289
+SAMPLE log_mb=2048 t=17 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=18 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=19 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=20 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=21 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=22 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=23 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=24 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=25 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 t=26 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=298
+SAMPLE log_mb=2048 t=27 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=346
+SAMPLE log_mb=2048 t=28 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=440
+SAMPLE log_mb=2048 t=29 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=524
+SAMPLE log_mb=2048 t=30 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=563
+SAMPLE log_mb=2048 t=31 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 t=32 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=33 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=34 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=35 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=36 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=37 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=38 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=39 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=40 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=41 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=42 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=43 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=44 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=45 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=46 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=47 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=48 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=49 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=50 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=51 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=52 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 t=53 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=579
+SAMPLE log_mb=2048 t=54 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=604
+SAMPLE log_mb=2048 t=55 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=694
+SAMPLE log_mb=2048 t=56 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=841
+SAMPLE log_mb=2048 t=57 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=979
+SAMPLE log_mb=2048 t=58 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1069
+SAMPLE log_mb=2048 t=59 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1117
+SAMPLE log_mb=2048 t=60 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1132
+SAMPLE log_mb=2048 t=61 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1135
+RESULT system=somedb log_mb=2048 seconds=60 scenario=hot connections=256 rate=0 ops_s=130425 p50_us=1888 p99_us=3691 p999_us=5950 max_us=22304 cpu_us=14.42 server_cores=1.88 load_cores=1.60 verified=yes
+RESULT system=somedb scenario=reopen log_mb=2048 logs_left=1 open_ms=6464 balance_kept=yes
+# new600 repetition 1
+SAMPLE log_mb=2048 window_s=600 t=0 debits=0 generation=0 logs=1 snapshot_mb=0 disk_mb=2363 rss_mb=5
+SAMPLE log_mb=2048 window_s=600 t=1 debits=68141 generation=0 logs=1 snapshot_mb=0 disk_mb=3664 rss_mb=13
+SAMPLE log_mb=2048 window_s=600 t=2 debits=162836 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=23
+SAMPLE log_mb=2048 window_s=600 t=3 debits=296127 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=41
+SAMPLE log_mb=2048 window_s=600 t=4 debits=428421 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=43
+SAMPLE log_mb=2048 window_s=600 t=5 debits=558858 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=76
+SAMPLE log_mb=2048 window_s=600 t=6 debits=699769 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=76
+SAMPLE log_mb=2048 window_s=600 t=7 debits=836188 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=76
+SAMPLE log_mb=2048 window_s=600 t=8 debits=954744 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 window_s=600 t=9 debits=1087023 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 window_s=600 t=10 debits=1222037 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 window_s=600 t=11 debits=1346600 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 window_s=600 t=12 debits=1479789 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 window_s=600 t=13 debits=1611634 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 window_s=600 t=14 debits=1754596 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=148
+SAMPLE log_mb=2048 window_s=600 t=15 debits=1860055 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=282
+SAMPLE log_mb=2048 window_s=600 t=16 debits=1996717 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=600 t=17 debits=2123149 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=600 t=18 debits=2254549 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=303
+SAMPLE log_mb=2048 window_s=600 t=19 debits=2393951 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=303
+SAMPLE log_mb=2048 window_s=600 t=20 debits=2524679 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=338
+SAMPLE log_mb=2048 window_s=600 t=21 debits=2661933 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=338
+SAMPLE log_mb=2048 window_s=600 t=22 debits=2818983 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=338
+SAMPLE log_mb=2048 window_s=600 t=23 debits=2942049 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=400
+SAMPLE log_mb=2048 window_s=600 t=24 debits=3072646 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=410
+SAMPLE log_mb=2048 window_s=600 t=25 debits=3202600 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=410
+SAMPLE log_mb=2048 window_s=600 t=26 debits=3341299 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=410
+SAMPLE log_mb=2048 window_s=600 t=27 debits=3483234 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=410
+SAMPLE log_mb=2048 window_s=600 t=28 debits=3623629 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=410
+SAMPLE log_mb=2048 window_s=600 t=29 debits=3763690 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=410
+SAMPLE log_mb=2048 window_s=600 t=30 debits=3864929 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=548
+SAMPLE log_mb=2048 window_s=600 t=31 debits=3993381 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=566
+SAMPLE log_mb=2048 window_s=600 t=32 debits=4133611 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=566
+SAMPLE log_mb=2048 window_s=600 t=33 debits=4272928 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=566
+SAMPLE log_mb=2048 window_s=600 t=34 debits=4409113 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=566
+SAMPLE log_mb=2048 window_s=600 t=35 debits=4551095 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=566
+SAMPLE log_mb=2048 window_s=600 t=36 debits=4693578 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=566
+SAMPLE log_mb=2048 window_s=600 t=37 debits=4833280 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=567
+SAMPLE log_mb=2048 window_s=600 t=38 debits=4972415 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=578
+SAMPLE log_mb=2048 window_s=600 t=39 debits=5106913 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=600
+SAMPLE log_mb=2048 window_s=600 t=40 debits=5258124 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=600
+SAMPLE log_mb=2048 window_s=600 t=41 debits=5405452 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=601
+SAMPLE log_mb=2048 window_s=600 t=42 debits=5535251 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=671
+SAMPLE log_mb=2048 window_s=600 t=43 debits=5684053 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=671
+SAMPLE log_mb=2048 window_s=600 t=44 debits=5830476 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=671
+SAMPLE log_mb=2048 window_s=600 t=45 debits=5968407 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=671
+SAMPLE log_mb=2048 window_s=600 t=46 debits=6109284 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=671
+SAMPLE log_mb=2048 window_s=600 t=47 debits=6251229 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=671
+SAMPLE log_mb=2048 window_s=600 t=48 debits=6381067 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=820
+SAMPLE log_mb=2048 window_s=600 t=49 debits=6513525 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=844
+SAMPLE log_mb=2048 window_s=600 t=50 debits=6650841 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=844
+SAMPLE log_mb=2048 window_s=600 t=51 debits=6786335 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=844
+SAMPLE log_mb=2048 window_s=600 t=52 debits=6922066 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=844
+SAMPLE log_mb=2048 window_s=600 t=53 debits=7053370 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=844
+SAMPLE log_mb=2048 window_s=600 t=54 debits=7187022 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=844
+SAMPLE log_mb=2048 window_s=600 t=55 debits=7320677 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=844
+SAMPLE log_mb=2048 window_s=600 t=56 debits=7457504 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=844
+SAMPLE log_mb=2048 window_s=600 t=57 debits=7598582 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=861
+SAMPLE log_mb=2048 window_s=600 t=58 debits=7739144 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=862
+SAMPLE log_mb=2048 window_s=600 t=59 debits=7878136 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=862
+SAMPLE log_mb=2048 window_s=600 t=60 debits=8011670 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=870
+SAMPLE log_mb=2048 window_s=600 t=61 debits=8120215 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=935
+RESULT system=somedb log_mb=2048 window_s=600 seconds=60 scenario=hot connections=256 rate=0 ops_s=134121 p50_us=1813 p99_us=4103 p999_us=6420 max_us=14545 cpu_us=14.04 server_cores=1.88 load_cores=1.63 verified=yes
+RESULT system=somedb scenario=reopen log_mb=2048 window_s=600 logs_left=1 open_ms=4665 balance_kept=yes
+# new600 repetition 2
+SAMPLE log_mb=2048 window_s=600 t=0 debits=0 generation=0 logs=1 snapshot_mb=0 disk_mb=2425 rss_mb=5
+SAMPLE log_mb=2048 window_s=600 t=1 debits=67459 generation=0 logs=1 snapshot_mb=0 disk_mb=3696 rss_mb=13
+SAMPLE log_mb=2048 window_s=600 t=2 debits=175790 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=23
+SAMPLE log_mb=2048 window_s=600 t=3 debits=320471 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=41
+SAMPLE log_mb=2048 window_s=600 t=4 debits=448010 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=61
+SAMPLE log_mb=2048 window_s=600 t=5 debits=537607 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=77
+SAMPLE log_mb=2048 window_s=600 t=6 debits=623081 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=77
+SAMPLE log_mb=2048 window_s=600 t=7 debits=756544 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=77
+SAMPLE log_mb=2048 window_s=600 t=8 debits=901011 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=107
+SAMPLE log_mb=2048 window_s=600 t=9 debits=1032298 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=150
+SAMPLE log_mb=2048 window_s=600 t=10 debits=1173457 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=150
+SAMPLE log_mb=2048 window_s=600 t=11 debits=1305718 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=154
+SAMPLE log_mb=2048 window_s=600 t=12 debits=1432906 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=171
+SAMPLE log_mb=2048 window_s=600 t=13 debits=1568613 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=197
+SAMPLE log_mb=2048 window_s=600 t=14 debits=1698727 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=207
+SAMPLE log_mb=2048 window_s=600 t=15 debits=1834805 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=207
+SAMPLE log_mb=2048 window_s=600 t=16 debits=1964768 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=207
+SAMPLE log_mb=2048 window_s=600 t=17 debits=2080038 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=285
+SAMPLE log_mb=2048 window_s=600 t=18 debits=2210739 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=285
+SAMPLE log_mb=2048 window_s=600 t=19 debits=2342609 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=285
+SAMPLE log_mb=2048 window_s=600 t=20 debits=2471871 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=285
+SAMPLE log_mb=2048 window_s=600 t=21 debits=2613262 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=285
+SAMPLE log_mb=2048 window_s=600 t=22 debits=2745103 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=285
+SAMPLE log_mb=2048 window_s=600 t=23 debits=2877273 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=285
+SAMPLE log_mb=2048 window_s=600 t=24 debits=2973952 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=425
+SAMPLE log_mb=2048 window_s=600 t=25 debits=3107212 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=432
+SAMPLE log_mb=2048 window_s=600 t=26 debits=3237317 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=432
+SAMPLE log_mb=2048 window_s=600 t=27 debits=3374909 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=432
+SAMPLE log_mb=2048 window_s=600 t=28 debits=3506741 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=432
+SAMPLE log_mb=2048 window_s=600 t=29 debits=3638981 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=432
+SAMPLE log_mb=2048 window_s=600 t=30 debits=3771773 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=433
+SAMPLE log_mb=2048 window_s=600 t=31 debits=3909814 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=436
+SAMPLE log_mb=2048 window_s=600 t=32 debits=4045629 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=469
+SAMPLE log_mb=2048 window_s=600 t=33 debits=4188964 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=469
+SAMPLE log_mb=2048 window_s=600 t=34 debits=4327512 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=469
+SAMPLE log_mb=2048 window_s=600 t=35 debits=4451618 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=498
+SAMPLE log_mb=2048 window_s=600 t=36 debits=4577088 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=549
+SAMPLE log_mb=2048 window_s=600 t=37 debits=4711536 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=549
+SAMPLE log_mb=2048 window_s=600 t=38 debits=4841833 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=549
+SAMPLE log_mb=2048 window_s=600 t=39 debits=4969232 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=549
+SAMPLE log_mb=2048 window_s=600 t=40 debits=5093747 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=549
+SAMPLE log_mb=2048 window_s=600 t=41 debits=5233764 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=549
+SAMPLE log_mb=2048 window_s=600 t=42 debits=5355490 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=585
+SAMPLE log_mb=2048 window_s=600 t=43 debits=5477664 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=715
+SAMPLE log_mb=2048 window_s=600 t=44 debits=5616080 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=715
+SAMPLE log_mb=2048 window_s=600 t=45 debits=5751696 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=715
+SAMPLE log_mb=2048 window_s=600 t=46 debits=5888557 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=715
+SAMPLE log_mb=2048 window_s=600 t=47 debits=6020306 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=715
+SAMPLE log_mb=2048 window_s=600 t=48 debits=6145722 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=715
+SAMPLE log_mb=2048 window_s=600 t=49 debits=6278161 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=715
+SAMPLE log_mb=2048 window_s=600 t=50 debits=6412601 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=715
+SAMPLE log_mb=2048 window_s=600 t=51 debits=6539455 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=730
+SAMPLE log_mb=2048 window_s=600 t=52 debits=6667171 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=730
+SAMPLE log_mb=2048 window_s=600 t=53 debits=6788933 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=730
+SAMPLE log_mb=2048 window_s=600 t=54 debits=6919253 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=750
+SAMPLE log_mb=2048 window_s=600 t=55 debits=7045414 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=810
+SAMPLE log_mb=2048 window_s=600 t=56 debits=7176658 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=810
+SAMPLE log_mb=2048 window_s=600 t=57 debits=7306535 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=810
+SAMPLE log_mb=2048 window_s=600 t=58 debits=7438802 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=810
+SAMPLE log_mb=2048 window_s=600 t=59 debits=7567501 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=810
+SAMPLE log_mb=2048 window_s=600 t=60 debits=7698387 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=810
+SAMPLE log_mb=2048 window_s=600 t=61 debits=7814512 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=820
+RESULT system=somedb log_mb=2048 window_s=600 seconds=60 scenario=hot connections=256 rate=0 ops_s=129109 p50_us=1862 p99_us=5423 p999_us=7689 max_us=22174 cpu_us=14.45 server_cores=1.87 load_cores=1.64 verified=yes
+RESULT system=somedb scenario=reopen log_mb=2048 window_s=600 logs_left=1 open_ms=4313 balance_kept=yes
+# new600 repetition 3
+SAMPLE log_mb=2048 window_s=600 t=0 debits=0 generation=0 logs=1 snapshot_mb=0 disk_mb=2422 rss_mb=5
+SAMPLE log_mb=2048 window_s=600 t=1 debits=70310 generation=0 logs=1 snapshot_mb=0 disk_mb=3726 rss_mb=14
+SAMPLE log_mb=2048 window_s=600 t=2 debits=186481 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=22
+SAMPLE log_mb=2048 window_s=600 t=3 debits=323717 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=40
+SAMPLE log_mb=2048 window_s=600 t=4 debits=464251 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=55
+SAMPLE log_mb=2048 window_s=600 t=5 debits=601703 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=75
+SAMPLE log_mb=2048 window_s=600 t=6 debits=728517 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=75
+SAMPLE log_mb=2048 window_s=600 t=7 debits=857531 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=111
+SAMPLE log_mb=2048 window_s=600 t=8 debits=997143 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=111
+SAMPLE log_mb=2048 window_s=600 t=9 debits=1134339 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=111
+SAMPLE log_mb=2048 window_s=600 t=10 debits=1248505 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=169
+SAMPLE log_mb=2048 window_s=600 t=11 debits=1373906 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=182
+SAMPLE log_mb=2048 window_s=600 t=12 debits=1510886 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=182
+SAMPLE log_mb=2048 window_s=600 t=13 debits=1650185 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=182
+SAMPLE log_mb=2048 window_s=600 t=14 debits=1790093 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=182
+SAMPLE log_mb=2048 window_s=600 t=15 debits=1920924 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=182
+SAMPLE log_mb=2048 window_s=600 t=16 debits=2055729 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=182
+SAMPLE log_mb=2048 window_s=600 t=17 debits=2161641 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=284
+SAMPLE log_mb=2048 window_s=600 t=18 debits=2283402 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=323
+SAMPLE log_mb=2048 window_s=600 t=19 debits=2425659 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=323
+SAMPLE log_mb=2048 window_s=600 t=20 debits=2566701 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=323
+SAMPLE log_mb=2048 window_s=600 t=21 debits=2701382 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=323
+SAMPLE log_mb=2048 window_s=600 t=22 debits=2834678 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=323
+SAMPLE log_mb=2048 window_s=600 t=23 debits=2975672 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=323
+SAMPLE log_mb=2048 window_s=600 t=24 debits=3095652 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=338
+SAMPLE log_mb=2048 window_s=600 t=25 debits=3230260 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=339
+SAMPLE log_mb=2048 window_s=600 t=26 debits=3359139 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=372
+SAMPLE log_mb=2048 window_s=600 t=27 debits=3500032 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=372
+SAMPLE log_mb=2048 window_s=600 t=28 debits=3639282 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=372
+SAMPLE log_mb=2048 window_s=600 t=29 debits=3759817 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=445
+SAMPLE log_mb=2048 window_s=600 t=30 debits=3894252 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=445
+SAMPLE log_mb=2048 window_s=600 t=31 debits=4028515 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=445
+SAMPLE log_mb=2048 window_s=600 t=32 debits=4170120 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=445
+SAMPLE log_mb=2048 window_s=600 t=33 debits=4311007 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=445
+SAMPLE log_mb=2048 window_s=600 t=34 debits=4453714 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=445
+SAMPLE log_mb=2048 window_s=600 t=35 debits=4591696 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=453
+SAMPLE log_mb=2048 window_s=600 t=36 debits=4695827 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=603
+SAMPLE log_mb=2048 window_s=600 t=37 debits=4833683 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=604
+SAMPLE log_mb=2048 window_s=600 t=38 debits=4970824 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=604
+SAMPLE log_mb=2048 window_s=600 t=39 debits=5108141 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=604
+SAMPLE log_mb=2048 window_s=600 t=40 debits=5266588 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=604
+SAMPLE log_mb=2048 window_s=600 t=41 debits=5424816 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=604
+SAMPLE log_mb=2048 window_s=600 t=42 debits=5564946 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=604
+SAMPLE log_mb=2048 window_s=600 t=43 debits=5698330 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=604
+SAMPLE log_mb=2048 window_s=600 t=44 debits=5816595 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=634
+SAMPLE log_mb=2048 window_s=600 t=45 debits=5955269 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=635
+SAMPLE log_mb=2048 window_s=600 t=46 debits=6094655 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=635
+SAMPLE log_mb=2048 window_s=600 t=47 debits=6231949 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=653
+SAMPLE log_mb=2048 window_s=600 t=48 debits=6366761 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=705
+SAMPLE log_mb=2048 window_s=600 t=49 debits=6508347 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=705
+SAMPLE log_mb=2048 window_s=600 t=50 debits=6648115 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=705
+SAMPLE log_mb=2048 window_s=600 t=51 debits=6791123 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=705
+SAMPLE log_mb=2048 window_s=600 t=52 debits=6929483 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=705
+SAMPLE log_mb=2048 window_s=600 t=53 debits=7063133 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=705
+SAMPLE log_mb=2048 window_s=600 t=54 debits=7182809 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=857
+SAMPLE log_mb=2048 window_s=600 t=55 debits=7318744 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=885
+SAMPLE log_mb=2048 window_s=600 t=56 debits=7456031 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=885
+SAMPLE log_mb=2048 window_s=600 t=57 debits=7588986 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=885
+SAMPLE log_mb=2048 window_s=600 t=58 debits=7714126 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=885
+SAMPLE log_mb=2048 window_s=600 t=59 debits=7852526 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=885
+SAMPLE log_mb=2048 window_s=600 t=60 debits=7989138 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=885
+SAMPLE log_mb=2048 window_s=600 t=61 debits=8113182 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=885
+RESULT system=somedb log_mb=2048 window_s=600 seconds=60 scenario=hot connections=256 rate=0 ops_s=133941 p50_us=1816 p99_us=4073 p999_us=6203 max_us=13852 cpu_us=14.04 server_cores=1.88 load_cores=1.63 verified=yes
+RESULT system=somedb scenario=reopen log_mb=2048 window_s=600 logs_left=1 open_ms=4669 balance_kept=yes
+# new0 repetition 1
+SAMPLE log_mb=2048 window_s=0 t=0 debits=0 generation=0 logs=1 snapshot_mb=0 disk_mb=2365 rss_mb=5
+SAMPLE log_mb=2048 window_s=0 t=1 debits=64240 generation=0 logs=1 snapshot_mb=0 disk_mb=3873 rss_mb=14
+SAMPLE log_mb=2048 window_s=0 t=2 debits=167702 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=25
+SAMPLE log_mb=2048 window_s=0 t=3 debits=303698 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=42
+SAMPLE log_mb=2048 window_s=0 t=4 debits=440786 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=60
+SAMPLE log_mb=2048 window_s=0 t=5 debits=576295 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=78
+SAMPLE log_mb=2048 window_s=0 t=6 debits=721264 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=78
+SAMPLE log_mb=2048 window_s=0 t=7 debits=855867 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=96
+SAMPLE log_mb=2048 window_s=0 t=8 debits=986757 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=142
+SAMPLE log_mb=2048 window_s=0 t=9 debits=1146798 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 window_s=0 t=10 debits=1288695 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 window_s=0 t=11 debits=1417183 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 window_s=0 t=12 debits=1553449 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 window_s=0 t=13 debits=1691777 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=160
+SAMPLE log_mb=2048 window_s=0 t=14 debits=1814382 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=223
+SAMPLE log_mb=2048 window_s=0 t=15 debits=1935693 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=277
+SAMPLE log_mb=2048 window_s=0 t=16 debits=2070135 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=289
+SAMPLE log_mb=2048 window_s=0 t=17 debits=2203209 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=18 debits=2336823 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=19 debits=2468439 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=20 debits=2598396 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=21 debits=2737812 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=22 debits=2877378 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=23 debits=3014147 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=24 debits=3147143 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=25 debits=3286983 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=26 debits=3427661 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=302
+SAMPLE log_mb=2048 window_s=0 t=27 debits=3566558 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=370
+SAMPLE log_mb=2048 window_s=0 t=28 debits=3682316 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=471
+SAMPLE log_mb=2048 window_s=0 t=29 debits=3797196 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=541
+SAMPLE log_mb=2048 window_s=0 t=30 debits=3919844 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=569
+SAMPLE log_mb=2048 window_s=0 t=31 debits=4047873 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=32 debits=4185451 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=33 debits=4320793 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=34 debits=4455459 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=35 debits=4592298 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=36 debits=4726976 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=37 debits=4856503 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=38 debits=4985404 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=39 debits=5112378 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=40 debits=5245204 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=41 debits=5380406 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=42 debits=5512169 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=43 debits=5634985 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=44 debits=5770968 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=45 debits=5903022 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=46 debits=6038753 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=47 debits=6176918 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=48 debits=6310778 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=49 debits=6449685 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=50 debits=6580645 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=51 debits=6713860 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=52 debits=6839552 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=575
+SAMPLE log_mb=2048 window_s=0 t=53 debits=6959999 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=585
+SAMPLE log_mb=2048 window_s=0 t=54 debits=7082941 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=633
+SAMPLE log_mb=2048 window_s=0 t=55 debits=7206792 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=743
+SAMPLE log_mb=2048 window_s=0 t=56 debits=7324994 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=891
+SAMPLE log_mb=2048 window_s=0 t=57 debits=7434752 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1015
+SAMPLE log_mb=2048 window_s=0 t=58 debits=7550887 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1093
+SAMPLE log_mb=2048 window_s=0 t=59 debits=7675977 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1129
+SAMPLE log_mb=2048 window_s=0 t=60 debits=7815639 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1138
+SAMPLE log_mb=2048 window_s=0 t=61 debits=7941988 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1140
+RESULT system=somedb log_mb=2048 window_s=0 seconds=60 scenario=hot connections=256 rate=0 ops_s=131233 p50_us=1867 p99_us=3760 p999_us=5973 max_us=14562 cpu_us=14.35 server_cores=1.88 load_cores=1.60 verified=yes
+RESULT system=somedb scenario=reopen log_mb=2048 window_s=0 logs_left=1 open_ms=6141 balance_kept=yes
+# new0 repetition 2
+SAMPLE log_mb=2048 window_s=0 t=0 debits=0 generation=0 logs=1 snapshot_mb=0 disk_mb=2432 rss_mb=5
+SAMPLE log_mb=2048 window_s=0 t=1 debits=57520 generation=0 logs=1 snapshot_mb=0 disk_mb=3803 rss_mb=13
+SAMPLE log_mb=2048 window_s=0 t=2 debits=155029 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=24
+SAMPLE log_mb=2048 window_s=0 t=3 debits=286047 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=42
+SAMPLE log_mb=2048 window_s=0 t=4 debits=424341 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=54
+SAMPLE log_mb=2048 window_s=0 t=5 debits=558569 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=78
+SAMPLE log_mb=2048 window_s=0 t=6 debits=696001 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=78
+SAMPLE log_mb=2048 window_s=0 t=7 debits=832662 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=88
+SAMPLE log_mb=2048 window_s=0 t=8 debits=958981 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=136
+SAMPLE log_mb=2048 window_s=0 t=9 debits=1094466 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 window_s=0 t=10 debits=1236320 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 window_s=0 t=11 debits=1363829 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 window_s=0 t=12 debits=1494151 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 window_s=0 t=13 debits=1628688 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=151
+SAMPLE log_mb=2048 window_s=0 t=14 debits=1754494 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=185
+SAMPLE log_mb=2048 window_s=0 t=15 debits=1869002 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=254
+SAMPLE log_mb=2048 window_s=0 t=16 debits=1995894 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=287
+SAMPLE log_mb=2048 window_s=0 t=17 debits=2130497 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=18 debits=2262635 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=19 debits=2397664 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=20 debits=2531686 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=21 debits=2670378 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=22 debits=2809783 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=23 debits=2939741 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=24 debits=3065052 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=25 debits=3200028 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=26 debits=3338704 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=291
+SAMPLE log_mb=2048 window_s=0 t=27 debits=3470108 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=313
+SAMPLE log_mb=2048 window_s=0 t=28 debits=3585609 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=387
+SAMPLE log_mb=2048 window_s=0 t=29 debits=3695051 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=480
+SAMPLE log_mb=2048 window_s=0 t=30 debits=3806916 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=545
+SAMPLE log_mb=2048 window_s=0 t=31 debits=3928109 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=570
+SAMPLE log_mb=2048 window_s=0 t=32 debits=4052659 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=33 debits=4182381 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=34 debits=4313105 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=35 debits=4442398 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=36 debits=4574328 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=37 debits=4708819 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=38 debits=4839993 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=39 debits=4968593 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=40 debits=5095802 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=41 debits=5222827 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=42 debits=5354872 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=43 debits=5480897 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=44 debits=5612857 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=45 debits=5743832 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=46 debits=5874531 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=47 debits=6005900 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=48 debits=6133505 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=49 debits=6268653 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=50 debits=6404788 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=51 debits=6539779 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=52 debits=6677229 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=53 debits=6815999 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 window_s=0 t=54 debits=6944582 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=581
+SAMPLE log_mb=2048 window_s=0 t=55 debits=7072407 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=626
+SAMPLE log_mb=2048 window_s=0 t=56 debits=7190004 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=729
+SAMPLE log_mb=2048 window_s=0 t=57 debits=7307947 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=876
+SAMPLE log_mb=2048 window_s=0 t=58 debits=7423902 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=995
+SAMPLE log_mb=2048 window_s=0 t=59 debits=7538714 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1083
+SAMPLE log_mb=2048 window_s=0 t=60 debits=7666422 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1120
+SAMPLE log_mb=2048 window_s=0 t=61 debits=7785953 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1131
+RESULT system=somedb log_mb=2048 window_s=0 seconds=60 scenario=hot connections=256 rate=0 ops_s=128754 p50_us=1914 p99_us=3645 p999_us=5859 max_us=18910 cpu_us=14.57 server_cores=1.88 load_cores=1.59 verified=yes
+RESULT system=somedb scenario=reopen log_mb=2048 window_s=0 logs_left=1 open_ms=5886 balance_kept=yes
+# new0 repetition 3
+SAMPLE log_mb=2048 window_s=0 t=0 debits=0 generation=0 logs=1 snapshot_mb=0 disk_mb=2428 rss_mb=5
+SAMPLE log_mb=2048 window_s=0 t=1 debits=0 generation=0 logs=1 snapshot_mb=0 disk_mb=3858 rss_mb=5
+SAMPLE log_mb=2048 window_s=0 t=2 debits=112912 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=21
+SAMPLE log_mb=2048 window_s=0 t=3 debits=249320 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=40
+SAMPLE log_mb=2048 window_s=0 t=4 debits=387136 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=46
+SAMPLE log_mb=2048 window_s=0 t=5 debits=513665 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=76
+SAMPLE log_mb=2048 window_s=0 t=6 debits=642892 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=78
+SAMPLE log_mb=2048 window_s=0 t=7 debits=771134 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=79
+SAMPLE log_mb=2048 window_s=0 t=8 debits=897820 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=113
+SAMPLE log_mb=2048 window_s=0 t=9 debits=1015828 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=146
+SAMPLE log_mb=2048 window_s=0 t=10 debits=1138807 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 window_s=0 t=11 debits=1269719 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 window_s=0 t=12 debits=1394362 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 window_s=0 t=13 debits=1522274 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=149
+SAMPLE log_mb=2048 window_s=0 t=14 debits=1651488 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=153
+SAMPLE log_mb=2048 window_s=0 t=15 debits=1775721 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=197
+SAMPLE log_mb=2048 window_s=0 t=16 debits=1892484 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=264
+SAMPLE log_mb=2048 window_s=0 t=17 debits=2013982 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=288
+SAMPLE log_mb=2048 window_s=0 t=18 debits=2146971 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=19 debits=2287766 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=20 debits=2428044 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=21 debits=2552424 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=22 debits=2674175 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=23 debits=2792648 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=24 debits=2915226 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=25 debits=3061293 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=26 debits=3210648 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=290
+SAMPLE log_mb=2048 window_s=0 t=27 debits=3348032 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=291
+SAMPLE log_mb=2048 window_s=0 t=28 debits=3475019 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=316
+SAMPLE log_mb=2048 window_s=0 t=29 debits=3600072 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=401
+SAMPLE log_mb=2048 window_s=0 t=30 debits=3706840 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=492
+SAMPLE log_mb=2048 window_s=0 t=31 debits=3819355 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=551
+SAMPLE log_mb=2048 window_s=0 t=32 debits=3945182 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=570
+SAMPLE log_mb=2048 window_s=0 t=33 debits=4076471 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=34 debits=4209792 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=35 debits=4336139 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=36 debits=4470990 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=37 debits=4604787 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=38 debits=4734031 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=39 debits=4864183 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=40 debits=4992869 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=41 debits=5129506 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=42 debits=5267922 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=43 debits=5404147 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=44 debits=5537881 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=45 debits=5670371 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=46 debits=5801245 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=47 debits=5934990 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=48 debits=6067740 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=49 debits=6200512 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=50 debits=6325650 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=51 debits=6455236 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=572
+SAMPLE log_mb=2048 window_s=0 t=52 debits=6588707 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 window_s=0 t=53 debits=6717659 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 window_s=0 t=54 debits=6848708 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=573
+SAMPLE log_mb=2048 window_s=0 t=55 debits=6957086 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=585
+SAMPLE log_mb=2048 window_s=0 t=56 debits=7061305 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=618
+SAMPLE log_mb=2048 window_s=0 t=57 debits=7185565 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=719
+SAMPLE log_mb=2048 window_s=0 t=58 debits=7306040 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=866
+SAMPLE log_mb=2048 window_s=0 t=59 debits=7416155 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=998
+SAMPLE log_mb=2048 window_s=0 t=60 debits=7522913 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1085
+SAMPLE log_mb=2048 window_s=0 t=61 debits=7641990 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1121
+SAMPLE log_mb=2048 window_s=0 t=62 debits=7768517 generation=0 logs=1 snapshot_mb=0 disk_mb=4096 rss_mb=1136
+RESULT system=somedb log_mb=2048 window_s=0 seconds=60 scenario=hot connections=256 rate=0 ops_s=127369 p50_us=1904 p99_us=4682 p999_us=7105 max_us=35212 cpu_us=14.58 server_cores=1.86 load_cores=1.59 verified=yes
+RESULT system=somedb scenario=reopen log_mb=2048 window_s=0 logs_left=1 open_ms=6136 balance_kept=yes

@@ -1,0 +1,386 @@
+//! The database without threads, clocks or files, so that a test can drive
+//! every step in any order.
+//!
+//! [`Writer`] holds the newest state and turns commands into a [`Batch`].
+//! [`commit`] puts the batch on disk, and only then shows its changes to the
+//! [`Publisher`] and releases its replies.
+
+use std::io;
+use std::mem;
+
+use crate::disk::Dir;
+use crate::log::{self, Entry, OpenError, frame_size};
+use crate::program::{Program, Verdict};
+use crate::store::{self, Ids, Recorded, Store};
+use crate::wire::hash128;
+
+/// Deliberate bugs, so that the simulator can show it notices them.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Faults {
+    pub reply_before_flush: bool,
+    pub publish_before_flush: bool,
+    pub skip_flush: bool,
+    pub ignore_crc: bool,
+    pub forget_ids: bool,
+    pub skip_copy: bool,
+    pub rotate_no_sync: bool,
+    pub snapshot_no_flush: bool,
+    pub prune_early: bool,
+    pub skip_log: bool,
+    pub no_expiry_check: bool,
+    pub forget_early: bool,
+    pub drop_id_logs: bool,
+    pub skip_id_logs: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Changes per batch. 1 turns group commit off.
+    pub max_batch_ops: usize,
+    /// Replies that may wait on one batch, rejections included.
+    pub max_waiters: usize,
+    /// How long a request ID can be retried. `None` keeps every ID for ever,
+    /// and takes any number as one.
+    ///
+    /// With a window, a request ID must say when it was made: its top 48 bits
+    /// are milliseconds since 1970, as in a UUIDv7. An ID older than the window
+    /// is refused, so it can be forgotten without ever being applied twice.
+    pub retry_window_ms: Option<u64>,
+    /// With a window, how far ahead of the database's clock an ID may be made.
+    pub key_skew_ms: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_batch_ops: usize::MAX,
+            max_waiters: 16 * 1024,
+            retry_window_ms: None,
+            key_skew_ms: 5 * 60 * 1000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome<R> {
+    /// The change is on disk.
+    Done(R),
+    /// The program refused. Nothing changed, and the refusal is not stored: a
+    /// retry is judged again.
+    Rejected(R),
+    /// This request ID was already used for a different command.
+    IdConflict,
+    /// The request ID is older than the retry window. Nothing changed now.
+    /// Whether an earlier attempt with it did is no longer known: read the
+    /// state to find out.
+    KeyExpired,
+    /// The request ID says it was made further in the future than allowed.
+    /// Nothing changed.
+    KeyTooNew,
+    /// The command's changes do not fit in one batch. Nothing changed.
+    TooLarge,
+    /// The disk failed. The change may or may not survive; retry the same
+    /// request ID after reopening.
+    Unknown,
+}
+
+/// Commands accepted since the last batch was taken, and the replies waiting
+/// for them.
+pub struct Batch<P: Program, T> {
+    first_seq: u64,
+    count: u32,
+    payload: Vec<u8>,
+    changes: Vec<P::Change>,
+    waiters: Vec<(T, Outcome<P::Reply>)>,
+}
+
+impl<P: Program, T> Batch<P, T> {
+    fn new(first_seq: u64) -> Self {
+        Batch {
+            first_seq,
+            count: 0,
+            payload: Vec::new(),
+            changes: Vec::new(),
+            waiters: Vec::new(),
+        }
+    }
+
+    /// Changes in this batch.
+    pub fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    /// True if there is nothing to store (replies may still be waiting).
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+/// When a request ID says it was made, in milliseconds since 1970: its top 48
+/// bits, where a UUIDv7 keeps its time.
+pub fn key_time(request_id: u128) -> u64 {
+    (request_id >> 80) as u64
+}
+
+/// The newest state, including changes that are not on disk yet.
+pub struct Writer<P: Program, T> {
+    state: P::State,
+    /// Accepted request IDs, until they are too old to be retried.
+    ids: Ids<P::Reply>,
+    next_seq: u64,
+    now_ms: u64,
+    max_batch: usize,
+    limits: Limits,
+    faults: Faults,
+    batch: Batch<P, T>,
+    scratch: Vec<u8>,
+}
+
+/// The state readers see: only changes that are on disk.
+pub struct Publisher<P: Program> {
+    state: P::State,
+    seq: u64,
+}
+
+impl<P: Program> Publisher<P> {
+    pub fn state(&self) -> &P::State {
+        &self.state
+    }
+
+    /// The last change included in `state`.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn publish(&mut self, changes: &[P::Change], last_seq: u64) {
+        for change in changes {
+            P::apply(&mut self.state, change);
+        }
+        self.seq = last_seq;
+    }
+}
+
+pub struct Opened<P: Program, T, D: Dir> {
+    pub writer: Writer<P, T>,
+    pub publisher: Publisher<P>,
+    pub store: Store<D>,
+}
+
+/// Recovers a database from its files, or creates an empty one. New logs are
+/// `log_size` bytes.
+pub fn open<P: Program, T, D: Dir>(
+    dir: D,
+    log_size: u64,
+    limits: Limits,
+    faults: Faults,
+) -> Result<Opened<P, T, D>, OpenError> {
+    let store::Recovered { store, image } =
+        store::open::<P, D>(dir, log_size, limits.retry_window_ms, faults)?;
+    let publisher = Publisher {
+        state: image.state.clone(),
+        seq: image.seq,
+    };
+    let writer = Writer {
+        state: image.state,
+        ids: image.ids,
+        next_seq: image.seq + 1,
+        now_ms: image.now_ms,
+        max_batch: store.max_batch(),
+        limits,
+        faults,
+        batch: Batch::new(image.seq + 1),
+        scratch: Vec::new(),
+    };
+    Ok(Opened {
+        writer,
+        publisher,
+        store,
+    })
+}
+
+impl<P: Program, T> Writer<P, T> {
+    pub fn state(&self) -> &P::State {
+        &self.state
+    }
+
+    /// The last change accepted, on disk or not.
+    pub fn last_seq(&self) -> u64 {
+        self.next_seq - 1
+    }
+
+    /// Where a request ID was recorded, and what it was answered.
+    pub fn recorded(&self, request_id: u128) -> Option<(u64, &P::Reply)> {
+        self.ids.get(request_id).map(|r| (r.seq, &r.reply))
+    }
+
+    /// True if replies are waiting in the current batch.
+    pub fn has_batch(&self) -> bool {
+        !self.batch.waiters.is_empty()
+    }
+
+    /// Judges a command and adds it to the current batch. The reply comes out
+    /// of [`commit`]. `Err` hands the token back because the batch has no
+    /// room: take it, then submit again.
+    pub fn submit(
+        &mut self,
+        token: T,
+        request_id: u128,
+        command: &P::Command,
+        now_ms: u64,
+    ) -> Result<(), T> {
+        if self.batch.waiters.len() >= self.limits.max_waiters.max(1) {
+            return Err(token);
+        }
+        self.scratch.clear();
+        P::encode_command(command, &mut self.scratch);
+        let command_hash = hash128(&self.scratch);
+
+        // Time never runs backwards, whatever the clock says.
+        let now_ms = now_ms.max(self.now_ms);
+        if let Some(window) = self.limits.retry_window_ms {
+            // Whatever is decided here rests on this time, including what is
+            // forgotten, so later requests must not be judged by an earlier one.
+            self.now_ms = now_ms;
+            let oldest = now_ms.saturating_sub(window);
+            if !self.faults.no_expiry_check {
+                let made = key_time(request_id);
+                // IDs older than the horizon may be forgotten already, if the
+                // window used to be shorter.
+                let refusal = if made < oldest.max(self.ids.horizon()) {
+                    Some(Outcome::KeyExpired)
+                } else if made > now_ms.saturating_add(self.limits.key_skew_ms) {
+                    Some(Outcome::KeyTooNew)
+                } else {
+                    None
+                };
+                if let Some(refusal) = refusal {
+                    self.batch.waiters.push((token, refusal));
+                    return Ok(());
+                }
+            }
+            self.ids.forget_before(oldest);
+        }
+
+        // A retry waits with the current batch, so it cannot be answered
+        // before the original is on disk.
+        if let Some(seen) = self.ids.get(request_id) {
+            let outcome = if seen.command_hash == command_hash {
+                Outcome::Done(seen.reply.clone())
+            } else {
+                Outcome::IdConflict
+            };
+            self.batch.waiters.push((token, outcome));
+            return Ok(());
+        }
+
+        let (changes, reply) = match P::check(&self.state, command, now_ms) {
+            Verdict::Accept(changes, reply) => (changes, reply),
+            // A refusal may rest on changes still in flight, so it waits too.
+            Verdict::Reject(reply) => {
+                self.now_ms = now_ms;
+                self.batch.waiters.push((token, Outcome::Rejected(reply)));
+                return Ok(());
+            }
+        };
+        if self.batch.len() >= self.limits.max_batch_ops.max(1) {
+            return Err(token);
+        }
+
+        let entry = Entry::<P> {
+            seq: self.next_seq,
+            now_ms,
+            request_id,
+            command_hash,
+            changes,
+            reply,
+        };
+        self.scratch.clear();
+        log::encode_entry(&entry, &mut self.scratch);
+        if frame_size(self.scratch.len()) > self.max_batch {
+            self.batch.waiters.push((token, Outcome::TooLarge));
+            return Ok(());
+        }
+        if frame_size(self.batch.payload.len() + self.scratch.len()) > self.max_batch {
+            return Err(token);
+        }
+        self.now_ms = now_ms;
+        for change in &entry.changes {
+            P::apply(&mut self.state, change);
+        }
+        self.ids.insert(
+            request_id,
+            Recorded {
+                command_hash,
+                seq: entry.seq,
+                reply: entry.reply.clone(),
+            },
+        );
+        self.next_seq += 1;
+        self.batch.count += 1;
+        self.batch.payload.extend_from_slice(&self.scratch);
+        self.batch.changes.extend(entry.changes);
+        self.batch.waiters.push((token, Outcome::Done(entry.reply)));
+        Ok(())
+    }
+
+    /// Hands over the current batch, if anyone is waiting on it. Batches must
+    /// be committed in the order they are taken.
+    pub fn take_batch(&mut self) -> Option<Batch<P, T>> {
+        if !self.has_batch() {
+            return None;
+        }
+        Some(mem::replace(&mut self.batch, Batch::new(self.next_seq)))
+    }
+}
+
+/// Stores a batch, then publishes its changes, then releases its replies. A
+/// batch without changes only releases replies: whatever they depend on was
+/// stored by an earlier batch.
+///
+/// On a disk error every reply becomes [`Outcome::Unknown`], and the store
+/// accepts nothing more.
+pub fn commit<P: Program, T, D: Dir>(
+    store: &mut Store<D>,
+    mut batch: Batch<P, T>,
+    faults: Faults,
+    publish: &mut dyn FnMut(&[P::Change], u64),
+    release: &mut dyn FnMut(T, Outcome<P::Reply>),
+) -> io::Result<()> {
+    // Even a batch with nothing to store may repeat the reply to a change that
+    // was lost with the failed write.
+    if store.is_poisoned() {
+        for (token, _) in batch.waiters {
+            release(token, Outcome::Unknown);
+        }
+        return Err(io::Error::other("an earlier write or flush failed"));
+    }
+    if batch.is_empty() {
+        for (token, outcome) in batch.waiters {
+            release(token, outcome);
+        }
+        return Ok(());
+    }
+    let last_seq = batch.first_seq + u64::from(batch.count) - 1;
+    if faults.publish_before_flush {
+        publish(&batch.changes, last_seq);
+    }
+    if faults.reply_before_flush {
+        for (token, outcome) in mem::take(&mut batch.waiters) {
+            release(token, outcome);
+        }
+    }
+    if let Err(e) = store.append(batch.first_seq, batch.count, &batch.payload) {
+        for (token, _) in batch.waiters {
+            release(token, Outcome::Unknown);
+        }
+        return Err(e);
+    }
+    if !faults.publish_before_flush {
+        publish(&batch.changes, last_seq);
+    }
+    for (token, outcome) in batch.waiters {
+        release(token, outcome);
+    }
+    Ok(())
+}

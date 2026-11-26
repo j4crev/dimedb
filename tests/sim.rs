@@ -1,0 +1,873 @@
+//! Seeded crash simulation of the core and its files against an independent
+//! record of what was accepted.
+//!
+//! `SOMEDB_SIM_RUNS=n` sets how many seeds to run, `SOMEDB_SEED=n` replays one.
+
+mod common;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+use common::{FakeDir, Rng};
+use somedb::app::{App, Change, Command, Reply, SEATS_PER_BUYER, Seat, State};
+use somedb::core::{self, Batch, Faults, Limits, Opened, Publisher, Writer};
+use somedb::log::OpenError;
+use somedb::store::{self, Store};
+use somedb::{Outcome, Program, Verdict, key_time};
+
+const SEATS: u64 = 12;
+const BUYERS: u64 = 3;
+const ACCOUNTS: u64 = 3;
+
+macro_rules! check {
+    ($cond:expr, $($why:tt)+) => {
+        if !$cond {
+            return Err(format!($($why)+));
+        }
+    };
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Totals {
+    operations: u64,
+    accepted: u64,
+    acknowledged: u64,
+    recoveries: u64,
+    power_losses: u64,
+    kills: u64,
+    disk_failures: u64,
+    rotations: u64,
+    snapshots: u64,
+    retries: u64,
+    conflicts: u64,
+    expired: u64,
+    too_new: u64,
+}
+
+impl Totals {
+    fn add(&mut self, o: Totals) {
+        self.operations += o.operations;
+        self.accepted += o.accepted;
+        self.acknowledged += o.acknowledged;
+        self.recoveries += o.recoveries;
+        self.power_losses += o.power_losses;
+        self.kills += o.kills;
+        self.disk_failures += o.disk_failures;
+        self.rotations += o.rotations;
+        self.snapshots += o.snapshots;
+        self.retries += o.retries;
+        self.conflicts += o.conflicts;
+        self.expired += o.expired;
+        self.too_new += o.too_new;
+    }
+}
+
+/// One accepted command, as the simulator saw it accepted. Nothing here is
+/// read back from the log.
+struct Accepted {
+    id: u128,
+    command: Command,
+    reply: Reply,
+    now_ms: u64,
+    /// The fold of every accepted change up to and including this one.
+    state: State,
+}
+
+/// What a reply must say, and what must be on disk by the time it arrives.
+struct Expect {
+    outcome: Option<Outcome<Reply>>,
+    depends_on: u64,
+}
+
+#[derive(Default)]
+struct Oracle {
+    log: Vec<Accepted>,
+    ids: HashMap<u128, usize>,
+    /// No crash may lose anything up to here: a reply or a reader saw it.
+    promised: u64,
+    now_ms: u64,
+}
+
+impl Oracle {
+    fn state(&self, seq: u64) -> State {
+        match seq {
+            0 => State::default(),
+            n => self.log[n as usize - 1].state.clone(),
+        }
+    }
+
+    fn last(&self) -> u64 {
+        self.log.len() as u64
+    }
+
+    fn push(
+        &mut self,
+        id: u128,
+        command: Command,
+        changes: &[Change],
+        reply: Reply,
+    ) -> Result<(), String> {
+        check!(
+            !self.ids.contains_key(&id),
+            "request {id} was applied twice"
+        );
+        let before = self.state(self.last());
+        let mut state = before.clone();
+        for change in changes {
+            App::apply(&mut state, change);
+        }
+        invariants(&before, &state, &command, self.now_ms)?;
+        self.ids.insert(id, self.log.len());
+        self.log.push(Accepted {
+            id,
+            command,
+            reply,
+            now_ms: self.now_ms,
+            state,
+        });
+        Ok(())
+    }
+
+    /// Forgets what a crash was allowed to lose.
+    fn truncate(&mut self, seq: u64) {
+        for lost in self.log.drain(seq as usize..) {
+            self.ids.remove(&lost.id);
+        }
+        self.now_ms = self.log.last().map_or(0, |a| a.now_ms);
+    }
+}
+
+/// The application's rules, checked from outside it.
+fn invariants(before: &State, after: &State, command: &Command, now_ms: u64) -> Result<(), String> {
+    for (i, seat) in before.seats.iter().enumerate() {
+        if let Seat::Sold { .. } = seat {
+            check!(after.seats.get(i) == Some(seat), "sold seat {i} changed");
+        }
+    }
+    for buyer in 0..BUYERS {
+        let live = after.live_seats(buyer, now_ms);
+        check!(live <= SEATS_PER_BUYER, "buyer {buyer} has {live} seats");
+    }
+    let indexed: usize = after.by_buyer.values().map(|s| s.len()).sum();
+    let taken = after.seats.iter().filter(|s| **s != Seat::Free).count();
+    check!(indexed == taken, "the buyer index disagrees with the seats");
+    for (id, account) in &after.accounts {
+        let old = before.accounts.get(id);
+        let mut want = match (old, command) {
+            (None, Command::CreateAccount { balance, .. }) => *balance,
+            (Some(old), _) => old.balance,
+            _ => return Err(format!("account {id} appeared from nowhere")),
+        };
+        match command {
+            Command::Debit { account, amount } if account == id => {
+                want = want.checked_sub(*amount).ok_or("overspent")?;
+            }
+            Command::Credit { account, amount } if account == id => want += amount,
+            _ => {}
+        }
+        check!(account.balance == want, "account {id} does not add up");
+        check!(
+            account.credited - account.debited == account.balance,
+            "account {id} totals do not reconcile"
+        );
+    }
+    Ok(())
+}
+
+type Open = Opened<App, usize, FakeDir>;
+
+struct Sim {
+    rng: Rng,
+    dir: FakeDir,
+    log_size: u64,
+    faults: Faults,
+    limits: Limits,
+    oracle: Oracle,
+    /// Everything ever sent, for retries.
+    sent: Vec<(u128, Command)>,
+    /// How many request IDs have been made.
+    made: u128,
+    clock: u64,
+    totals: Totals,
+}
+
+struct Process {
+    writer: Writer<App, usize>,
+    publisher: Publisher<App>,
+    store: Store<FakeDir>,
+    /// The newest snapshot this process knows will last.
+    snapshot: Option<u64>,
+    /// The housekeeper has failed, and does nothing more.
+    house_failed: bool,
+    /// What the housekeeper remembers about the logs.
+    keys: BTreeMap<u64, u64>,
+    queue: VecDeque<Batch<App, usize>>,
+    expect: Vec<Expect>,
+    answered: usize,
+    failed: bool,
+}
+
+impl Sim {
+    fn command(&mut self) -> Command {
+        let rng = &mut self.rng;
+        let seat = rng.below(SEATS + 1);
+        let buyer = rng.below(BUYERS);
+        let account = rng.below(ACCOUNTS);
+        match rng.below(100) {
+            0..=1 => Command::CreateSeats {
+                count: if self.oracle.state(self.oracle.last()).seats.len() < SEATS as usize {
+                    SEATS
+                } else {
+                    0
+                },
+            },
+            2..=7 => Command::CreateAccount {
+                account,
+                balance: rng.below(1000),
+            },
+            8..=37 => Command::Reserve {
+                seat,
+                buyer,
+                hold_ms: 1 + rng.below(200),
+            },
+            38..=45 => Command::Confirm { seat, buyer },
+            46..=55 => Command::Cancel { seat, buyer },
+            56..=79 => Command::Debit {
+                account,
+                amount: rng.below(50),
+            },
+            _ => Command::Credit {
+                account,
+                amount: rng.below(50),
+            },
+        }
+    }
+
+    /// A new request ID. With a retry window it says when it was made, which
+    /// is now and then some time ago, or ahead of the clock.
+    fn new_id(&mut self) -> u128 {
+        self.made += 1;
+        if self.limits.retry_window_ms.is_none() {
+            return self.made;
+        }
+        let time = match self.rng.below(20) {
+            0 => self.clock + self.rng.below(1000),
+            1 => self.clock.saturating_sub(self.rng.below(4000)),
+            _ => self.clock,
+        };
+        u128::from(time) << 80 | self.made
+    }
+
+    /// Why a request ID must be refused at this time, if it must.
+    fn refusal(&self, id: u128, now_ms: u64) -> Option<Outcome<Reply>> {
+        let window = self.limits.retry_window_ms?;
+        if key_time(id) < now_ms.saturating_sub(window) {
+            Some(Outcome::KeyExpired)
+        } else if key_time(id) > now_ms + self.limits.key_skew_ms {
+            Some(Outcome::KeyTooNew)
+        } else {
+            None
+        }
+    }
+
+    fn submit(&mut self, p: &mut Process) -> Result<(), String> {
+        // Usually something new; sometimes a retry, sometimes a reused ID.
+        let kind = self.rng.below(100);
+        let (id, command) = if kind < 15 && !self.sent.is_empty() {
+            // Mostly recent requests, which are the ones in doubt.
+            let span = if self.rng.chance(60) {
+                (self.sent.len() as u64).min(20)
+            } else {
+                self.sent.len() as u64
+            };
+            let (id, command) = self.sent[self.sent.len() - 1 - self.rng.below(span) as usize];
+            self.totals.retries += 1;
+            if kind < 3 {
+                (id, self.command())
+            } else {
+                (id, command)
+            }
+        } else {
+            (self.new_id(), self.command())
+        };
+        self.sent.push((id, command));
+        self.send(p, id, command)
+    }
+
+    fn send(&mut self, p: &mut Process, id: u128, command: Command) -> Result<(), String> {
+        self.totals.operations += 1;
+        // The clock sometimes jumps backwards.
+        self.clock += self.rng.below(20);
+        let now = if self.rng.chance(5) {
+            self.clock.saturating_sub(500)
+        } else {
+            self.clock
+        };
+        loop {
+            let token = p.expect.len();
+            let before = p.writer.last_seq();
+            let effective = now.max(self.oracle.now_ms);
+            let known = self.oracle.ids.get(&id).copied();
+            let verdict = App::check(&self.oracle.state(self.oracle.last()), &command, effective);
+            if p.writer.submit(token, id, &command, now).is_err() {
+                check!(
+                    p.writer.last_seq() == before,
+                    "a refused submit changed things"
+                );
+                check!(p.writer.has_batch(), "an empty batch refused a command");
+                p.queue.extend(p.writer.take_batch());
+                continue;
+            }
+            let accepted = p.writer.last_seq() != before;
+            // With a window, every request moves the database's time on.
+            if self.limits.retry_window_ms.is_some() {
+                self.oracle.now_ms = effective;
+            }
+            let expect = if let Some(refusal) = self.refusal(id, effective) {
+                check!(!accepted, "request {id} was accepted, despite its age");
+                match refusal {
+                    Outcome::KeyExpired => self.totals.expired += 1,
+                    _ => self.totals.too_new += 1,
+                }
+                Expect {
+                    outcome: Some(refusal),
+                    depends_on: 0,
+                }
+            } else if let Some(i) = known {
+                check!(!accepted, "request {id} was accepted again");
+                let original = &self.oracle.log[i];
+                let outcome = if original.command == command {
+                    Outcome::Done(original.reply)
+                } else {
+                    self.totals.conflicts += 1;
+                    Outcome::IdConflict
+                };
+                Expect {
+                    outcome: Some(outcome),
+                    depends_on: i as u64 + 1,
+                }
+            } else {
+                match verdict {
+                    Verdict::Reject(reply) => {
+                        check!(!accepted, "a command that must be refused was accepted");
+                        self.oracle.now_ms = effective;
+                        Expect {
+                            outcome: Some(Outcome::Rejected(reply)),
+                            depends_on: self.oracle.last(),
+                        }
+                    }
+                    Verdict::Accept(changes, reply) => {
+                        check!(accepted, "a command that must be accepted was not");
+                        self.oracle.now_ms = effective;
+                        self.oracle.push(id, command, &changes, reply)?;
+                        self.totals.accepted += 1;
+                        check!(
+                            p.writer.last_seq() == self.oracle.last(),
+                            "sequence numbers drifted"
+                        );
+                        check!(
+                            *p.writer.state() == self.oracle.state(self.oracle.last()),
+                            "the writer's state is wrong"
+                        );
+                        Expect {
+                            outcome: Some(Outcome::Done(reply)),
+                            depends_on: self.oracle.last(),
+                        }
+                    }
+                }
+            };
+            p.expect.push(expect);
+            return Ok(());
+        }
+    }
+
+    fn commit(&mut self, p: &mut Process) -> Result<(), String> {
+        let Some(batch) = p.queue.pop_front() else {
+            return Ok(());
+        };
+        let mut released = Vec::new();
+        let publisher = &mut p.publisher;
+        let rotations = p.store.rotations();
+        let result = core::commit(
+            &mut p.store,
+            batch,
+            self.faults,
+            &mut |changes, seq| publisher.publish(changes, seq),
+            &mut |token, outcome| released.push((token, outcome)),
+        );
+        self.totals.rotations += p.store.rotations() - rotations;
+        let was_failed = p.failed;
+        p.failed |= result.is_err();
+        for (token, outcome) in released {
+            check!(token == p.answered, "replies out of order or repeated");
+            p.answered += 1;
+            if outcome == Outcome::Unknown {
+                check!(p.failed, "unknown outcome without a disk failure");
+                continue;
+            }
+            check!(!was_failed, "a failed database answered {outcome:?}");
+            let want = &p.expect[token];
+            check!(
+                want.outcome.as_ref() == Some(&outcome),
+                "expected {:?}, got {outcome:?}",
+                want.outcome
+            );
+            self.totals.acknowledged += 1;
+            self.oracle.promised = self.oracle.promised.max(want.depends_on);
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, p: &Process) -> Result<(), String> {
+        let seq = p.publisher.seq();
+        check!(seq <= self.oracle.last(), "readers are ahead of the writer");
+        check!(
+            *p.publisher.state() == self.oracle.state(seq),
+            "readers see a state that never existed (at {seq})"
+        );
+        self.oracle.promised = self.oracle.promised.max(seq);
+        Ok(())
+    }
+
+    /// One of the housekeeper's jobs. False if it failed, which stops the
+    /// database.
+    fn housekeeping(&mut self, p: &mut Process) -> Result<bool, String> {
+        if p.house_failed {
+            return Ok(false);
+        }
+        let generation = p.store.generation();
+        let result: Result<(), OpenError> = match self.rng.below(10) {
+            0..=3 => store::ensure_spare(&self.dir, self.log_size).map_err(Into::into),
+            4..=6 => {
+                let window = self.limits.retry_window_ms;
+                let keys = &mut p.keys;
+                store::build_snapshot::<App, _>(&self.dir, generation, window, self.faults, keys)
+                    .map(|made| {
+                        self.totals.snapshots += u64::from(made.is_some());
+                        if generation > 0 {
+                            p.snapshot = Some(generation);
+                        }
+                    })
+            }
+            _ => match p.snapshot {
+                Some(up_to) => store::prune::<App, _>(&self.dir, up_to, self.faults, &mut p.keys),
+                None => Ok(()),
+            },
+        };
+        match result {
+            Ok(()) => Ok(true),
+            Err(OpenError::Io(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                p.house_failed = true;
+                Ok(false)
+            }
+            Err(e) => Err(format!("housekeeping failed: {e}")),
+        }
+    }
+
+    fn crash(&mut self) {
+        if self.rng.chance(50) {
+            self.totals.power_losses += 1;
+            self.dir.power_loss();
+        } else {
+            self.totals.kills += 1;
+            self.dir.kill();
+        }
+    }
+
+    /// Opens the database, crashing during recovery as often as luck has it.
+    fn recover(&mut self, fail_per_mille: u64) -> Result<Process, String> {
+        for attempt in 0..100 {
+            {
+                let mut machine = self.dir.machine();
+                let calm = attempt >= 6;
+                machine.fail_per_mille = if calm { 0 } else { fail_per_mille * 2 };
+                machine.dies_in = (!calm && self.rng.chance(20)).then(|| self.rng.below(8));
+            }
+            let opened: Result<Open, OpenError> =
+                core::open(self.dir.clone(), self.log_size, self.limits, self.faults);
+            match opened {
+                Ok(Opened {
+                    writer,
+                    publisher,
+                    store,
+                }) => {
+                    let mut machine = self.dir.machine();
+                    machine.fail_per_mille = fail_per_mille;
+                    machine.dies_in = None;
+                    drop(machine);
+                    self.totals.recoveries += 1;
+                    return Ok(Process {
+                        writer,
+                        publisher,
+                        store,
+                        snapshot: None,
+                        house_failed: false,
+                        keys: BTreeMap::new(),
+                        queue: VecDeque::new(),
+                        expect: Vec::new(),
+                        answered: 0,
+                        failed: false,
+                    });
+                }
+                Err(OpenError::Io(e)) if e.kind() != std::io::ErrorKind::NotFound => self.crash(),
+                Err(e) => return Err(format!("recovery failed: {e}")),
+            }
+        }
+        Err("recovery never succeeded".into())
+    }
+
+    fn after_recovery(&mut self, p: &Process) -> Result<(), String> {
+        let seq = p.publisher.seq();
+        // 1 and 2: nothing promised is gone.
+        check!(
+            seq >= self.oracle.promised,
+            "recovered to {seq}, but {} was promised",
+            self.oracle.promised
+        );
+        check!(seq <= self.oracle.last(), "recovery invented changes");
+        // 3: an unbroken prefix of what was accepted.
+        self.oracle.truncate(seq);
+        let want = self.oracle.state(seq);
+        check!(
+            *p.publisher.state() == want,
+            "readers recovered a wrong state"
+        );
+        check!(
+            *p.writer.state() == want,
+            "the writer recovered a wrong state"
+        );
+        check!(p.writer.last_seq() == seq, "the writer is out of step");
+        let window = self.limits.retry_window_ms;
+        let oldest = window.map_or(0, |w| self.oracle.now_ms.saturating_sub(w));
+        for (i, a) in self.oracle.log.iter().enumerate() {
+            // Older ones may be forgotten, as they can no longer be retried.
+            if window.is_some() && key_time(a.id) < oldest {
+                continue;
+            }
+            check!(
+                p.writer.recorded(a.id) == Some((i as u64 + 1, &a.reply)),
+                "request {} was forgotten",
+                a.id
+            );
+        }
+        // Whatever readers can see now is promised too.
+        self.oracle.promised = seq;
+        Ok(())
+    }
+
+    fn generation(&mut self, fail_per_mille: u64) -> Result<(), String> {
+        let mut p = self.recover(fail_per_mille)?;
+        self.after_recovery(&p)?;
+        // 4: retrying what is stored applies nothing.
+        for _ in 0..3 {
+            if self.oracle.last() > 0 {
+                let a = &self.oracle.log[self.rng.below(self.oracle.last()) as usize];
+                let (id, command) = (a.id, a.command);
+                self.totals.retries += 1;
+                self.send(&mut p, id, command)?;
+            }
+        }
+        if self.rng.chance(2) {
+            self.dir.machine().dies_in = Some(self.rng.below(60));
+        }
+        let steps = 1 + self.rng.below(400);
+        let mut after_failure = 20;
+        for _ in 0..steps {
+            match self.rng.below(100) {
+                0..=58 => self.submit(&mut p)?,
+                59..=68 => p.queue.extend(p.writer.take_batch()),
+                69..=83 => self.commit(&mut p)?,
+                84..=89 => self.read(&p)?,
+                _ => {
+                    if !self.housekeeping(&mut p)? {
+                        break;
+                    }
+                }
+            }
+            if p.failed {
+                // Look around for a while: nothing may be answered now.
+                self.read(&p)?;
+                after_failure -= 1;
+                if after_failure == 0 {
+                    break;
+                }
+            }
+        }
+        // Sometimes finish tidily, sometimes die with work outstanding.
+        if self.rng.chance(30) {
+            p.queue.extend(p.writer.take_batch());
+            while !p.queue.is_empty() {
+                self.commit(&mut p)?;
+            }
+            check!(p.answered == p.expect.len(), "a reply never came");
+        } else if self.rng.chance(50) {
+            // Die inside the next commit.
+            // The commit may start a new log, which is several operations.
+            self.dir.machine().dies_in = Some(self.rng.below(6));
+            p.queue.extend(p.writer.take_batch());
+            self.commit(&mut p)?;
+            self.read(&p)?;
+        } else if self.rng.chance(50) {
+            // Die in the middle of the housekeeper's work.
+            self.dir.machine().dies_in = Some(self.rng.below(6));
+            for _ in 0..6 {
+                if !self.housekeeping(&mut p)? {
+                    break;
+                }
+            }
+        }
+        self.crash();
+        Ok(())
+    }
+}
+
+fn run(seed: u64, faults: Faults) -> (Totals, Result<(), String>) {
+    let mut rng = Rng(seed);
+    // Small logs, so that there are many of them.
+    let log_size = [16, 32, 64][rng.below(3) as usize] * 1024;
+    let mut limits = Limits {
+        max_batch_ops: [1, 4, 32, usize::MAX][rng.below(4) as usize],
+        max_waiters: [2, 16, 1024][rng.below(3) as usize],
+        ..Limits::default()
+    };
+    // In half the runs, request IDs expire.
+    if rng.chance(50) {
+        limits.retry_window_ms = Some(200 + rng.below(2801));
+        limits.key_skew_ms = 100 + rng.below(600);
+    }
+    let fail_per_mille = [0, 5, 30, 100][rng.below(4) as usize];
+    let mut sim = Sim {
+        dir: FakeDir::new(seed),
+        log_size,
+        rng,
+        faults,
+        limits,
+        oracle: Oracle::default(),
+        sent: Vec::new(),
+        made: 0,
+        clock: 1_000,
+        totals: Totals::default(),
+    };
+    let generations = 4 + sim.rng.below(20);
+    let mut result = Ok(());
+    for generation in 0..=generations {
+        result = if generation < generations {
+            sim.generation(fail_per_mille)
+        } else {
+            // A last recovery to check the last crash.
+            sim.recover(0).and_then(|p| sim.after_recovery(&p))
+        };
+        if let Err(why) = result {
+            result = Err(format!("seed {seed}, generation {generation}: {why}"));
+            break;
+        }
+    }
+    sim.totals.disk_failures = sim.dir.machine().failures;
+    (sim.totals, result)
+}
+
+fn env(name: &str) -> Option<u64> {
+    std::env::var(name).ok().map(|v| {
+        v.parse()
+            .unwrap_or_else(|_| panic!("{name} must be a number"))
+    })
+}
+
+#[test]
+fn crashes_never_break_a_promise() {
+    let seeds = match env("SOMEDB_SEED") {
+        Some(seed) => seed..seed + 1,
+        None => 0..env("SOMEDB_SIM_RUNS").unwrap_or(1500),
+    };
+    let runs = seeds.end - seeds.start;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+    let totals = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|t| {
+                let seeds = seeds.clone();
+                scope.spawn(move || {
+                    let mut totals = Totals::default();
+                    for seed in seeds.skip(t as usize).step_by(threads as usize) {
+                        let (t, result) = run(seed, Faults::default());
+                        totals.add(t);
+                        if let Err(why) = result {
+                            panic!("{why}\nreplay with SOMEDB_SEED={seed}");
+                        }
+                    }
+                    totals
+                })
+            })
+            .collect();
+        let mut totals = Totals::default();
+        for worker in workers {
+            totals.add(worker.join().expect("a simulation failed"));
+        }
+        totals
+    });
+    println!("{runs} runs: {totals:?}");
+}
+
+/// Plants a bug and requires the simulator to find it.
+fn detects(name: &str, faults: Faults) {
+    const SEEDS: u64 = 500;
+    for seed in 0..SEEDS {
+        if let (_, Err(why)) = run(seed, faults) {
+            println!("{name}: found after {} runs: {why}", seed + 1);
+            return;
+        }
+    }
+    panic!("{name}: not found in {SEEDS} runs");
+}
+
+#[test]
+fn finds_a_reply_sent_before_the_flush() {
+    detects(
+        "reply before flush",
+        Faults {
+            reply_before_flush: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_a_read_published_before_the_flush() {
+    detects(
+        "publish before flush",
+        Faults {
+            publish_before_flush: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_a_missing_flush() {
+    detects(
+        "skip flush",
+        Faults {
+            skip_flush: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_ignored_checksums() {
+    detects(
+        "ignore checksums",
+        Faults {
+            ignore_crc: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_forgotten_request_ids() {
+    detects(
+        "forget request IDs",
+        Faults {
+            forget_ids: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_a_recovery_that_trusts_the_page_cache() {
+    detects(
+        "no second copy",
+        Faults {
+            skip_copy: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_a_new_log_whose_name_was_not_synced() {
+    detects(
+        "no directory sync for a new log",
+        Faults {
+            rotate_no_sync: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_a_snapshot_that_was_not_flushed() {
+    detects(
+        "unflushed snapshot",
+        Faults {
+            snapshot_no_flush: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_logs_removed_before_the_snapshot_was_sure_to_last() {
+    detects(
+        "removal before sync",
+        Faults {
+            prune_early: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_a_recovery_that_skips_a_log() {
+    detects(
+        "skipped log",
+        Faults {
+            skip_log: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_expired_ids_that_are_not_refused() {
+    detects(
+        "no expiry check",
+        Faults {
+            no_expiry_check: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_ids_forgotten_too_early() {
+    detects(
+        "forget early",
+        Faults {
+            forget_early: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_id_logs_removed_too_early() {
+    detects(
+        "drop ID logs",
+        Faults {
+            drop_id_logs: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_a_recovery_that_skips_id_logs() {
+    detects(
+        "skip ID logs",
+        Faults {
+            skip_id_logs: true,
+            ..Faults::default()
+        },
+    );
+}

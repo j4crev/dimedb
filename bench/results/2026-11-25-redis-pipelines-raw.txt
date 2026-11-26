@@ -1,0 +1,40 @@
+# 2026-11-25T20:39:54+00:00 reps=3 seconds=5
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# repetition 1, load before: 4.58 4.84 3.30
+RESULT system=disk scenario=flush4k p50_us=165 p99_us=275
+# redis: 8.12.0; appendonly=yes appendfsync=always io-threads=1 (default)
+RESULT system=redis scenario=hot mode=lua-always outstanding=1 clients=1 pipeline=1 ops_s=1892 p50_us=495 p99_us=1023 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=16 clients=16 pipeline=1 ops_s=14994 p50_us=991 p99_us=1479 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=64 clients=64 pipeline=1 ops_s=35518 p50_us=1623 p99_us=2439 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=256 clients=256 pipeline=1 ops_s=63516 p50_us=3327 p99_us=5959 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=1000 clients=1000 pipeline=1 ops_s=70164 p50_us=10695 p99_us=20415 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=10000 clients=1000 pipeline=10 ops_s=151252 p50_us=60511 p99_us=98687 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=10000 clients=100 pipeline=100 ops_s=180622 p50_us=51455 p99_us=79807 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=100000 clients=1000 pipeline=100 ops_s=184414 p50_us=524799 p99_us=662015 verified=yes
+RESULT system=redis scenario=rush outstanding=250 total_ms=144.0 winners=500 p50_us=1671 p99_us=6831 verified=yes
+# repetition 2, load before: 2.23 4.06 3.14
+RESULT system=disk scenario=flush4k p50_us=184 p99_us=314
+# redis: 8.12.0; appendonly=yes appendfsync=always io-threads=1 (default)
+RESULT system=redis scenario=hot mode=lua-always outstanding=1 clients=1 pipeline=1 ops_s=2122 p50_us=447 p99_us=695 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=16 clients=16 pipeline=1 ops_s=14905 p50_us=1007 p99_us=1455 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=64 clients=64 pipeline=1 ops_s=37898 p50_us=1519 p99_us=2279 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=256 clients=256 pipeline=1 ops_s=65310 p50_us=3263 p99_us=5351 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=1000 clients=1000 pipeline=1 ops_s=79225 p50_us=9615 p99_us=18383 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=10000 clients=1000 pipeline=10 ops_s=156101 p50_us=59039 p99_us=88319 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=10000 clients=100 pipeline=100 ops_s=180919 p50_us=52223 p99_us=68735 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=100000 clients=1000 pipeline=100 ops_s=178498 p50_us=544767 p99_us=663551 verified=yes
+RESULT system=redis scenario=rush outstanding=250 total_ms=143.0 winners=500 p50_us=1863 p99_us=6303 verified=yes
+# repetition 3, load before: 1.50 3.49 3.00
+RESULT system=disk scenario=flush4k p50_us=160 p99_us=247
+# redis: 8.12.0; appendonly=yes appendfsync=always io-threads=1 (default)
+RESULT system=redis scenario=hot mode=lua-always outstanding=1 clients=1 pipeline=1 ops_s=2203 p50_us=439 p99_us=655 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=16 clients=16 pipeline=1 ops_s=15384 p50_us=975 p99_us=1383 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=64 clients=64 pipeline=1 ops_s=37672 p50_us=1527 p99_us=2327 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=256 clients=256 pipeline=1 ops_s=61047 p50_us=3479 p99_us=5815 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=1000 clients=1000 pipeline=1 ops_s=68828 p50_us=11239 p99_us=20351 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=10000 clients=1000 pipeline=10 ops_s=148580 p50_us=62655 p99_us=95743 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=10000 clients=100 pipeline=100 ops_s=176320 p50_us=52671 p99_us=87231 verified=yes
+RESULT system=redis scenario=hot mode=lua-always outstanding=100000 clients=1000 pipeline=100 ops_s=180427 p50_us=529407 p99_us=631807 verified=yes
+RESULT system=redis scenario=rush outstanding=250 total_ms=137.0 winners=500 p50_us=1471 p99_us=7751 verified=yes

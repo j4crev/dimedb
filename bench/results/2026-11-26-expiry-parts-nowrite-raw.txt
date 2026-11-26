@@ -1,0 +1,43 @@
+# nowrite: alternating runs, one repetition each, 3 times
+# 2026-11-26T03:57:43+00:00 reps=1 seconds=5 accounts=10000
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# repetition 1, load before: 3.37 3.00 3.00
+RESULT system=somedb scenario=spread connections=64 rate=0 ops_s=84238 p50_us=696 p99_us=1459 p999_us=2556 max_us=6378 cpu_us=16.60 server_cores=1.40 load_cores=1.13 verified=yes
+RESULT system=somedb scenario=spread connections=256 rate=0 ops_s=123499 p50_us=1898 p99_us=5614 p999_us=8364 max_us=12337 cpu_us=15.09 server_cores=1.86 load_cores=1.54 verified=yes
+RESULT system=somedb scenario=spread connections=1000 rate=0 ops_s=123920 p50_us=7185 p99_us=17909 p999_us=22059 max_us=24732 cpu_us=15.75 server_cores=1.95 load_cores=1.58 verified=yes
+RESULT system=somedb scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=343 p99_us=740 p999_us=4177 max_us=7949 cpu_us=70.60 server_cores=0.71 load_cores=2.00 verified=yes
+RESULT system=somedb scenario=hot connections=64 rate=0 ops_s=78451 p50_us=724 p99_us=1705 p999_us=2864 max_us=8288 cpu_us=19.43 server_cores=1.52 load_cores=1.07 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=0 ops_s=120809 p50_us=1778 p99_us=6228 p999_us=9737 max_us=13218 cpu_us=15.88 server_cores=1.92 load_cores=1.43 verified=yes
+RESULT system=somedb scenario=hot connections=1000 rate=0 ops_s=114556 p50_us=7452 p99_us=18008 p999_us=22592 max_us=25230 cpu_us=17.13 server_cores=1.96 load_cores=1.50 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=10000 ops_s=10000 p50_us=347 p99_us=793 p999_us=4291 max_us=7336 cpu_us=90.00 server_cores=0.90 load_cores=2.00 verified=yes
+# 2026-11-26T04:01:47+00:00 reps=1 seconds=5 accounts=10000
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# repetition 1, load before: 3.97 3.37 3.13
+RESULT system=somedb scenario=spread connections=64 rate=0 ops_s=83927 p50_us=688 p99_us=1470 p999_us=1913 max_us=4812 cpu_us=16.51 server_cores=1.39 load_cores=1.10 verified=yes
+RESULT system=somedb scenario=spread connections=256 rate=0 ops_s=124823 p50_us=1893 p99_us=5613 p999_us=9407 max_us=12818 cpu_us=15.21 server_cores=1.90 load_cores=1.53 verified=yes
+RESULT system=somedb scenario=spread connections=1000 rate=0 ops_s=122254 p50_us=7149 p99_us=16857 p999_us=20505 max_us=25401 cpu_us=15.64 server_cores=1.91 load_cores=1.53 verified=yes
+RESULT system=somedb scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=328 p99_us=799 p999_us=4098 max_us=5800 cpu_us=83.00 server_cores=0.83 load_cores=2.00 verified=yes
+RESULT system=somedb scenario=hot connections=64 rate=0 ops_s=78058 p50_us=727 p99_us=1661 p999_us=4315 max_us=8293 cpu_us=19.04 server_cores=1.49 load_cores=1.04 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=0 ops_s=117281 p50_us=1849 p99_us=6187 p999_us=9581 max_us=12682 cpu_us=16.41 server_cores=1.92 load_cores=1.45 verified=yes
+RESULT system=somedb scenario=hot connections=1000 rate=0 ops_s=116669 p50_us=7188 p99_us=18220 p999_us=21972 max_us=24472 cpu_us=16.58 server_cores=1.93 load_cores=1.47 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=10000 ops_s=10000 p50_us=346 p99_us=753 p999_us=3169 max_us=4890 cpu_us=106.20 server_cores=1.06 load_cores=2.00 verified=yes
+# 2026-11-26T04:05:51+00:00 reps=1 seconds=5 accounts=10000
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# repetition 1, load before: 2.88 3.21 3.13
+RESULT system=somedb scenario=spread connections=64 rate=0 ops_s=81330 p50_us=714 p99_us=1465 p999_us=2483 max_us=6423 cpu_us=16.21 server_cores=1.32 load_cores=1.03 verified=yes
+RESULT system=somedb scenario=spread connections=256 rate=0 ops_s=126303 p50_us=1862 p99_us=5474 p999_us=8325 max_us=13954 cpu_us=15.04 server_cores=1.90 load_cores=1.53 verified=yes
+RESULT system=somedb scenario=spread connections=1000 rate=0 ops_s=123496 p50_us=7180 p99_us=16443 p999_us=21101 max_us=25905 cpu_us=15.71 server_cores=1.94 load_cores=1.58 verified=yes
+RESULT system=somedb scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=325 p99_us=627 p999_us=3570 max_us=6741 cpu_us=79.80 server_cores=0.80 load_cores=2.00 verified=yes
+RESULT system=somedb scenario=hot connections=64 rate=0 ops_s=82676 p50_us=691 p99_us=1533 p999_us=3258 max_us=7978 cpu_us=18.26 server_cores=1.51 load_cores=1.08 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=0 ops_s=119269 p50_us=1802 p99_us=6254 p999_us=9783 max_us=11250 cpu_us=16.17 server_cores=1.93 load_cores=1.47 verified=yes
+RESULT system=somedb scenario=hot connections=1000 rate=0 ops_s=114220 p50_us=7195 p99_us=18581 p999_us=22257 max_us=28123 cpu_us=17.07 server_cores=1.95 load_cores=1.41 verified=yes
+RESULT system=somedb scenario=hot connections=256 rate=10000 ops_s=10000 p50_us=326 p99_us=689 p999_us=2795 max_us=5343 cpu_us=118.20 server_cores=1.18 load_cores=2.00 verified=yes

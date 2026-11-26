@@ -1,0 +1,315 @@
+//! The example application's HTTP API, written by hand for now.
+//!
+//! ```text
+//! GET  /health
+//! GET  /accounts/{id}
+//! POST /accounts               {"id": 7, "balance": 100}
+//! POST /accounts/{id}/debit    {"amount": 30}
+//! POST /accounts/{id}/credit   {"amount": 30}
+//! GET  /seats/{id}
+//! POST /seats                  {"count": 500}
+//! POST /seats/{id}/hold        {"buyer": 1, "hold_ms": 600000}
+//! POST /seats/{id}/confirm     {"buyer": 1}
+//! POST /seats/{id}/cancel      {"buyer": 1}
+//! ```
+//!
+//! Every `POST` needs an `Idempotency-Key` header holding a UUIDv7, which says
+//! when it was made. A key can be retried for as long as the server's retry
+//! window; an older one is refused. There is no authentication.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+
+use crate::app::{App, Command, Reply, Seat};
+use crate::http::{Later, Request, Response, Service, digits};
+use crate::{Engine, Outcome, Submission};
+
+/// What a request asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Call {
+    Health,
+    Account(u64),
+    Seat(u64),
+    Write(u128, Command),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewAccount {
+    id: u64,
+    balance: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Amount {
+    amount: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Count {
+    count: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hold {
+    buyer: u64,
+    hold_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Buyer {
+    buyer: u64,
+}
+
+fn body<'a, T: Deserialize<'a>>(request: &Request<'a>) -> Result<T, Response> {
+    let bad = || Response::error(400, "bad_body");
+    // serde would also take the fields as an array.
+    if !request.body.trim_ascii_start().starts_with(b"{") {
+        return Err(bad());
+    }
+    serde_json::from_slice(request.body).map_err(|_| bad())
+}
+
+fn not_found() -> Response {
+    Response::error(404, "not_found")
+}
+
+/// Works out what is being asked, or the response that refuses it.
+pub fn route(request: &Request<'_>) -> Result<Call, Response> {
+    let mut parts = request.path.split('/').skip(1);
+    let resource = parts.next().unwrap_or_default();
+    let id = parts.next();
+    let action = parts.next();
+    if parts.next().is_some() {
+        return Err(not_found());
+    }
+    let number = |id: &str| digits(id.as_bytes()).ok_or_else(not_found);
+    let allow = |method: &'static str| {
+        if request.method == method {
+            return Ok(());
+        }
+        let mut refusal = Response::error(405, "method_not_allowed");
+        refusal.allow = Some(if method == "GET" { "GET, HEAD" } else { method });
+        Err(refusal)
+    };
+
+    let command = match (resource, id, action) {
+        ("health", None, None) => {
+            allow("GET")?;
+            return Ok(Call::Health);
+        }
+        ("accounts", Some(id), None) => {
+            let id = number(id)?;
+            allow("GET")?;
+            return Ok(Call::Account(id));
+        }
+        ("seats", Some(id), None) => {
+            let id = number(id)?;
+            allow("GET")?;
+            return Ok(Call::Seat(id));
+        }
+        ("accounts", None, None) => {
+            allow("POST")?;
+            let NewAccount { id, balance } = body(request)?;
+            Command::CreateAccount {
+                account: id,
+                balance,
+            }
+        }
+        ("accounts", Some(id), Some(action @ ("debit" | "credit"))) => {
+            let account = number(id)?;
+            allow("POST")?;
+            let Amount { amount } = body(request)?;
+            if action == "debit" {
+                Command::Debit { account, amount }
+            } else {
+                Command::Credit { account, amount }
+            }
+        }
+        ("seats", None, None) => {
+            allow("POST")?;
+            let Count { count } = body(request)?;
+            Command::CreateSeats { count }
+        }
+        ("seats", Some(id), Some("hold")) => {
+            let seat = number(id)?;
+            allow("POST")?;
+            let Hold { buyer, hold_ms } = body(request)?;
+            Command::Reserve {
+                seat,
+                buyer,
+                hold_ms,
+            }
+        }
+        ("seats", Some(id), Some(action @ ("confirm" | "cancel"))) => {
+            let seat = number(id)?;
+            allow("POST")?;
+            let Buyer { buyer } = body(request)?;
+            if action == "confirm" {
+                Command::Confirm { seat, buyer }
+            } else {
+                Command::Cancel { seat, buyer }
+            }
+        }
+        _ => return Err(not_found()),
+    };
+    match request.header("idempotency-key") {
+        Ok(Some(key)) => match uuid(key) {
+            Some(key) if is_v7(key) => Ok(Call::Write(key, command)),
+            Some(_) => Err(Response::error(400, "idempotency_key_must_be_uuidv7")),
+            None => Err(Response::error(400, "bad_idempotency_key")),
+        },
+        _ => Err(Response::error(400, "idempotency_key_required")),
+    }
+}
+
+/// A UUID, with or without dashes and double quotes.
+fn uuid(text: &[u8]) -> Option<u128> {
+    let text = text
+        .strip_prefix(b"\"")
+        .map_or(Some(text), |t| t.strip_suffix(b"\""))?;
+    let dashes: &[usize] = match text.len() {
+        32 => &[],
+        36 => &[8, 13, 18, 23],
+        _ => return None,
+    };
+    let mut value = 0u128;
+    for (i, &b) in text.iter().enumerate() {
+        if dashes.contains(&i) {
+            if b != b'-' {
+                return None;
+            }
+            continue;
+        }
+        value = value << 4 | u128::from(char::from(b).to_digit(16)?);
+    }
+    Some(value)
+}
+
+/// Version 7, in the variant that defines it.
+fn is_v7(uuid: u128) -> bool {
+    (uuid >> 76) & 0xf == 7 && (uuid >> 62) & 0x3 == 0b10
+}
+
+pub fn health() -> Response {
+    Response::new(200, "{\"ok\":true}")
+}
+
+pub fn account(balance: Option<u64>) -> Response {
+    match balance {
+        Some(balance) => Response::new(200, format!("{{\"balance\":{balance}}}")),
+        None => Response::error(404, "no_such_account"),
+    }
+}
+
+fn seat(seat: Option<Seat>, now_ms: u64) -> Response {
+    match seat {
+        None => Response::error(404, "no_such_seat"),
+        Some(Seat::Sold { buyer }) => {
+            Response::new(200, format!("{{\"state\":\"sold\",\"buyer\":{buyer}}}"))
+        }
+        Some(Seat::Held { buyer, until_ms }) if until_ms > now_ms => Response::new(
+            200,
+            format!("{{\"state\":\"held\",\"buyer\":{buyer},\"until_ms\":{until_ms}}}"),
+        ),
+        Some(_) => Response::new(200, "{\"state\":\"free\"}"),
+    }
+}
+
+pub fn written(outcome: Outcome<Reply>) -> Response {
+    match outcome {
+        Outcome::Done(reply) | Outcome::Rejected(reply) => match reply {
+            Reply::Ok => Response::new(200, "{\"ok\":true}"),
+            Reply::Held { until_ms } => Response::new(200, format!("{{\"until_ms\":{until_ms}}}")),
+            Reply::Balance(balance) => account(Some(balance)),
+            Reply::NoSuchSeat => Response::error(404, "no_such_seat"),
+            Reply::NoSuchAccount => Response::error(404, "no_such_account"),
+            Reply::Taken => Response::error(409, "taken"),
+            Reply::TooManySeats => Response::error(409, "too_many_seats"),
+            Reply::NotHolder => Response::error(409, "not_holder"),
+            Reply::Exists => Response::error(409, "exists"),
+            Reply::Insufficient { balance } => Response::new(
+                409,
+                format!("{{\"error\":\"insufficient\",\"balance\":{balance}}}"),
+            ),
+            Reply::Invalid => Response::error(422, "invalid"),
+        },
+        Outcome::IdConflict => Response::error(422, "idempotency_key_reused"),
+        Outcome::KeyExpired => Response::error(422, "idempotency_key_expired"),
+        Outcome::KeyTooNew => Response::error(422, "idempotency_key_from_future"),
+        Outcome::TooLarge => Response::error(413, "too_large"),
+        // May or may not have happened: retry with the same key.
+        Outcome::Unknown => Response::error(503, "outcome_unknown"),
+    }
+}
+
+/// The API on somedb itself.
+pub struct Api {
+    db: Engine<App>,
+}
+
+impl Api {
+    pub fn new(db: Engine<App>) -> Api {
+        Api { db }
+    }
+
+    pub fn db(&self) -> &Engine<App> {
+        &self.db
+    }
+}
+
+impl Service for Api {
+    type Late = Outcome<Reply>;
+    type Gathered = Vec<Submission<App>>;
+
+    fn call(
+        &self,
+        request: &Request<'_>,
+        later: Later<'_, Self::Late>,
+        gathered: &mut Self::Gathered,
+    ) -> Option<Response> {
+        match route(request) {
+            Err(refusal) => Some(refusal),
+            Ok(Call::Health) => Some(health()),
+            Ok(Call::Account(id)) => Some(account(
+                self.db.read(|s| s.accounts.get(&id).map(|a| a.balance)),
+            )),
+            Ok(Call::Seat(id)) => {
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                Some(seat(self.db.read(|s| s.seat(id)), now_ms))
+            }
+            Ok(Call::Write(..)) if self.db.is_stopped() => Some(Response::error(503, "stopped")),
+            Ok(Call::Write(request_id, command)) => {
+                gathered.push(Submission {
+                    request_id,
+                    command,
+                    tag: later.token,
+                    to: later.mailbox(),
+                });
+                None
+            }
+        }
+    }
+
+    fn submit(&self, gathered: &mut Self::Gathered) {
+        if !gathered.is_empty() && self.db.submit_all(gathered).is_err() {
+            // It stopped just now. Nothing here happened, but an earlier
+            // attempt with the same key may have.
+            for s in gathered.drain(..) {
+                s.to.send(s.tag, Outcome::Unknown);
+                s.to.wake();
+            }
+        }
+    }
+
+    fn finish(&self, outcome: Outcome<Reply>) -> Response {
+        written(outcome)
+    }
+}
