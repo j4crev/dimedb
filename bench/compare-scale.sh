@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Debits of random accounts among millions: somedb and SQLite inside the
+# benchmark's own process, and TigerBeetle spoken to directly, with no HTTP.
+#
+#   bench/compare-scale.sh [repetitions] [seconds per measurement]
+#
+# ACCOUNTS_LIST says how many accounts ("1000000 10000000"), SYSTEMS what runs
+# ("somedb sqlite tigerbeetle") and OUT where the raw results go. REPS and
+# SECONDS_EACH may be set instead of the two arguments. Nothing is pinned to
+# CPUs: each has the whole machine while it is measured.
+#
+# TB_CACHE_GRID is TigerBeetle's block cache (4GiB). TB_CACHE_ACCOUNTS is its
+# cache of accounts (2GiB, room for 16 million): by default it holds about a
+# million, while somedb holds every account in memory. TigerBeetle calls that
+# flag experimental; set it empty for the default.
+#
+# SQLITE_CACHE_MB is SQLite's page cache (2048; its default is 2 MB), and
+# SQLITE_CHECKPOINT_PAGES how long its write-ahead log grows between checkpoints
+# (16384 pages of 4 KiB, the 64 MiB of one somedb log). Set both empty for
+# SQLite's defaults.
+#
+# TigerBeetle's own benchmark runs too, against a fresh server each time.
+# Needs cargo and Docker, which only supplies the TigerBeetle binary.
+set -euo pipefail
+
+REPS=${1:-${REPS:-3}}
+SECONDS_EACH=${2:-${SECONDS_EACH:-5}}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+DATA="$ROOT/data"
+WORK="$DATA/scale-$$"
+OUT=${OUT:-"$ROOT/bench/results/$(date +%F)-scale-raw.txt"}
+ACCOUNTS_LIST=${ACCOUNTS_LIST:-"1000000 10000000"}
+SYSTEMS=${SYSTEMS:-"somedb sqlite tigerbeetle"}
+TB_CACHE_GRID=${TB_CACHE_GRID:-4GiB}
+TB_CACHE_ACCOUNTS=${TB_CACHE_ACCOUNTS-2GiB}
+tb_flags=(--cache-grid="$TB_CACHE_GRID")
+if [ -n "$TB_CACHE_ACCOUNTS" ]; then
+    tb_flags+=(--experimental --cache-accounts="$TB_CACHE_ACCOUNTS")
+fi
+# Must be the version of the client in bench/rivals/Cargo.toml.
+TB_IMAGE=ghcr.io/tigerbeetle/tigerbeetle:0.17.9
+TB_ADDRESS=127.0.0.1:3010
+TB=
+TB_SERVER=
+
+stop_tigerbeetle() {
+    if [ -n "$TB_SERVER" ]; then
+        kill "$TB_SERVER" 2>/dev/null || true
+        wait "$TB_SERVER" 2>/dev/null || true
+        TB_SERVER=
+    fi
+}
+
+cleanup() {
+    stop_tigerbeetle
+    rm -rf "$WORK"
+    rmdir "$DATA" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+export SQLITE_CACHE_MB=${SQLITE_CACHE_MB-2048}
+export SQLITE_CHECKPOINT_PAGES=${SQLITE_CHECKPOINT_PAGES-16384}
+
+ulimit -n 65536
+mkdir -p "$WORK" "$(dirname "$OUT")"
+# From the root, where .cargo/config.toml says how to build SQLite.
+(cd "$ROOT" && cargo build --release --workspace)
+BIN=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps |
+    python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release
+
+docker image inspect "$TB_IMAGE" >/dev/null 2>&1 || docker pull -q "$TB_IMAGE" >/dev/null
+copy=$(docker create "$TB_IMAGE")
+docker cp "$copy":/tigerbeetle "$WORK/tigerbeetle"
+docker rm "$copy" >/dev/null
+TB=$WORK/tigerbeetle
+
+{
+    echo "# $(date -Is) reps=$REPS seconds=$SECONDS_EACH accounts=$ACCOUNTS_LIST, nothing pinned to CPUs"
+    echo "# $(uname -sr), $(nproc) vCPUs, $(lscpu | sed -n 's/^Model name: *//p'), $(free -g | awk '/^Mem:/ {print $2}') GiB"
+    echo "# $(findmnt -no FSTYPE,OPTIONS -T "$DATA")"
+    echo "# $(cargo --version)"
+    echo "# $("$TB" version | head -1), one replica, grid cache $TB_CACHE_GRID, accounts cache ${TB_CACHE_ACCOUNTS:-default};" \
+        "net.core.rmem_max=$(cat /proc/sys/net/core/rmem_max) wmem_max=$(cat /proc/sys/net/core/wmem_max)"
+    echo "# sqlite: cache MB ${SQLITE_CACHE_MB:-default}, checkpoint pages ${SQLITE_CHECKPOINT_PAGES:-default}"
+} >"$OUT"
+
+# A new, empty TigerBeetle, listening.
+start_tigerbeetle() {
+    rm -f "$WORK/file"
+    "$TB" format --cluster=0 --replica=0 --replica-count=1 "$WORK/file" 2>"$WORK/log" ||
+        { cat "$WORK/log" >&2; exit 1; }
+    "$TB" start --addresses="$TB_ADDRESS" "${tb_flags[@]}" "$WORK/file" 2>>"$WORK/log" &
+    TB_SERVER=$!
+    for _ in $(seq 600); do
+        grep -q 'listening on' "$WORK/log" && break
+        sleep 0.1
+    done
+    if ! grep -q 'listening on' "$WORK/log" || ! kill -0 "$TB_SERVER" 2>/dev/null; then
+        cat "$WORK/log" >&2
+        exit 1
+    fi
+}
+
+# Peak memory and file size of the running TigerBeetle, then stops it.
+finish_tigerbeetle() {
+    echo "# tigerbeetle $1 accounts=$2:" \
+        "peak_rss_mb=$(awk '/^VmHWM:/ {print int($2 / 1024)}' "/proc/$TB_SERVER/status")" \
+        "file_mb=$(du -m "$WORK/file" | cut -f1)" \
+        "buffer_warnings=$(grep -c 'buffer is smaller than requested' "$WORK/log" || true)" | tee -a "$OUT"
+    stop_tigerbeetle
+}
+
+somedb() { # somedb <accounts>
+    "$BIN/bench" spread "$WORK/somedb" "$1" "$SECONDS_EACH" | tee -a "$OUT"
+}
+
+sqlite() { # sqlite <accounts>
+    "$BIN/sqlite" spread "$WORK/sqlite" "$1" "$SECONDS_EACH" | tee -a "$OUT"
+}
+
+tigerbeetle() { # tigerbeetle <accounts>
+    local accounts=$1 mode outstanding began result
+    start_tigerbeetle
+    began=$SECONDS
+    "$BIN/tbload" seed "$TB_ADDRESS" "$accounts"
+    echo "# tigerbeetle: $accounts accounts in $((SECONDS - began)) s" | tee -a "$OUT"
+    sleep 3
+    for mode in plain balance; do
+        for outstanding in 1 16 256 1000 10000; do
+            "$BIN/tbload" run "$TB_ADDRESS" "$accounts" spread "$outstanding" "$SECONDS_EACH" "$mode" |
+                tee -a "$OUT"
+        done
+    done
+    "$BIN/tbload" run "$TB_ADDRESS" "$accounts" hot 10000 "$SECONDS_EACH" plain | tee -a "$OUT"
+    finish_tigerbeetle direct "$accounts"
+
+    start_tigerbeetle
+    result=$(cd "$WORK" && timeout 1800 "$TB" benchmark --addresses="$TB_ADDRESS" --account-count="$accounts" \
+        --transfer-batch-count=8189 --transfer-count=2000000 --query-count=0 2>&1) ||
+        { echo "$result" >&2; exit 1; }
+    field() { sed -n "s/^$1 *= *\([0-9]*\).*/\1/p" <<<"$result"; }
+    echo "RESULT system=tigerbeetle-own scenario=spread accounts=$accounts batch=8189 ops_s=$(field 'load accepted')" \
+        "batch_p50_ms=$(field 'batch latency p50') batch_p99_ms=$(field 'batch latency p99')" | tee -a "$OUT"
+    finish_tigerbeetle own "$accounts"
+}
+
+for accounts in $ACCOUNTS_LIST; do
+    for rep in $(seq "$REPS"); do
+        echo "# accounts $accounts, repetition $rep, load before: $(cut -d' ' -f1-3 /proc/loadavg)" | tee -a "$OUT"
+        for system in $SYSTEMS; do
+            "$system" "$accounts"
+            sync
+            sleep 5
+        done
+    done
+done
+
+python3 -I "$ROOT/bench/summarize.py" "$OUT"
+echo "raw results: $OUT"

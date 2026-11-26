@@ -1,0 +1,8 @@
+# 2026-11-26T16:37:52+00:00 capped: net.core.rmem_max=212992 wmem_max=212992; tigerbeetle benchmark --transfer-batch-count=8189 --transfer-count=2000000 --query-count=0, default server cache, server CPUs 0,1, client 2,3
+RESULT system=tigerbeetle-own buffers=capped rep=1 ops_s=478038 batch_p50_ms=10 batch_p99_ms=34
+RESULT system=tigerbeetle-own buffers=capped rep=2 ops_s=425012 batch_p50_ms=12 batch_p99_ms=52
+RESULT system=tigerbeetle-own buffers=capped rep=3 ops_s=408895 batch_p50_ms=12 batch_p99_ms=77
+# 2026-11-26T16:40:50+00:00 raised: net.core.rmem_max=8388608 wmem_max=8388608; tigerbeetle benchmark --transfer-batch-count=8189 --transfer-count=2000000 --query-count=0, default server cache, server CPUs 0,1, client 2,3
+RESULT system=tigerbeetle-own buffers=raised rep=1 ops_s=473285 batch_p50_ms=11 batch_p99_ms=34
+RESULT system=tigerbeetle-own buffers=raised rep=2 ops_s=434548 batch_p50_ms=11 batch_p99_ms=44
+RESULT system=tigerbeetle-own buffers=raised rep=3 ops_s=424981 batch_p50_ms=12 batch_p99_ms=64

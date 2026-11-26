@@ -242,11 +242,17 @@ unreadable batch is followed by a later one. No crash explains any of these.
 ```sh
 bench/compare-http.sh     # over HTTP, with Postgres, Redis and TigerBeetle; needs Docker and 4 CPUs; about 40 minutes
 bench/compare.sh          # in-process, with SQLite, Postgres and Redis; needs Docker; about 20 minutes
+bench/compare-scale.sh    # in-process, millions of accounts: somedb, SQLite, TigerBeetle; about 30 minutes
 bench/long-run.sh         # a minute of debits, then kill -9 and reopen
 cargo run --release --bin bench -- recover data/recover   # opening, snapshots
 ```
 
-Results: [SQLite, TigerBeetle and fees](bench/results/2026-11-26-rivals.md),
+`ACCOUNTS` sets how many accounts `compare-http.sh` and `long-run.sh` use (10000);
+`compare-scale.sh` takes a list in `ACCOUNTS_LIST`. At 10 million, TigerBeetle as
+set up here reserves 8 GiB of memory.
+
+Results: [millions of accounts](bench/results/2026-11-26-scale.md),
+[SQLite, TigerBeetle and fees](bench/results/2026-11-26-rivals.md),
 [ID files, lookups and a disk limit](bench/results/2026-11-26-idfiles.md),
 [request IDs left out of snapshots](bench/results/2026-11-26-idlogs.md),
 [expiring request IDs, and what causes the cost of
@@ -262,11 +268,12 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
 - **ID files grow with the lookup window**: about 19 GB for an hour at 110,000
   changes a second. Without `--disk-limit-mb` nothing caps it.
 - Looking up an expired key reads every log, and slows as ID files pile up.
-- **Snapshots still delay some writes.** At 10,000 debits a second with a retry
-  window, 64 MiB logs and a tiny state, the 99th percentile was 0.7 to 0.9 ms,
-  close to logs that never fill (about 0.65). The 99.9th was 3.7 to 4.8 ms. A
-  snapshot holds all the state, and without a window all the IDs, so larger ones
-  cost more.
+- **Snapshots delay writes, more with more data.** A snapshot holds all the
+  state, and without a window all the IDs. With 10 million accounts (305 MiB),
+  full-load throughput over HTTP was 89,000 debits a second against 128,000 with
+  10,000, and the 99th percentile at 10,000 a second was 3.3 ms against 1.3,
+  behind Redis. Around 20 to 30 million, snapshots would probably not keep up at
+  full load (extrapolated, not tested).
 - If the server's clock jumps ahead by more than the window, keys are refused as
   expired even after the clock is put right, until a restart; if a change was
   accepted during the jump, until real time catches up. A refusal is not stored,

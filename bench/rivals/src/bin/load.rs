@@ -13,10 +13,11 @@
 //! last is answered. Otherwise requests are due at fixed times, and latency is
 //! counted from when one was due, so a slow server cannot hide its queue.
 //!
-//! A run with debits reads every balance before and after, and fails unless
-//! they went down by exactly the number of debits answered with success. A run
-//! with fees fails unless each account ended at the lowest balance any fee on
-//! it was answered with, or unchanged if it had none.
+//! After a run with debits or fees, every account that was changed is read, and
+//! must be at the lowest balance it was answered with. The answers to debits of
+//! one account must count down by one, and add up to the number of successes.
+//! With up to 100,000 accounts every balance is also read before the run, so the
+//! first answer must follow on from it, and no other account may have changed.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -29,6 +30,10 @@ use mio::{Events, Interest, Poll, Token};
 
 const START: u64 = 1_000_000_000_000;
 const THREADS: usize = 2;
+/// Connections used to create accounts, or to read their balances.
+const SETUP_CONNECTIONS: usize = 256;
+/// Up to this many accounts, a run that writes reads every balance first.
+const FULL_CHECK: u64 = 100_000;
 const WARMUP: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,7 +59,7 @@ fn main() {
     match args[..] {
         ["setup", addr, accounts] => {
             let accounts = accounts.parse().expect("accounts");
-            each_account(addr.parse().expect("address"), accounts, true);
+            create_accounts(addr.parse().expect("address"), accounts);
         }
         [
             "run",
@@ -137,6 +142,8 @@ struct Connection {
     debit: bool,
     /// The account asked about.
     account: u64,
+    /// Which request of a setup this is.
+    request: usize,
 }
 
 impl Connection {
@@ -159,6 +166,7 @@ impl Connection {
             begun: None,
             debit: false,
             account: 0,
+            request: 0,
         }
     }
 
@@ -213,35 +221,33 @@ fn balance(body: &str) -> Option<u64> {
         .ok()
 }
 
-/// Creates every account, or reads every balance.
-fn each_account(address: SocketAddr, accounts: u64, create: bool) -> Vec<u64> {
+/// Sends `count` requests, several at a time. `ask` writes request `n`, and
+/// `answered` gets the body of its reply, which must be a success.
+fn exchange(
+    address: SocketAddr,
+    count: usize,
+    mut ask: impl FnMut(&mut Vec<u8>, usize),
+    mut answered: impl FnMut(usize, &str),
+) {
     let mut poll = Poll::new().expect("poll");
-    let mut events = Events::with_capacity(256);
+    let mut events = Events::with_capacity(SETUP_CONNECTIONS);
     let mut scratch = vec![0; 16 * 1024];
     let mut next = 0;
-    let random = seed();
-    let mut balances = vec![0; accounts as usize];
     let mut done = 0;
     let mut begin = |c: &mut Connection| {
-        if next == accounts {
+        if next == count {
             return;
         }
-        if create {
-            let body = format!("{{\"id\":{next},\"balance\":{START}}}");
-            let key = uuid7(random, next as u32);
-            post(&mut c.output, format_args!("/accounts"), key, &body);
-        } else {
-            get_account(&mut c.output, next);
-        }
-        c.account = next;
+        ask(&mut c.output, next);
+        c.request = next;
         next += 1;
         c.flush();
     };
-    let mut connections: Vec<Connection> = (0..64)
+    let mut connections: Vec<Connection> = (0..SETUP_CONNECTIONS.min(count))
         .map(|n| Connection::open(address, &poll, n))
         .collect();
     connections.iter_mut().for_each(&mut begin);
-    while done < accounts {
+    while done < count {
         poll.poll(&mut events, Some(Duration::from_secs(30)))
             .expect("poll");
         assert!(!events.is_empty(), "no replies for 30 s");
@@ -250,14 +256,33 @@ fn each_account(address: SocketAddr, accounts: u64, create: bool) -> Vec<u64> {
             c.flush();
             if let Some((status, body)) = c.receive(&mut scratch) {
                 assert_eq!(status, 200, "{body}");
-                if !create {
-                    balances[c.account as usize] = balance(&body).expect("a balance");
-                }
+                answered(c.request, &body);
                 done += 1;
                 begin(c);
             }
         }
     }
+}
+
+fn create_accounts(address: SocketAddr, accounts: u64) {
+    let random = seed();
+    let ask = |out: &mut Vec<u8>, id: usize| {
+        let body = format!("{{\"id\":{id},\"balance\":{START}}}");
+        let key = uuid7(random, id as u32);
+        post(out, format_args!("/accounts"), key, &body);
+    };
+    exchange(address, accounts as usize, ask, |_, _| {});
+}
+
+/// The balances of these accounts, in the same order.
+fn read_accounts(address: SocketAddr, ids: &[u64]) -> Vec<u64> {
+    let mut balances = vec![0; ids.len()];
+    exchange(
+        address,
+        ids.len(),
+        |out, n| get_account(out, ids[n]),
+        |n, body| balances[n] = balance(body).expect("a balance"),
+    );
     balances
 }
 
@@ -267,15 +292,9 @@ struct Outcome {
     latencies: Vec<u32>,
     /// Debits answered with success, at any time.
     debits: u64,
-    /// The lowest balance a fee on each account was answered with, likewise.
-    lowest: HashMap<u64, u64>,
-}
-
-impl Outcome {
-    fn charged(&mut self, account: u64, left: u64) {
-        let lowest = self.lowest.entry(account).or_insert(left);
-        *lowest = left.min(*lowest);
-    }
+    /// The balances that debits or fees were answered with, by account,
+    /// likewise.
+    left: HashMap<u64, Vec<u64>>,
 }
 
 #[derive(Clone, Copy)]
@@ -376,8 +395,8 @@ fn generate(plan: Plan, mut connections: Vec<Connection>, mut poll: Poll) -> Out
             assert_eq!(status, 200, "{body}");
             if plan.scenario != Scenario::Health {
                 let left = balance(&body).unwrap_or_else(|| panic!("{body}"));
-                if plan.scenario.charges() {
-                    outcome.charged(c.account, left);
+                if c.debit || plan.scenario.charges() {
+                    outcome.left.entry(c.account).or_default().push(left);
                 }
             }
             outcome.debits += u64::from(c.debit);
@@ -399,6 +418,52 @@ fn generate(plan: Plan, mut connections: Vec<Connection>, mut poll: Poll) -> Out
         );
     }
     outcome
+}
+
+/// Checks the balances against what was answered. `before` holds every balance
+/// as it was, if they were read.
+fn verify(
+    address: SocketAddr,
+    scenario: Scenario,
+    before: Option<Vec<u64>>,
+    debits: u64,
+    mut answered: HashMap<u64, Vec<u64>>,
+) {
+    let mut changed: Vec<u64> = answered.keys().copied().collect();
+    changed.sort_unstable();
+    let after = read_accounts(address, &changed);
+    let mut taken = 0;
+    for (&account, &after) in changed.iter().zip(&after) {
+        let left = answered.get_mut(&account).expect("changed");
+        left.sort_unstable();
+        assert_eq!(left.first(), Some(&after), "account {account}");
+        let highest = *left.last().expect("an answer");
+        let was = before.as_ref().map(|b| b[account as usize]);
+        if scenario.charges() {
+            assert!(was.is_none_or(|w| after < w), "account {account}");
+        } else {
+            // Every debit takes 1, so no two leave the same balance, and none
+            // is skipped.
+            assert!(
+                left.windows(2).all(|pair| pair[0] + 1 == pair[1]),
+                "account {account}: the answers do not count down by one"
+            );
+            assert!(was.is_none_or(|w| highest + 1 == w), "account {account}");
+            taken += left.len() as u64;
+        }
+    }
+    if !scenario.charges() {
+        assert_eq!(taken, debits, "the balances do not add up");
+    }
+    if let Some(before) = before {
+        // The rest must be as they were.
+        let rest: Vec<u64> = (0..before.len() as u64)
+            .filter(|account| !answered.contains_key(account))
+            .collect();
+        for (&account, now) in rest.iter().zip(read_accounts(address, &rest)) {
+            assert_eq!(now, before[account as usize], "account {account}");
+        }
+    }
 }
 
 /// Seconds that some CPUs, and all the others, have spent working.
@@ -448,11 +513,10 @@ fn run(
         _ => panic!("unknown scenario {name}"),
     };
     let writes = !matches!(scenario, Scenario::Health | Scenario::Read);
-    let before = if writes {
-        each_account(address, accounts, false)
-    } else {
-        Vec::new()
-    };
+    let before = (writes && accounts <= FULL_CHECK).then(|| {
+        let every: Vec<u64> = (0..accounts).collect();
+        read_accounts(address, &every)
+    });
 
     let threads = THREADS.min(connections);
     let mut opened = Vec::new();
@@ -489,22 +553,12 @@ fn run(
         let outcome = worker.join().expect("a load thread failed");
         all.latencies.extend(outcome.latencies);
         all.debits += outcome.debits;
-        for (account, left) in outcome.lowest {
-            all.charged(account, left);
+        for (account, left) in outcome.left {
+            all.left.entry(account).or_default().extend(left);
         }
     }
     if writes {
-        let after = each_account(plan.address, accounts, false);
-        if scenario.charges() {
-            for (account, (&before, &after)) in before.iter().zip(&after).enumerate() {
-                let want = all.lowest.get(&(account as u64)).copied();
-                assert_eq!(after, want.unwrap_or(before), "account {account}");
-                assert!(want.is_none_or(|w| w < before), "account {account}");
-            }
-        } else {
-            let (before, after): (u64, u64) = (before.iter().sum(), after.iter().sum());
-            assert_eq!(before - after, all.debits, "the balances do not add up");
-        }
+        verify(plan.address, scenario, before, all.debits, all.left);
     }
     let mut l = all.latencies;
     l.sort_unstable();

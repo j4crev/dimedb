@@ -4,6 +4,8 @@
 //! bench flush <dir>              time fdatasync on this disk
 //! bench run   <dir> [seconds]    the three experiments
 //! bench recover <dir>            how long opening takes, and what snapshots cost
+//! bench spread <dir> <accounts> [seconds]
+//!                                debits of random accounts among many
 //! ```
 //!
 //! Results are printed as `RESULT key=value ...` lines.
@@ -31,8 +33,17 @@ fn main() {
         ["run", dir] => run(Path::new(dir), 5),
         ["run", dir, seconds] => run(Path::new(dir), seconds.parse().expect("seconds")),
         ["recover", dir] => recover(Path::new(dir)),
+        ["spread", dir, accounts] => spread(Path::new(dir), accounts.parse().expect("accounts"), 5),
+        ["spread", dir, accounts, seconds] => spread(
+            Path::new(dir),
+            accounts.parse().expect("accounts"),
+            seconds.parse().expect("seconds"),
+        ),
         _ => {
-            eprintln!("usage: bench flush <dir> | bench run <dir> [seconds] | bench recover <dir>");
+            eprintln!(
+                "usage: bench flush <dir> | bench run <dir> [seconds] | bench recover <dir> \
+                 | bench spread <dir> <accounts> [seconds]"
+            );
             std::process::exit(2);
         }
     }
@@ -106,15 +117,26 @@ struct Load {
 
 /// Debits one account, keeping `outstanding` requests in flight.
 fn debit_loop(db: &Engine<App>, outstanding: usize, seconds: u64) -> Load {
-    let (to, from) = completions();
     let mut next_id: u128 = 1000;
-    let mut send = |slot: usize| {
+    debits(db, outstanding, seconds, || {
         next_id += 1;
-        let command = Command::Debit {
-            account: HOT,
-            amount: 1,
-        };
-        db.submit(next_id, command, slot as u64, to.clone())
+        (next_id, HOT)
+    })
+}
+
+/// Debits 1 at a time, keeping `outstanding` requests in flight. `next` gives
+/// each its request ID and account.
+fn debits(
+    db: &Engine<App>,
+    outstanding: usize,
+    seconds: u64,
+    mut next: impl FnMut() -> (u128, u64),
+) -> Load {
+    let (to, from) = completions();
+    let mut send = |slot: usize| {
+        let (id, account) = next();
+        let command = Command::Debit { account, amount: 1 };
+        db.submit(id, command, slot as u64, to.clone())
             .expect("running");
     };
     let begin = Instant::now();
@@ -314,6 +336,118 @@ fn reads(dir: &Path, seconds: u64) {
     );
     drop(db);
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// A request ID made now, told apart by `n`, as a retry window requires.
+fn timed_id(n: u64) -> u128 {
+    let made = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("a clock")
+        .as_millis();
+    made << 80 | u128::from(n)
+}
+
+/// Waits until the files have not changed for 3 s, and none is unfinished.
+fn settle(dir: &Path) {
+    let mut before = Vec::new();
+    let mut since = Instant::now();
+    while since.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(100));
+        let now = files(dir);
+        if now != before || now.iter().any(|(name, _)| name.ends_with(".tmp")) {
+            before = now;
+            since = Instant::now();
+        }
+    }
+}
+
+/// The most memory this process has had resident, in MiB.
+fn peak_rss_mb() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+    let kib: u64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .expect("VmHWM");
+    kib >> 10
+}
+
+/// Experiment E: debits of random accounts among many, with request IDs that
+/// expire, as the server has them.
+fn spread(dir: &Path, accounts: u64, seconds: u64) {
+    let mut options = Options::default();
+    options.limits.retry_window_ms = Some(600_000);
+    let db = fresh(dir, options);
+    let (to, from) = completions();
+    let filling = Instant::now();
+    let mut made = 0;
+    for account in 0..accounts {
+        if account >= 5000 {
+            let (_, outcome) = from.recv().expect("a reply");
+            assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+        }
+        let command = Command::CreateAccount {
+            account,
+            balance: START,
+        };
+        made += 1;
+        db.submit(timed_id(made), command, 0, to.clone())
+            .expect("running");
+    }
+    for _ in 0..accounts.min(5000) {
+        let (_, outcome) = from.recv().expect("a reply");
+        assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    }
+    let fill_s = filling.elapsed().as_secs();
+    settle(dir);
+
+    let mut random = 0x9e3779b97f4a7c15u64;
+    let mut confirmed = 0;
+    let loads: Vec<(usize, Load, somedb::engine::Stats)> = [1, 16, 256, 1000, 10_000]
+        .into_iter()
+        .map(|outstanding| {
+            let load = debits(&db, outstanding, seconds, || {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                made += 1;
+                (timed_id(made), random % accounts)
+            });
+            confirmed += load.confirmed;
+            (outstanding, load, db.stats())
+        })
+        .collect();
+    let want = u128::from(accounts) * u128::from(START) - u128::from(confirmed);
+    let total = |db: &Engine<App>| {
+        db.read(|s| {
+            assert_eq!(s.accounts.len() as u64, accounts);
+            s.accounts
+                .values()
+                .map(|a| u128::from(a.balance))
+                .sum::<u128>()
+        })
+    };
+    assert_eq!(total(&db), want);
+    let rss = peak_rss_mb();
+    drop(db);
+    let begin = Instant::now();
+    let db: Engine<App> = Engine::open(dir, options).expect("reopen");
+    let reopen_ms = begin.elapsed().as_millis();
+    assert_eq!(total(&db), want, "after reopen");
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+    for (outstanding, load, stats) in loads {
+        println!(
+            "RESULT system=somedb scenario=spread accounts={accounts} mode=group outstanding={outstanding} ops_s={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} peak_rss_mb={rss} snapshot_ms={} snapshot_mb={} verified=yes",
+            load.per_second,
+            load.p50_us,
+            load.p99_us,
+            load.mean_batch,
+            stats.snapshot_ms,
+            stats.snapshot_bytes >> 20,
+        );
+    }
 }
 
 /// The names and sizes of the files in a directory that is being changed.

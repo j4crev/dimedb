@@ -3,6 +3,8 @@
 #
 #   bench/compare-http.sh [repetitions] [seconds per measurement]
 #
+# ACCOUNTS is how many accounts there are (10000). Above 10,000 the rivals are
+# filled directly (`rival seed`); somedb is always filled over HTTP.
 # SOMEDB_LOG_MB sets somedb's log size (64), and RETRY_WINDOW_S how long it
 # keeps request IDs (600; 0 for ever).
 # SYSTEMS picks what runs ("somedb postgres postgres-batch redis tigerbeetle"),
@@ -10,7 +12,11 @@
 # results go.
 # PG_CONNECTIONS, PG_BATCHERS, REDIS_CONNECTIONS and TB_CLIENTS tune the
 # rivals. Their defaults come from sweeps (1 to 64, 1 to 4, 1 to 4 and 1 to 32);
-# none was best at every load.
+# none was best at every load. TB_CACHE_GRID is TigerBeetle's block cache (4GiB):
+# it reads its file without the operating system's cache, which Postgres uses.
+# TB_CACHE_ACCOUNTS is its cache of accounts (2GiB, room for 16 million): by
+# default it holds about a million, while somedb holds every account in memory.
+# TigerBeetle calls that flag experimental; set it empty for the default.
 #
 # The server, and its database if that is another process, share CPUs 0 and 1
 # (set inside the container: some Docker hosts ignore --cpuset-cpus).
@@ -33,7 +39,13 @@ PG_CONNECTIONS=${PG_CONNECTIONS:-16}
 PG_BATCHERS=${PG_BATCHERS:-2}
 REDIS_CONNECTIONS=${REDIS_CONNECTIONS:-2}
 TB_CLIENTS=${TB_CLIENTS:-1}
-ACCOUNTS=10000
+TB_CACHE_GRID=${TB_CACHE_GRID:-4GiB}
+TB_CACHE_ACCOUNTS=${TB_CACHE_ACCOUNTS-2GiB}
+tb_flags=(--cache-grid="$TB_CACHE_GRID")
+if [ -n "$TB_CACHE_ACCOUNTS" ]; then
+    tb_flags+=(--experimental --cache-accounts="$TB_CACHE_ACCOUNTS")
+fi
+ACCOUNTS=${ACCOUNTS:-10000}
 # somedb's log size. A snapshot is made each time a log fills.
 SOMEDB_LOG_MB=${SOMEDB_LOG_MB:-64}
 RETRY_WINDOW_S=${RETRY_WINDOW_S:-600}
@@ -126,7 +138,7 @@ start_tigerbeetle() {
     docker rm "$copy" >/dev/null
     "$dir/tigerbeetle" format --cluster=0 --replica=0 --replica-count=1 "$file" 2>"$dir/log" ||
         { cat "$dir/log" >&2; exit 1; }
-    taskset -c 0,1 "$dir/tigerbeetle" start --addresses="$TB_ADDRESS" "$file" 2>>"$dir/log" &
+    taskset -c 0,1 "$dir/tigerbeetle" start --addresses="$TB_ADDRESS" "${tb_flags[@]}" "$file" 2>>"$dir/log" &
     TB_SERVER=$!
     for _ in $(seq 300); do
         grep -q 'listening on' "$dir/log" && break
@@ -142,7 +154,7 @@ start_tigerbeetle() {
         echo "tigerbeetle may use CPUs $got" >&2
         exit 1
     fi
-    echo "# $("$dir/tigerbeetle" version | head -1), one replica, default cache, run directly;" \
+    echo "# $("$dir/tigerbeetle" version | head -1), one replica, grid cache $TB_CACHE_GRID, accounts cache ${TB_CACHE_ACCOUNTS:-default}, run directly;" \
         "$(grep -o 'Allocated [0-9]*MiB during replica init' "$dir/log" || true);" \
         "net.core.rmem_max=$(cat /proc/sys/net/core/rmem_max)" >>"$OUT"
 }
@@ -157,7 +169,7 @@ pinned() { # pinned <container>: fails unless it really is confined
 }
 
 measure() { # measure <system>
-    local system=$1 load scenario connections rate line window=
+    local system=$1 load scenario connections rate line window= store=
     mkdir -p "$DATA/http-$$" "$DATA/sock-$$"
     chmod 777 "$DATA/sock-$$"
     case $system in
@@ -170,19 +182,23 @@ measure() { # measure <system>
         ;;
     postgres)
         start_postgres
-        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 postgres "$DATA/sock-$$" "$PG_CONNECTIONS" &
+        store=$DATA/sock-$$
+        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 postgres "$store" "$PG_CONNECTIONS" &
         ;;
     postgres-batch)
         start_postgres
-        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 postgres-batch "$DATA/sock-$$" "$PG_BATCHERS" &
+        store=$DATA/sock-$$
+        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 postgres-batch "$store" "$PG_BATCHERS" &
         ;;
     redis)
         start_redis
-        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 redis "$DATA/sock-$$/redis.sock" "$REDIS_CONNECTIONS" &
+        store=$DATA/sock-$$/redis.sock
+        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 redis "$store" "$REDIS_CONNECTIONS" &
         ;;
     tigerbeetle)
         start_tigerbeetle
-        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 tigerbeetle "$TB_ADDRESS" "$TB_CLIENTS" &
+        store=$TB_ADDRESS
+        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 tigerbeetle "$store" "$TB_CLIENTS" &
         ;;
     *)
         echo "unknown system: $system" >&2
@@ -199,7 +215,13 @@ measure() { # measure <system>
         sleep 0.2
     done
     python3 -I "$ROOT/bench/check-api.py" "$ADDRESS" $window
-    "$BIN/load" setup "$ADDRESS" "$ACCOUNTS"
+    local filling=$SECONDS
+    if [ "$system" = somedb ] || ((ACCOUNTS <= 10000)); then
+        "$BIN/load" setup "$ADDRESS" "$ACCOUNTS"
+    else
+        "$BIN/rival" seed "$system" "$store" "$ACCOUNTS"
+    fi
+    echo "# $system: $ACCOUNTS accounts in $((SECONDS - filling)) s" >>"$OUT"
     if [ "$system" = postgres ] || [ "$system" = postgres-batch ]; then
         docker exec "$PG" psql -U postgres -Xq -c 'vacuum analyze' -c checkpoint
     fi
@@ -210,7 +232,7 @@ measure() { # measure <system>
         sleep 1
         line=$(taskset -c 2,3 "$BIN/load" run "$ADDRESS" "$ACCOUNTS" \
             "$scenario" "$connections" "$SECONDS_EACH" "$rate" 0,1)
-        echo "RESULT system=$system $line" | tee -a "$OUT"
+        echo "RESULT system=$system accounts=$ACCOUNTS $line" | tee -a "$OUT"
     done
     cleanup
 }

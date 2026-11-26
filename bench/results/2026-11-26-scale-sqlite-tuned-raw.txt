@@ -1,0 +1,42 @@
+# 2026-11-26T18:23:35+00:00 reps=3 seconds=5 accounts=1000000 10000000, nothing pinned to CPUs
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor, 15 GiB
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB; net.core.rmem_max=8388608 wmem_max=8388608
+# sqlite: cache MB 2048, checkpoint pages 16384
+# accounts 1000000, repetition 1, load before: 0.73 2.55 3.31
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=1 ops_s=2553 p50_us=320 p99_us=869 batch=1.0 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=16 ops_s=18778 p50_us=809 p99_us=1171 batch=8.0 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=256 ops_s=45389 p50_us=5235 p99_us=26032 batch=128.4 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=1000 ops_s=52935 p50_us=18177 p99_us=45420 batch=524.9 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=10000 ops_s=53000 p50_us=189253 p99_us=224567 batch=1000.0 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+# accounts 1000000, repetition 2, load before: 0.74 2.33 3.20
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=1 ops_s=2377 p50_us=329 p99_us=983 batch=1.0 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=16 ops_s=18633 p50_us=819 p99_us=1186 batch=8.0 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=256 ops_s=46878 p50_us=4891 p99_us=25503 batch=128.1 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=1000 ops_s=56417 p50_us=16761 p99_us=41970 batch=522.4 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=10000 ops_s=56200 p50_us=179625 p99_us=211403 batch=1000.0 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+# accounts 1000000, repetition 3, load before: 0.92 2.21 3.13
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=1 ops_s=2290 p50_us=327 p99_us=1057 batch=1.0 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=16 ops_s=17776 p50_us=833 p99_us=1916 batch=8.0 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=256 ops_s=44711 p50_us=5170 p99_us=27093 batch=128.2 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=1000 ops_s=54597 p50_us=17086 p99_us=40393 batch=521.0 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=1000000 mode=batch outstanding=10000 ops_s=54000 p50_us=188489 p99_us=232951 batch=1000.0 reopen_ms=0 fill_s=0 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+# accounts 10000000, repetition 1, load before: 0.93 2.05 3.04
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=1 ops_s=3511 p50_us=268 p99_us=432 batch=1.0 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=16 ops_s=17705 p50_us=740 p99_us=1176 batch=8.1 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=256 ops_s=39800 p50_us=4064 p99_us=148151 batch=128.6 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=1000 ops_s=45870 p50_us=13015 p99_us=162254 batch=518.9 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=10000 ops_s=46800 p50_us=262838 p99_us=307195 batch=1000.0 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+# accounts 10000000, repetition 2, load before: 0.93 1.92 2.95
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=1 ops_s=3401 p50_us=275 p99_us=485 batch=1.0 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=16 ops_s=18713 p50_us=694 p99_us=1009 batch=8.0 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=256 ops_s=41604 p50_us=3691 p99_us=139821 batch=128.4 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=1000 ops_s=45972 p50_us=12811 p99_us=158666 batch=517.7 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=10000 ops_s=47600 p50_us=260622 p99_us=295447 batch=1000.0 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+# accounts 10000000, repetition 3, load before: 0.84 1.77 2.86
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=1 ops_s=3151 p50_us=295 p99_us=584 batch=1.0 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=16 ops_s=19626 p50_us=667 p99_us=1027 batch=8.5 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=256 ops_s=43625 p50_us=3577 p99_us=133049 batch=128.5 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=1000 ops_s=46070 p50_us=13026 p99_us=157919 batch=533.2 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes
+RESULT system=sqlite scenario=spread accounts=10000000 mode=batch outstanding=10000 ops_s=47600 p50_us=262465 p99_us=301395 batch=1000.0 reopen_ms=0 fill_s=3 cache_kb=2097152 checkpoint_pages=16384 verified=yes

@@ -6,7 +6,14 @@
 //! rival <listen> <http workers> postgres-batch <socket dir> <batchers>
 //! rival <listen> <http workers> redis          <socket>     <connections>
 //! rival <listen> <http workers> tigerbeetle    <address>    <clients>
+//! rival seed <postgres | postgres-batch | redis | tigerbeetle> <socket | address> <accounts>
 //! ```
+//!
+//! With more than one TigerBeetle client, the first writes and the others read.
+//!
+//! `seed` fills a database with accounts without going through the HTTP server,
+//! which would take far longer for millions. Accounts made this way have no
+//! record of the request that made them.
 //!
 //! All of them give what somedb gives: a debit and the record of its
 //! idempotency key are stored together, and a repeated key gets the first
@@ -25,6 +32,7 @@ use somedb::wire::hash128;
 use somedb::{Outcome, Program};
 use somedb_http::api::{Call, account, health, route, written};
 use somedb_http::http::{Config, Later, Mailbox, Request, Response, Server, Service};
+use tiger::{LEDGER, MOVE, OPERATOR, tiger_id};
 use tigerbeetle as tb;
 use tokio::runtime::Runtime;
 use tokio::sync::RwLock;
@@ -32,6 +40,12 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{NoTls, Statement};
 use uuid::Uuid;
+
+#[path = "../tiger.rs"]
+mod tiger;
+
+/// What a seeded account holds: the same as the load generator gives one.
+const START: u64 = 1_000_000_000_000;
 
 type Param<'a> = &'a (dyn tokio_postgres::types::ToSql + Sync);
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -634,19 +648,8 @@ impl Redis {
 
 // ---- TigerBeetle --------------------------------------------------------------
 
-/// The account every balance comes from and goes back to. No account the load
-/// generator makes is numbered this high.
-const OPERATOR: u128 = 1 << 100;
-const LEDGER: u32 = 1;
-/// What a transfer is, as TigerBeetle's `code`.
-const FUNDING: u16 = 1;
-const MOVE: u16 = 2;
+/// A fee's transfer, as TigerBeetle's `code`.
 const CHARGE: u16 = 3;
-
-/// An account's ID in TigerBeetle, which allows no 0.
-fn tiger_id(account: u64) -> u128 {
-    u128::from(account) + 1
-}
 
 /// Whether the ID was already used, for another transfer.
 fn differs(status: tb::CreateTransferStatus) -> bool {
@@ -676,7 +679,7 @@ fn balance_reply(balance: u64) -> Outcome<Reply> {
 /// for each transfer of an account with `history`.
 struct Tiger {
     /// Each has one request at a time on its way, and gathers what arrives
-    /// meanwhile into the next.
+    /// meanwhile into the next. The first writes; the others, if any, read.
     clients: Vec<tb::Client>,
     turn: AtomicUsize,
     /// One for each account: shared by transfers of a fixed amount, and held
@@ -690,17 +693,7 @@ impl Tiger {
         let clients = (0..clients.max(1))
             .map(|_| tb::Client::new(0, address))
             .collect::<Result<Vec<_>, _>>()?;
-        let operator = tb::Account {
-            id: OPERATOR,
-            ledger: LEDGER,
-            code: 1,
-            ..Default::default()
-        };
-        let made = clients[0].create_accounts(&[operator]).await?;
-        match made.first().map(|r| r.status) {
-            Some(tb::CreateAccountStatus::Created | tb::CreateAccountStatus::Exists) => {}
-            _ => return Err(format!("the operator account: {made:?}").into()),
-        }
+        tiger::create_operator(&clients[0]).await?;
         Ok(Tiger {
             clients,
             turn: AtomicUsize::new(0),
@@ -708,9 +701,14 @@ impl Tiger {
         })
     }
 
-    /// The next client, in turn.
-    fn client(&self) -> &tb::Client {
-        &self.clients[self.turn.fetch_add(1, Ordering::Relaxed) % self.clients.len()]
+    fn writer(&self) -> &tb::Client {
+        &self.clients[0]
+    }
+
+    /// The next client that reads, in turn.
+    fn reader(&self) -> &tb::Client {
+        let readers = &self.clients[usize::from(self.clients.len() > 1)..];
+        &readers[self.turn.fetch_add(1, Ordering::Relaxed) % readers.len()]
     }
 
     fn lock(&self, account: u64) -> Arc<RwLock<()>> {
@@ -719,7 +717,7 @@ impl Tiger {
     }
 
     async fn balance(&self, account: u64) -> Result<Option<u64>, Error> {
-        let found = self.client().lookup_accounts(&[tiger_id(account)]).await?;
+        let found = self.reader().lookup_accounts(&[tiger_id(account)]).await?;
         let balance = found
             .first()
             .map(|a| u64::try_from(a.credits_posted - a.debits_posted));
@@ -737,13 +735,13 @@ impl Tiger {
             flags: tb::AccountFilterFlags::Debits | tb::AccountFilterFlags::Credits,
             ..Default::default()
         };
-        let found = self.client().get_account_balances(filter).await?;
+        let found = self.reader().get_account_balances(filter).await?;
         let then = found.first().ok_or("no balance was recorded")?;
         Ok(u64::try_from(then.credits_posted - then.debits_posted)?)
     }
 
     async fn transfer(&self, transfer: tb::Transfer) -> Result<tb::CreateTransferResult, Error> {
-        let made = self.client().create_transfers(&[transfer]).await?;
+        let made = self.writer().create_transfers(&[transfer]).await?;
         Ok(*made.first().ok_or("a transfer without a result")?)
     }
 
@@ -752,15 +750,8 @@ impl Tiger {
         use tb::{CreateAccountStatus as A, CreateTransferStatus as S};
         let lock = self.lock(account);
         let _shared = lock.read().await;
-        let new = tb::Account {
-            id: tiger_id(account),
-            ledger: LEDGER,
-            code: 1,
-            flags: tb::AccountFlags::DebitsMustNotExceedCredits | tb::AccountFlags::History,
-            user_data_128: key,
-            ..Default::default()
-        };
-        let made = self.client().create_accounts(&[new]).await?;
+        let new = tiger::account(account, key);
+        let made = self.writer().create_accounts(&[new]).await?;
         match made.first().map(|r| r.status) {
             Some(A::Created | A::Exists) => {}
             Some(A::ExistsWithDifferentUserData128) => {
@@ -776,7 +767,7 @@ impl Tiger {
             amount: balance.into(),
             user_data_128: key,
             ledger: LEDGER,
-            code: FUNDING,
+            code: tiger::FUNDING,
             ..Default::default()
         };
         match self.transfer(funding).await?.status {
@@ -841,7 +832,7 @@ impl Tiger {
         use tb::CreateTransferStatus as S;
         let lock = self.lock(account);
         let _alone = lock.write().await;
-        let before = self.client().lookup_transfers(&[key]).await?;
+        let before = self.reader().lookup_transfers(&[key]).await?;
         if let Some(before) = before.first() {
             if before.user_data_128 != hash {
                 return Ok(Outcome::IdConflict);
@@ -902,10 +893,65 @@ impl Tiger {
     }
 }
 
+// ---- Seeding ------------------------------------------------------------------
+
+/// Gives accounts `0..accounts` their opening balance.
+async fn seed(kind: &str, socket: &str, accounts: u64) -> Result<(), Error> {
+    match kind {
+        "postgres" | "postgres-batch" => {
+            let client = Client::connect(socket).await?.client;
+            client.batch_execute(SCHEMA).await?;
+            let made = client
+                .execute(
+                    "insert into account (id, balance)
+                     select g, $1::bigint from generate_series(0, $2::bigint - 1) g",
+                    &[&i64::try_from(START)?, &i64::try_from(accounts)?],
+                )
+                .await?;
+            if made != accounts {
+                return Err(format!("made {made} accounts").into());
+            }
+        }
+        "redis" => {
+            const KEYS: u64 = 10_000;
+            const IN_FLIGHT: usize = 8;
+            let client = redis::Client::open(format!("redis+unix://{socket}"))?;
+            let mut connection = client.get_multiplexed_async_connection().await?;
+            let starts: Vec<u64> = (0..accounts).step_by(KEYS as usize).collect();
+            for starts in starts.chunks(IN_FLIGHT) {
+                let mut pipe = redis::pipe();
+                for &from in starts {
+                    let set = pipe.cmd("MSET");
+                    for id in from..(from + KEYS).min(accounts) {
+                        set.arg(format!("account:{id}")).arg(START);
+                    }
+                    set.ignore();
+                }
+                let () = pipe.query_async(&mut connection).await?;
+            }
+        }
+        "tigerbeetle" => {
+            let client = tb::Client::new(0, socket)?;
+            tiger::seed(&client, accounts, START).await?;
+        }
+        other => return Err(format!("unknown backend {other}").into()),
+    }
+    Ok(())
+}
+
 // -------------------------------------------------------------------------------
 
 fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [command, kind, socket, accounts] = &args[..]
+        && command == "seed"
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        return runtime.block_on(seed(kind, socket, accounts.parse()?));
+    }
     let [listen, workers, kind, socket, connections] = &args[..] else {
         eprintln!("usage: see the top of rival.rs");
         std::process::exit(2);

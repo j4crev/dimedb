@@ -4,7 +4,15 @@
 //!
 //! ```text
 //! sqlite run <dir> [seconds per measurement]
+//! sqlite spread <dir> <accounts> [seconds per measurement]
 //! ```
+//!
+//! `spread` is what `bench spread` has somedb do: debits of random accounts
+//! among many, grouped.
+//!
+//! `SQLITE_CACHE_MB` sets the page cache (SQLite's default is 2 MB), and
+//! `SQLITE_CHECKPOINT_PAGES` how long the write-ahead log grows before it is
+//! copied into the database (1000 pages).
 //!
 //! The journal is a write-ahead log with `synchronous=FULL`, so every commit is
 //! flushed. Debits are written in two ways:
@@ -53,8 +61,16 @@ fn main() -> rusqlite::Result<()> {
     match args[..] {
         ["run", dir] => run(Path::new(dir), 5),
         ["run", dir, seconds] => run(Path::new(dir), seconds.parse().expect("seconds")),
+        ["spread", dir, accounts] => spread(Path::new(dir), accounts.parse().expect("accounts"), 5),
+        ["spread", dir, accounts, seconds] => spread(
+            Path::new(dir),
+            accounts.parse().expect("accounts"),
+            seconds.parse().expect("seconds"),
+        ),
         _ => {
-            eprintln!("usage: sqlite run <dir> [seconds]");
+            eprintln!(
+                "usage: sqlite run <dir> [seconds] | sqlite spread <dir> <accounts> [seconds]"
+            );
             std::process::exit(2);
         }
     }
@@ -90,7 +106,25 @@ fn connect(dir: &Path) -> rusqlite::Result<Connection> {
     db.busy_timeout(Duration::from_secs(60))?;
     db.query_row("pragma journal_mode = wal", [], |_| Ok(()))?;
     db.pragma_update(None, "synchronous", "full")?;
+    if let Some(mb) = setting("SQLITE_CACHE_MB") {
+        // A negative size is in KiB.
+        db.pragma_update(None, "cache_size", -mb * 1024)?;
+    }
+    if let Some(pages) = setting("SQLITE_CHECKPOINT_PAGES") {
+        db.query_row(&format!("pragma wal_autocheckpoint = {pages}"), [], |_| {
+            Ok(())
+        })?;
+    }
     Ok(db)
+}
+
+fn setting(name: &str) -> Option<i64> {
+    let value = std::env::var(name).ok().filter(|v| !v.is_empty())?;
+    Some(
+        value
+            .parse()
+            .unwrap_or_else(|_| panic!("{name} must be a number")),
+    )
 }
 
 /// An empty database.
@@ -188,7 +222,7 @@ struct Request {
 
 /// Puts whatever has arrived during the last transaction in the next.
 fn writer(
-    db: Connection,
+    db: &mut Connection,
     inbox: Receiver<Request>,
     outbox: Sender<(usize, bool)>,
     written: &Written,
@@ -198,12 +232,12 @@ fn writer(
     while let Ok(first) = inbox.recv() {
         batch.push(first);
         batch.extend(inbox.try_iter().take(MAX_BATCH - 1));
-        run_cached(&db, "begin immediate")?;
+        run_cached(db, "begin immediate")?;
         for request in &batch {
-            let accepted = apply(&db, request.id, &request.command)?;
+            let accepted = apply(db, request.id, &request.command)?;
             answers.push((request.slot, accepted));
         }
-        run_cached(&db, "commit")?;
+        run_cached(db, "commit")?;
         written.batches.fetch_add(1, Ordering::Relaxed);
         written
             .commands
@@ -295,22 +329,23 @@ fn each(dir: &Path, threads: usize, seconds: u64) -> rusqlite::Result<Load> {
     Ok(load)
 }
 
-/// One writer, with `outstanding` requests in flight.
-fn batched(db: Connection, outstanding: usize, seconds: u64) -> rusqlite::Result<Load> {
+/// One writer, with `outstanding` requests in flight. `next` gives each its
+/// request ID and command.
+fn batched(
+    db: &mut Connection,
+    outstanding: usize,
+    seconds: u64,
+    next: &mut dyn FnMut() -> (u128, Command),
+) -> rusqlite::Result<Load> {
     let written = Written::default();
     thread::scope(|scope| {
         let (to, inbox) = mpsc::channel();
         let (outbox, from) = mpsc::channel();
         let written = &written;
         let writing = scope.spawn(move || writer(db, inbox, outbox, written));
-        let mut next_id: u128 = 1000;
         let mut send = |slot: usize| {
-            next_id += 1;
-            let request = Request {
-                slot,
-                id: next_id,
-                command: DEBIT,
-            };
+            let (id, command) = next();
+            let request = Request { slot, id, command };
             to.send(request).expect("a writer");
         };
         let counts = || {
@@ -377,7 +412,14 @@ fn hot(dir: &Path, mode: Mode, outstanding: usize, seconds: u64) -> rusqlite::Re
             drop(db);
             each(dir, outstanding, seconds)?
         }
-        Mode::Batch => batched(db, outstanding, seconds)?,
+        Mode::Batch => {
+            let mut db = db;
+            let mut next_id = 1000;
+            batched(&mut db, outstanding, seconds, &mut || {
+                next_id += 1;
+                (next_id, DEBIT)
+            })?
+        }
     };
     // Checked by a new connection, once all the others are closed.
     let db = connect(dir)?;
@@ -406,7 +448,7 @@ fn hot(dir: &Path, mode: Mode, outstanding: usize, seconds: u64) -> rusqlite::Re
 fn rush(dir: &Path, outstanding: usize) -> rusqlite::Result<()> {
     const BUYERS: u64 = 10_000;
     const SEATS: u64 = 500;
-    let db = fresh(dir)?;
+    let mut db = fresh(dir)?;
     run_cached(&db, "begin")?;
     for seat in 0..SEATS {
         db.execute("insert into seat (id) values (?1)", [seat as i64])?;
@@ -417,7 +459,8 @@ fn rush(dir: &Path, outstanding: usize) -> rusqlite::Result<()> {
         let (to, inbox) = mpsc::channel();
         let (outbox, from) = mpsc::channel();
         let written = &written;
-        let writing = scope.spawn(move || writer(db, inbox, outbox, written));
+        let writer_db = &mut db;
+        let writing = scope.spawn(move || writer(writer_db, inbox, outbox, written));
         // The same seats in the same order as for somedb.
         let mut random = 0x2545f4914f6cdd1du64;
         let begin = Instant::now();
@@ -459,6 +502,7 @@ fn rush(dir: &Path, outstanding: usize) -> rusqlite::Result<()> {
         Ok((winners, total, latencies))
     });
     let (winners, total, mut latencies) = rushed?;
+    drop(db);
     let db = connect(dir)?;
     assert!(winners <= SEATS);
     let want = winners as i64;
@@ -476,5 +520,74 @@ fn rush(dir: &Path, outstanding: usize) -> rusqlite::Result<()> {
         percentile(&latencies, 50),
         percentile(&latencies, 99)
     );
+    Ok(())
+}
+
+/// Experiment E: debits of random accounts among many.
+fn spread(dir: &Path, accounts: u64, seconds: u64) -> rusqlite::Result<()> {
+    let mut db = fresh(dir)?;
+    let filling = Instant::now();
+    run_cached(&db, "begin")?;
+    {
+        let mut insert = db.prepare("insert into account (id, balance) values (?1, ?2)")?;
+        for account in 0..accounts {
+            insert.execute(params![account as i64, START])?;
+        }
+    }
+    run_cached(&db, "commit")?;
+    let fill_s = filling.elapsed().as_secs();
+    thread::sleep(Duration::from_secs(1));
+    // As SQLite has them, whatever was asked for.
+    let cache: i64 = one(&db, "pragma cache_size")?;
+    let cache_kb = if cache < 0 {
+        -cache
+    } else {
+        cache * one(&db, "pragma page_size")? / 1024
+    };
+    let checkpoint_pages = one(&db, "pragma wal_autocheckpoint")?;
+
+    let mut random = 0x9e3779b97f4a7c15u64;
+    let mut next_id: u128 = 1000;
+    let mut loads = Vec::new();
+    for outstanding in [1, 16, 256, 1000, 10_000] {
+        let load = batched(&mut db, outstanding, seconds, &mut || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            next_id += 1;
+            let command = Command::Debit {
+                account: random % accounts,
+                amount: 1,
+            };
+            (next_id, command)
+        })?;
+        loads.push((outstanding, load));
+    }
+    drop(db);
+
+    let begin = Instant::now();
+    let db = connect(dir)?;
+    one(&db, "select balance from account where id = 0")?;
+    let reopen_ms = begin.elapsed().as_millis();
+    let confirmed: u64 = loads.iter().map(|(_, load)| load.confirmed).sum();
+    // The sum of the balances themselves can be too large for SQLite.
+    let taken: i64 = db.query_row("select sum(?1 - balance) from account", [START], |r| {
+        r.get(0)
+    })?;
+    assert_eq!(taken, confirmed as i64);
+    assert_eq!(one(&db, "select count(*) from account")?, accounts as i64);
+    assert_eq!(one(&db, "select count(*) from request")?, confirmed as i64);
+    drop(db);
+    fs::remove_dir_all(dir).expect("remove");
+    for (outstanding, mut load) in loads {
+        load.latencies.sort_unstable();
+        println!(
+            "RESULT system=sqlite scenario=spread accounts={accounts} mode=batch outstanding={outstanding} ops_s={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} cache_kb={cache_kb} checkpoint_pages={checkpoint_pages} verified=yes",
+            load.latencies.len() as u64 / seconds,
+            percentile(&load.latencies, 50),
+            percentile(&load.latencies, 99),
+            load.mean_batch
+        );
+    }
     Ok(())
 }

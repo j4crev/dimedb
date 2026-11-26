@@ -1,0 +1,113 @@
+# 2026-11-26T17:37:35+00:00 reps=3 seconds=5 accounts=1000000
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=1 SOMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# repetition 1, load before: 2.86 4.79 3.68
+# somedb: 1000000 accounts in 11 s
+RESULT system=somedb accounts=1000000 scenario=read connections=64 rate=0 ops_s=152377 p50_us=408 p99_us=596 p999_us=877 max_us=3028 cpu_us=13.10 server_cores=2.00 load_cores=1.78 verified=yes
+RESULT system=somedb accounts=1000000 scenario=spread connections=256 rate=0 ops_s=105015 p50_us=2208 p99_us=5868 p999_us=10817 max_us=26767 cpu_us=17.20 server_cores=1.81 load_cores=1.42 verified=yes
+RESULT system=somedb accounts=1000000 scenario=spread connections=1000 rate=0 ops_s=122014 p50_us=7534 p99_us=19255 p999_us=28301 max_us=30546 cpu_us=15.65 server_cores=1.91 load_cores=1.48 verified=yes
+RESULT system=somedb accounts=1000000 scenario=mixed connections=256 rate=0 ops_s=130380 p50_us=1638 p99_us=6964 p999_us=10819 max_us=23252 cpu_us=15.26 server_cores=1.99 load_cores=1.65 verified=yes
+RESULT system=somedb accounts=1000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=346 p99_us=1363 p999_us=4089 max_us=5759 cpu_us=56.60 server_cores=0.57 load_cores=2.00 verified=yes
+RESULT system=somedb accounts=1000000 scenario=fee connections=256 rate=0 ops_s=106225 p50_us=2216 p99_us=6038 p999_us=10166 max_us=24894 cpu_us=17.57 server_cores=1.87 load_cores=1.47 verified=yes
+RESULT system=somedb accounts=1000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=352 p99_us=1953 p999_us=8483 max_us=11997 cpu_us=80.60 server_cores=0.81 load_cores=2.00 verified=yes
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 1000000 accounts in 4 s
+RESULT system=tigerbeetle accounts=1000000 scenario=read connections=64 rate=0 ops_s=49746 p50_us=1221 p99_us=2199 p999_us=3959 max_us=5664 cpu_us=27.14 server_cores=1.35 load_cores=0.73 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=spread connections=256 rate=0 ops_s=24472 p50_us=9125 p99_us=24198 p999_us=29704 max_us=31673 cpu_us=48.95 server_cores=1.20 load_cores=0.41 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=spread connections=1000 rate=0 ops_s=29524 p50_us=28934 p99_us=85525 p999_us=92257 max_us=99698 cpu_us=47.83 server_cores=1.41 load_cores=0.50 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=mixed connections=256 rate=0 ops_s=58913 p50_us=3609 p99_us=13839 p999_us=30906 max_us=42204 cpu_us=24.27 server_cores=1.43 load_cores=0.82 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=2912 p99_us=29068 p999_us=33848 max_us=36960 cpu_us=88.60 server_cores=0.89 load_cores=2.00 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=fee connections=256 rate=0 ops_s=27906 p50_us=8017 p99_us=29461 p999_us=38165 max_us=56789 cpu_us=42.72 server_cores=1.19 load_cores=0.53 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=5234 p99_us=56656 p999_us=73851 max_us=76213 cpu_us=92.20 server_cores=0.92 load_cores=2.00 verified=yes
+# postgres 18.7 (Debian 18.7-1.pgdg13+5) fsync=on synchronous_commit=on wal_sync_method=fdatasync
+# postgres-batch: 1000000 accounts in 2 s
+RESULT system=postgres-batch accounts=1000000 scenario=read connections=64 rate=0 ops_s=55772 p50_us=1095 p99_us=2298 p999_us=2911 max_us=4640 cpu_us=34.07 server_cores=1.90 load_cores=0.78 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=spread connections=256 rate=0 ops_s=50533 p50_us=4868 p99_us=9089 p999_us=39516 max_us=41995 cpu_us=33.29 server_cores=1.68 load_cores=0.76 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=spread connections=1000 rate=0 ops_s=52919 p50_us=17764 p99_us=57770 p999_us=70997 max_us=78037 cpu_us=34.51 server_cores=1.83 load_cores=0.87 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=mixed connections=256 rate=0 ops_s=50027 p50_us=4731 p99_us=11883 p999_us=21610 max_us=57879 cpu_us=38.90 server_cores=1.95 load_cores=0.72 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=1328 p99_us=9450 p999_us=21239 max_us=28743 cpu_us=145.60 server_cores=1.46 load_cores=2.00 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=fee connections=256 rate=0 ops_s=50526 p50_us=4753 p99_us=9352 p999_us=40388 max_us=52229 cpu_us=33.17 server_cores=1.68 load_cores=0.73 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=1300 p99_us=5577 p999_us=22748 max_us=26872 cpu_us=134.00 server_cores=1.34 load_cores=2.00 verified=yes
+# redis 8.12.0 appendonly=yes appendfsync=always io-threads=1
+# redis: 1000000 accounts in 1 s
+RESULT system=redis accounts=1000000 scenario=read connections=64 rate=0 ops_s=67022 p50_us=898 p99_us=2035 p999_us=3115 max_us=13587 cpu_us=24.92 server_cores=1.67 load_cores=0.83 verified=yes
+RESULT system=redis accounts=1000000 scenario=spread connections=256 rate=0 ops_s=49990 p50_us=4910 p99_us=9207 p999_us=11054 max_us=14130 cpu_us=30.77 server_cores=1.54 load_cores=0.77 verified=yes
+RESULT system=redis accounts=1000000 scenario=spread connections=1000 rate=0 ops_s=61373 p50_us=16038 p99_us=26353 p999_us=31400 max_us=38331 cpu_us=29.04 server_cores=1.78 load_cores=0.92 verified=yes
+RESULT system=redis accounts=1000000 scenario=mixed connections=256 rate=0 ops_s=70505 p50_us=3464 p99_us=6932 p999_us=8466 max_us=12536 cpu_us=23.26 server_cores=1.64 load_cores=1.05 verified=yes
+RESULT system=redis accounts=1000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=1040 p99_us=2132 p999_us=4334 max_us=7200 cpu_us=71.80 server_cores=0.72 load_cores=2.00 verified=yes
+RESULT system=redis accounts=1000000 scenario=fee connections=256 rate=0 ops_s=52981 p50_us=4672 p99_us=8363 p999_us=12891 max_us=22178 cpu_us=29.10 server_cores=1.54 load_cores=0.74 verified=yes
+RESULT system=redis accounts=1000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=1179 p99_us=3174 p999_us=5286 max_us=8085 cpu_us=74.20 server_cores=0.74 load_cores=2.00 verified=yes
+# repetition 2, load before: 3.82 3.99 3.61
+# somedb: 1000000 accounts in 11 s
+RESULT system=somedb accounts=1000000 scenario=read connections=64 rate=0 ops_s=156390 p50_us=399 p99_us=581 p999_us=852 max_us=2113 cpu_us=12.79 server_cores=2.00 load_cores=1.82 verified=yes
+RESULT system=somedb accounts=1000000 scenario=spread connections=256 rate=0 ops_s=107613 p50_us=2196 p99_us=6145 p999_us=9171 max_us=21503 cpu_us=16.89 server_cores=1.82 load_cores=1.48 verified=yes
+RESULT system=somedb accounts=1000000 scenario=spread connections=1000 rate=0 ops_s=105297 p50_us=8844 p99_us=18703 p999_us=24307 max_us=25887 cpu_us=17.76 server_cores=1.87 load_cores=1.51 verified=yes
+RESULT system=somedb accounts=1000000 scenario=mixed connections=256 rate=0 ops_s=131541 p50_us=1625 p99_us=6959 p999_us=11416 max_us=20932 cpu_us=15.19 server_cores=2.00 load_cores=1.71 verified=yes
+RESULT system=somedb accounts=1000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=390 p99_us=1613 p999_us=5288 max_us=7883 cpu_us=64.80 server_cores=0.65 load_cores=2.00 verified=yes
+RESULT system=somedb accounts=1000000 scenario=fee connections=256 rate=0 ops_s=108344 p50_us=2179 p99_us=5884 p999_us=9012 max_us=24022 cpu_us=16.65 server_cores=1.80 load_cores=1.42 verified=yes
+RESULT system=somedb accounts=1000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=436 p99_us=1738 p999_us=7140 max_us=10825 cpu_us=62.80 server_cores=0.63 load_cores=2.00 verified=yes
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 1000000 accounts in 4 s
+RESULT system=tigerbeetle accounts=1000000 scenario=read connections=64 rate=0 ops_s=46095 p50_us=1325 p99_us=2425 p999_us=4862 max_us=6194 cpu_us=28.55 server_cores=1.32 load_cores=0.71 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=spread connections=256 rate=0 ops_s=24008 p50_us=9368 p99_us=24626 p999_us=28852 max_us=31622 cpu_us=50.23 server_cores=1.21 load_cores=0.47 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=spread connections=1000 rate=0 ops_s=28823 p50_us=30178 p99_us=93010 p999_us=96975 max_us=100366 cpu_us=49.06 server_cores=1.41 load_cores=0.52 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=mixed connections=256 rate=0 ops_s=59594 p50_us=3601 p99_us=12249 p999_us=26997 max_us=36424 cpu_us=24.26 server_cores=1.45 load_cores=0.85 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=3237 p99_us=29715 p999_us=34101 max_us=36007 cpu_us=94.40 server_cores=0.94 load_cores=2.00 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=fee connections=256 rate=0 ops_s=31489 p50_us=6722 p99_us=28566 p999_us=44397 max_us=53597 cpu_us=37.98 server_cores=1.20 load_cores=0.50 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=6682 p99_us=62904 p999_us=76532 max_us=79006 cpu_us=133.00 server_cores=1.33 load_cores=1.99 verified=yes
+# postgres 18.7 (Debian 18.7-1.pgdg13+5) fsync=on synchronous_commit=on wal_sync_method=fdatasync
+# postgres-batch: 1000000 accounts in 2 s
+RESULT system=postgres-batch accounts=1000000 scenario=read connections=64 rate=0 ops_s=49282 p50_us=1230 p99_us=2719 p999_us=4114 max_us=14395 cpu_us=38.31 server_cores=1.89 load_cores=0.74 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=spread connections=256 rate=0 ops_s=49808 p50_us=4952 p99_us=8723 p999_us=37665 max_us=41749 cpu_us=34.77 server_cores=1.73 load_cores=0.78 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=spread connections=1000 rate=0 ops_s=53954 p50_us=17587 p99_us=53919 p999_us=62643 max_us=66017 cpu_us=33.18 server_cores=1.79 load_cores=0.87 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=mixed connections=256 rate=0 ops_s=57063 p50_us=4204 p99_us=9984 p999_us=15401 max_us=55362 cpu_us=34.17 server_cores=1.95 load_cores=0.73 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=1033 p99_us=2297 p999_us=28532 max_us=33919 cpu_us=128.00 server_cores=1.28 load_cores=2.00 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=fee connections=256 rate=0 ops_s=48956 p50_us=4882 p99_us=10021 p999_us=45696 max_us=52212 cpu_us=34.07 server_cores=1.67 load_cores=0.72 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=1201 p99_us=2501 p999_us=14563 max_us=19067 cpu_us=135.00 server_cores=1.35 load_cores=2.00 verified=yes
+# redis 8.12.0 appendonly=yes appendfsync=always io-threads=1
+# redis: 1000000 accounts in 1 s
+RESULT system=redis accounts=1000000 scenario=read connections=64 rate=0 ops_s=66324 p50_us=914 p99_us=2019 p999_us=2496 max_us=7464 cpu_us=25.84 server_cores=1.71 load_cores=0.89 verified=yes
+RESULT system=redis accounts=1000000 scenario=spread connections=256 rate=0 ops_s=50285 p50_us=4974 p99_us=8658 p999_us=10409 max_us=12393 cpu_us=31.74 server_cores=1.60 load_cores=0.75 verified=yes
+RESULT system=redis accounts=1000000 scenario=spread connections=1000 rate=0 ops_s=61566 p50_us=16000 p99_us=25719 p999_us=31176 max_us=36617 cpu_us=29.24 server_cores=1.80 load_cores=0.91 verified=yes
+RESULT system=redis accounts=1000000 scenario=mixed connections=256 rate=0 ops_s=76822 p50_us=3212 p99_us=5950 p999_us=7216 max_us=9207 cpu_us=22.34 server_cores=1.72 load_cores=1.14 verified=yes
+RESULT system=redis accounts=1000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=1146 p99_us=3082 p999_us=5623 max_us=7014 cpu_us=100.80 server_cores=1.01 load_cores=2.00 verified=yes
+RESULT system=redis accounts=1000000 scenario=fee connections=256 rate=0 ops_s=54655 p50_us=4554 p99_us=8064 p999_us=10075 max_us=16890 cpu_us=29.49 server_cores=1.61 load_cores=0.82 verified=yes
+RESULT system=redis accounts=1000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=1071 p99_us=2615 p999_us=4469 max_us=6067 cpu_us=71.80 server_cores=0.72 load_cores=2.00 verified=yes
+# repetition 3, load before: 5.41 4.39 3.85
+# somedb: 1000000 accounts in 11 s
+RESULT system=somedb accounts=1000000 scenario=read connections=64 rate=0 ops_s=158401 p50_us=399 p99_us=575 p999_us=928 max_us=5931 cpu_us=12.60 server_cores=2.00 load_cores=1.87 verified=yes
+RESULT system=somedb accounts=1000000 scenario=spread connections=256 rate=0 ops_s=115626 p50_us=2007 p99_us=6277 p999_us=11524 max_us=24954 cpu_us=15.58 server_cores=1.80 load_cores=1.43 verified=yes
+RESULT system=somedb accounts=1000000 scenario=spread connections=1000 rate=0 ops_s=119075 p50_us=7329 p99_us=19802 p999_us=27791 max_us=33554 cpu_us=15.72 server_cores=1.87 load_cores=1.47 verified=yes
+RESULT system=somedb accounts=1000000 scenario=mixed connections=256 rate=0 ops_s=143597 p50_us=1560 p99_us=5757 p999_us=8087 max_us=12929 cpu_us=13.87 server_cores=1.99 load_cores=1.80 verified=yes
+RESULT system=somedb accounts=1000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=350 p99_us=1197 p999_us=8433 max_us=13186 cpu_us=51.20 server_cores=0.51 load_cores=2.00 verified=yes
+RESULT system=somedb accounts=1000000 scenario=fee connections=256 rate=0 ops_s=107300 p50_us=2190 p99_us=6061 p999_us=9778 max_us=27614 cpu_us=17.17 server_cores=1.84 load_cores=1.42 verified=yes
+RESULT system=somedb accounts=1000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=359 p99_us=852 p999_us=2367 max_us=3707 cpu_us=71.40 server_cores=0.71 load_cores=1.99 verified=yes
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 1000000 accounts in 4 s
+RESULT system=tigerbeetle accounts=1000000 scenario=read connections=64 rate=0 ops_s=44179 p50_us=1374 p99_us=2633 p999_us=5147 max_us=6402 cpu_us=29.20 server_cores=1.29 load_cores=0.69 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=spread connections=256 rate=0 ops_s=23258 p50_us=9567 p99_us=27401 p999_us=32799 max_us=34075 cpu_us=49.96 server_cores=1.16 load_cores=0.45 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=spread connections=1000 rate=0 ops_s=30595 p50_us=28388 p99_us=82268 p999_us=90919 max_us=94384 cpu_us=44.91 server_cores=1.37 load_cores=0.52 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=mixed connections=256 rate=0 ops_s=57154 p50_us=3775 p99_us=12181 p999_us=26241 max_us=33752 cpu_us=26.17 server_cores=1.50 load_cores=0.82 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=3655 p99_us=29416 p999_us=36179 max_us=38249 cpu_us=149.20 server_cores=1.49 load_cores=2.00 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=fee connections=256 rate=0 ops_s=30297 p50_us=7067 p99_us=28091 p999_us=49409 max_us=55702 cpu_us=39.41 server_cores=1.19 load_cores=0.52 verified=yes
+RESULT system=tigerbeetle accounts=1000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=4989 p99_us=47854 p999_us=54246 max_us=69831 cpu_us=118.80 server_cores=1.19 load_cores=2.00 verified=yes
+# postgres 18.7 (Debian 18.7-1.pgdg13+5) fsync=on synchronous_commit=on wal_sync_method=fdatasync
+# postgres-batch: 1000000 accounts in 2 s
+RESULT system=postgres-batch accounts=1000000 scenario=read connections=64 rate=0 ops_s=48281 p50_us=1257 p99_us=2822 p999_us=3954 max_us=6311 cpu_us=38.90 server_cores=1.88 load_cores=0.66 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=spread connections=256 rate=0 ops_s=50474 p50_us=4908 p99_us=9039 p999_us=20625 max_us=22505 cpu_us=33.17 server_cores=1.67 load_cores=0.76 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=spread connections=1000 rate=0 ops_s=55923 p50_us=16990 p99_us=50402 p999_us=59626 max_us=67448 cpu_us=31.90 server_cores=1.78 load_cores=0.87 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=mixed connections=256 rate=0 ops_s=56967 p50_us=4232 p99_us=10002 p999_us=13970 max_us=33748 cpu_us=34.34 server_cores=1.96 load_cores=0.77 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=1115 p99_us=3429 p999_us=39347 max_us=45546 cpu_us=144.00 server_cores=1.44 load_cores=2.00 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=fee connections=256 rate=0 ops_s=49901 p50_us=4802 p99_us=9342 p999_us=40496 max_us=43183 cpu_us=33.15 server_cores=1.65 load_cores=0.74 verified=yes
+RESULT system=postgres-batch accounts=1000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=1274 p99_us=4525 p999_us=19611 max_us=24078 cpu_us=125.20 server_cores=1.25 load_cores=2.00 verified=yes
+# redis 8.12.0 appendonly=yes appendfsync=always io-threads=1
+# redis: 1000000 accounts in 1 s
+RESULT system=redis accounts=1000000 scenario=read connections=64 rate=0 ops_s=65198 p50_us=926 p99_us=2071 p999_us=2828 max_us=5247 cpu_us=26.11 server_cores=1.70 load_cores=0.88 verified=yes
+RESULT system=redis accounts=1000000 scenario=spread connections=256 rate=0 ops_s=48015 p50_us=5180 p99_us=9279 p999_us=15374 max_us=19649 cpu_us=32.61 server_cores=1.57 load_cores=0.79 verified=yes
+RESULT system=redis accounts=1000000 scenario=spread connections=1000 rate=0 ops_s=58638 p50_us=16839 p99_us=26351 p999_us=30147 max_us=35077 cpu_us=30.56 server_cores=1.79 load_cores=0.94 verified=yes
+RESULT system=redis accounts=1000000 scenario=mixed connections=256 rate=0 ops_s=76990 p50_us=3177 p99_us=6322 p999_us=7575 max_us=10353 cpu_us=21.69 server_cores=1.67 load_cores=1.05 verified=yes
+RESULT system=redis accounts=1000000 scenario=spread connections=256 rate=10000 ops_s=10000 p50_us=991 p99_us=2178 p999_us=4443 max_us=8569 cpu_us=69.20 server_cores=0.69 load_cores=2.00 verified=yes
+RESULT system=redis accounts=1000000 scenario=fee connections=256 rate=0 ops_s=50074 p50_us=4962 p99_us=8949 p999_us=11091 max_us=15528 cpu_us=31.63 server_cores=1.58 load_cores=0.80 verified=yes
+RESULT system=redis accounts=1000000 scenario=fee connections=256 rate=10000 ops_s=10000 p50_us=1026 p99_us=2084 p999_us=4187 max_us=7034 cpu_us=71.00 server_cores=0.71 load_cores=2.00 verified=yes

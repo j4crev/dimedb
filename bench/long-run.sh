@@ -4,7 +4,8 @@
 #
 #   bench/long-run.sh [log MiB] [seconds]
 #
-# RETRY_WINDOW_S is how long request IDs are kept (600; 0 for ever).
+# RETRY_WINDOW_S is how long request IDs are kept (600; 0 for ever), and ACCOUNTS
+# how many accounts every snapshot has to hold (10000). One of them is debited.
 # Writes RESULT lines and one SAMPLE line a second to OUT (or standard output).
 # The server has CPUs 0 and 1, the load generator CPUs 2 and 3.
 set -euo pipefail
@@ -16,7 +17,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${OUT:-/dev/stdout}
 DATA="$ROOT/data/long-$$"
 ADDRESS=127.0.0.1:18080
-ACCOUNTS=10000
+ACCOUNTS=${ACCOUNTS:-10000}
 SERVER=
 SAMPLER=
 
@@ -39,7 +40,8 @@ start() {
     taskset -c 0,1 "$BIN/somedb-server" "$DATA" --listen "$ADDRESS" --workers 2 \
         --log-mb "$LOG_MB" --retry-window "$RETRY_WINDOW_S" 2>>"$ROOT/data/long-$$.err" &
     SERVER=$!
-    for _ in $(seq 3000); do
+    # Millions of accounts take a while to open.
+    for _ in $(seq 15000); do
         curl -sf -o /dev/null "http://$ADDRESS/health" && return
         sleep 0.02
     done
@@ -49,13 +51,13 @@ start() {
 
 # One line a second: the files there, and the server's memory.
 sample() {
-    exec python3 -I - "$DATA" "$1" "$LOG_MB" "$RETRY_WINDOW_S" "$ADDRESS" <<'EOF'
+    exec python3 -I - "$DATA" "$1" "$LOG_MB" "$RETRY_WINDOW_S" "$ADDRESS" "$ACCOUNTS" <<'EOF'
 import json, os, sys, time, urllib.request
 
-data, pid, log_mb, window, address = sys.argv[1:]
+data, pid, log_mb, window, address, accounts = sys.argv[1:]
 begin = time.monotonic()
 while True:
-    sizes, logs, snapshot = 0, 0, 0
+    sizes, logs, snapshot, snapshotted = 0, 0, 0, 0
     for entry in os.scandir(data):
         try:
             size = entry.stat().st_size
@@ -65,6 +67,7 @@ while True:
         logs += entry.name.startswith("log-")
         if entry.name.startswith("snapshot-"):
             snapshot = max(snapshot, size)
+            snapshotted = max(snapshotted, int(entry.name[9:], 16))
     newest = max((int(n[4:], 16) for n in os.listdir(data) if n.startswith("log-")), default=0)
     with open(f"/proc/{pid}/status") as status:
         rss = next(int(line.split()[1]) for line in status if line.startswith("VmRSS"))
@@ -74,7 +77,8 @@ while True:
     print(
         f"SAMPLE log_mb={log_mb} window_s={window} t={time.monotonic() - begin:.0f}"
         f" debits={debits} generation={newest} logs={logs}"
-        f" snapshot_mb={snapshot >> 20} disk_mb={sizes >> 20} rss_mb={rss >> 10}",
+        f" snapshot_generation={snapshotted} snapshot_mb={snapshot >> 20}"
+        f" disk_mb={sizes >> 20} rss_mb={rss >> 10} accounts={accounts}",
         flush=True,
     )
     time.sleep(1)
@@ -89,7 +93,7 @@ sample "$SERVER" >>"$OUT" &
 SAMPLER=$!
 # Checks every reply, and that the balances add up afterwards.
 line=$(taskset -c 2,3 "$BIN/load" run "$ADDRESS" "$ACCOUNTS" hot 256 "$SECONDS_EACH" 0 0,1)
-echo "RESULT system=somedb log_mb=$LOG_MB window_s=$RETRY_WINDOW_S seconds=$SECONDS_EACH $line" >>"$OUT"
+echo "RESULT system=somedb accounts=$ACCOUNTS log_mb=$LOG_MB window_s=$RETRY_WINDOW_S seconds=$SECONDS_EACH $line" >>"$OUT"
 kill "$SAMPLER"
 wait "$SAMPLER" 2>/dev/null || true
 SAMPLER=
@@ -106,7 +110,7 @@ if [ "$before" != "$after" ]; then
     echo "after kill -9 the balance is $after, was $before" >&2
     exit 1
 fi
-echo "RESULT system=somedb scenario=reopen log_mb=$LOG_MB window_s=$RETRY_WINDOW_S logs_left=$left" \
+echo "RESULT system=somedb accounts=$ACCOUNTS scenario=reopen log_mb=$LOG_MB window_s=$RETRY_WINDOW_S logs_left=$left" \
     "open_ms=$(((end - begin) / 1000000)) balance_kept=yes" >>"$OUT"
 if grep -q stopping "$ROOT/data/long-$$.err"; then
     cat "$ROOT/data/long-$$.err" >&2
