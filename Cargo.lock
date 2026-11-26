@@ -229,6 +229,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "dimedb"
+version = "0.1.0"
+dependencies = [
+ "crc32c",
+ "tokio",
+]
+
+[[package]]
+name = "dimedb-axum-example"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "dimedb",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "uuid",
+]
+
+[[package]]
+name = "dimedb-http"
+version = "0.1.0"
+dependencies = [
+ "dimedb",
+ "httparse",
+ "mio",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "displaydoc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -880,11 +912,11 @@ dependencies = [
 name = "rivals"
 version = "0.0.0"
 dependencies = [
+ "dimedb",
+ "dimedb-http",
  "mio",
  "redis",
  "rusqlite",
- "somedb",
- "somedb-http",
  "tigerbeetle",
  "tokio",
  "tokio-postgres",
@@ -1057,38 +1089,6 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys",
-]
-
-[[package]]
-name = "somedb"
-version = "0.1.0"
-dependencies = [
- "crc32c",
- "tokio",
-]
-
-[[package]]
-name = "somedb-axum-example"
-version = "0.0.0"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "somedb",
- "tokio",
- "tower",
- "uuid",
-]
-
-[[package]]
-name = "somedb-http"
-version = "0.1.0"
-dependencies = [
- "httparse",
- "mio",
- "serde",
- "serde_json",
- "somedb",
 ]
 
 [[package]]

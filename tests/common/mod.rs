@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use somedb::disk::{Dir, Disk};
+use dimedb::disk::{Dir, Disk};
 
 pub const SECTOR: usize = 512;
 

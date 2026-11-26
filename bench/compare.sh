@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Runs somedb, SQLite, Postgres and Redis on the same disk, one at a time.
-# somedb and SQLite run inside the benchmark's own process.
+# Runs dimeDB, SQLite, Postgres and Redis on the same disk, one at a time.
+# dimeDB and SQLite run inside the benchmark's own process.
 #
 #   bench/compare.sh [repetitions] [seconds per measurement]
 #
-# SYSTEMS="somedb sqlite postgres redis" picks what runs; OUT=file picks where
+# SYSTEMS="dimedb sqlite postgres redis" picks what runs; OUT=file picks where
 # the raw results go.
 #
 # Needs cargo and Docker. Postgres and Redis run in throwaway containers with
@@ -16,16 +16,16 @@ SECONDS_EACH=${2:-5}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DATA="$ROOT/data"
 OUT=${OUT:-"$ROOT/bench/results/$(date +%F)-raw.txt"}
-SYSTEMS=${SYSTEMS:-"somedb sqlite postgres redis"}
-PG=somedb-bench-pg-$$
-REDIS=somedb-bench-redis-$$
+SYSTEMS=${SYSTEMS:-"dimedb sqlite postgres redis"}
+PG=dimedb-bench-pg-$$
+REDIS=dimedb-bench-redis-$$
 PG_IMAGE=postgres:18
 REDIS_IMAGE=redis:8
 START=1000000000000
 
 cleanup() {
     docker rm -f "$PG" "$REDIS" >/dev/null 2>&1 || true
-    rm -rf "$DATA/somedb-$$" "$DATA/sqlite-$$" "$DATA/flush-probe"
+    rm -rf "$DATA/dimedb-$$" "$DATA/sqlite-$$" "$DATA/flush-probe"
     if [ -d "$DATA" ]; then
         # The containers' files belong to other users.
         docker run --rm --network none -v "$DATA":/data busybox \
@@ -199,9 +199,9 @@ for rep in $(seq "$REPS"); do
     "$BENCH" flush "$DATA" | tee -a "$OUT"
     for system in $SYSTEMS; do
         case $system in
-        somedb)
-            "$BENCH" run "$DATA/somedb-$$" "$SECONDS_EACH" | tee -a "$OUT"
-            rmdir "$DATA/somedb-$$"
+        dimedb)
+            "$BENCH" run "$DATA/dimedb-$$" "$SECONDS_EACH" | tee -a "$OUT"
+            rmdir "$DATA/dimedb-$$"
             ;;
         sqlite)
             "$BIN/sqlite" run "$DATA/sqlite-$$" "$SECONDS_EACH" | tee -a "$OUT"

@@ -1,0 +1,70 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>dimeDB against other databases, 10 million accounts</title>
+<style>
+.w{font:13px var(--font-sans,system-ui,sans-serif);color:var(--foreground,#1f2328);max-width:728px}
+h3{font-size:13px;margin:18px 0 4px}
+h3:first-child{margin-top:0}
+.g{color:var(--muted-foreground,#57606a);margin:8px 0 2px}
+.r{display:grid;grid-template-columns:112px 1fr 96px;gap:8px;align-items:center;height:19px}
+.r i{display:block;height:11px;border-radius:3px}
+.r b{font-weight:400;text-align:right;font-variant-numeric:tabular-nums;font-size:12px}
+.a{background:var(--chart-1,#2563eb)}
+.b{background:var(--chart-2,#0d9488)}
+.c{background:var(--chart-3,#b45309)}
+.d{background:var(--chart-4,#be185d)}
+.e{background:var(--chart-5,#7c3aed)}
+.off{-webkit-mask:linear-gradient(90deg,#000 82%,transparent);mask:linear-gradient(90deg,#000 82%,transparent)}
+p{color:var(--muted-foreground,#57606a);font-size:12px;margin:14px 0 0}
+</style>
+<div class="w">
+<h3>Over HTTP: requests per second (higher is better)</h3>
+<div class="g">Reads, 64 connections</div>
+<div class="r"><span>dimeDB</span><span><i class="a" style="width:100.0%"></i></span><b>146,752</b></div>
+<div class="r"><span>TigerBeetle</span><span><i class="b" style="width:32.5%"></i></span><b>47,655</b></div>
+<div class="r"><span>Postgres, batched</span><span><i class="c" style="width:33.1%"></i></span><b>48,619</b></div>
+<div class="r"><span>Redis</span><span><i class="d" style="width:44.6%"></i></span><b>65,419</b></div>
+<div class="g">Debits, 256 connections</div>
+<div class="r"><span>dimeDB</span><span><i class="a" style="width:69.5%"></i></span><b>102,011</b></div>
+<div class="r"><span>TigerBeetle</span><span><i class="b" style="width:15.5%"></i></span><b>22,800</b></div>
+<div class="r"><span>Postgres, batched</span><span><i class="c" style="width:32.8%"></i></span><b>48,205</b></div>
+<div class="r"><span>Redis</span><span><i class="d" style="width:31.9%"></i></span><b>46,749</b></div>
+<div class="g">Debits, 1,000 connections</div>
+<div class="r"><span>dimeDB</span><span><i class="a" style="width:78.3%"></i></span><b>114,865</b></div>
+<div class="r"><span>TigerBeetle</span><span><i class="b" style="width:18.8%"></i></span><b>27,584</b></div>
+<div class="r"><span>Postgres, batched</span><span><i class="c" style="width:39.6%"></i></span><b>58,143</b></div>
+<div class="r"><span>Redis</span><span><i class="d" style="width:36.0%"></i></span><b>52,879</b></div>
+<div class="g">9 reads to 1 debit, 256 connections</div>
+<div class="r"><span>dimeDB</span><span><i class="a" style="width:91.9%"></i></span><b>134,827</b></div>
+<div class="r"><span>TigerBeetle</span><span><i class="b" style="width:36.5%"></i></span><b>53,499</b></div>
+<div class="r"><span>Postgres, batched</span><span><i class="c" style="width:32.6%"></i></span><b>47,831</b></div>
+<div class="r"><span>Redis</span><span><i class="d" style="width:45.5%"></i></span><b>66,806</b></div>
+<div class="g">Fees, 256 connections</div>
+<div class="r"><span>dimeDB</span><span><i class="a" style="width:69.9%"></i></span><b>102,547</b></div>
+<div class="r"><span>TigerBeetle</span><span><i class="b" style="width:18.2%"></i></span><b>26,750</b></div>
+<div class="r"><span>Postgres, batched</span><span><i class="c" style="width:31.2%"></i></span><b>45,786</b></div>
+<div class="r"><span>Redis</span><span><i class="d" style="width:35.6%"></i></span><b>52,316</b></div>
+<h3>Over HTTP: 99th percentile in ms at 10,000 requests per second (lower is better)</h3>
+<div class="g">Debits</div>
+<div class="r"><span>dimeDB</span><span><i class="a" style="width:27.5%"></i></span><b>1.1</b></div>
+<div class="r"><span>TigerBeetle</span><span><i class="b off" style="width:100.0%"></i></span><b>95 (off scale)</b></div>
+<div class="r"><span>Postgres, batched</span><span><i class="c" style="width:80.0%"></i></span><b>3.2</b></div>
+<div class="r"><span>Redis</span><span><i class="d" style="width:50.0%"></i></span><b>2.0</b></div>
+<div class="g">Fees</div>
+<div class="r"><span>dimeDB</span><span><i class="a" style="width:35.0%"></i></span><b>1.4</b></div>
+<div class="r"><span>TigerBeetle</span><span><i class="b off" style="width:100.0%"></i></span><b>119 (off scale)</b></div>
+<div class="r"><span>Postgres, batched</span><span><i class="c" style="width:72.5%"></i></span><b>2.9</b></div>
+<div class="r"><span>Redis</span><span><i class="d" style="width:67.5%"></i></span><b>2.7</b></div>
+<h3>No HTTP: debits per second (higher is better)</h3>
+<div class="g">1,000 outstanding</div>
+<div class="r"><span>dimeDB</span><span><i class="a" style="width:93.2%"></i></span><b>489,001</b></div>
+<div class="r"><span>TigerBeetle</span><span><i class="b" style="width:37.9%"></i></span><b>198,984</b></div>
+<div class="r"><span>SQLite, tuned</span><span><i class="e" style="width:8.8%"></i></span><b>45,972</b></div>
+<div class="g">10,000 outstanding</div>
+<div class="r"><span>dimeDB</span><span><i class="a" style="width:100.0%"></i></span><b>524,831</b></div>
+<div class="r"><span>TigerBeetle</span><span><i class="b" style="width:72.7%"></i></span><b>381,617</b></div>
+<div class="r"><span>SQLite, tuned</span><span><i class="e" style="width:9.1%"></i></span><b>47,600</b></div>
+<p><b>Synthetic comparison</b>: 10 million accounts, medians of 3 runs of 5 s on one machine (4 virtual CPUs), 2026-11-26. dimeDB is from its latest runs, after delta snapshots; the others are from runs a few hours earlier and were not run again or alternated with it.</p>
+<p>Redis ran with log rewriting and snapshots off. Over HTTP, TigerBeetle made two requests for each debit or fee, to answer with the balance. Without HTTP, dimeDB and SQLite are function calls, while TigerBeetle is a separate process reached over TCP and does not return balances here; Redis and Postgres were not measured that way at this size.</p>
+<p>Sources: 2026-11-26-deltas.md (dimeDB) and 2026-11-26-scale.md (the others).</p>
+</div>

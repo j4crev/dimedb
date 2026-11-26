@@ -26,8 +26,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
-use somedb::app::{App, Command, Reply, Seat};
-use somedb::{Engine, Lookup, LookupError, Lookups, Outcome, Sink, Submission};
+use dimedb::app::{App, Command, Reply, Seat};
+use dimedb::{Engine, Lookup, LookupError, Lookups, Outcome, Sink, Submission};
 
 use crate::http::{Later, Mailbox, Request, Response, Service, digits};
 
@@ -317,13 +317,13 @@ pub fn looked_up(found: Result<Lookup<Reply>, LookupError>) -> Response {
         Ok(Lookup::Forgotten) => Response::new(200, "{\"state\":\"unknown\"}"),
         Err(LookupError::Stopped) => Response::error(503, "stopped"),
         Err(LookupError::Files(e)) => {
-            eprintln!("somedb: a lookup failed: {e}");
+            eprintln!("dimedb: a lookup failed: {e}");
             Response::error(500, "lookup_failed")
         }
     }
 }
 
-/// The API on somedb itself.
+/// The API on dimeDB itself.
 pub struct Api {
     db: Engine<App>,
     lookups: Lookups<App>,
@@ -349,7 +349,7 @@ impl Api {
         let (lookups, searching) = (self.lookups.clone(), self.searching.clone());
         let (mailbox, token) = (later.mailbox(), later.token);
         let spawned = thread::Builder::new()
-            .name("somedb-lookup".into())
+            .name("dimedb-lookup".into())
             .spawn(move || {
                 let found = lookups.lookup(key);
                 searching.fetch_sub(1, Ordering::AcqRel);

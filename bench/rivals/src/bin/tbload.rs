@@ -8,7 +8,7 @@
 //!
 //! Each of `outstanding` tasks debits 1 from an account, again and again, a
 //! transfer at a time: from account 0 (`hot`) or from random ones (`spread`).
-//! With `balance` it then asks what the transfer left, which somedb's reply
+//! With `balance` it then asks what the transfer left, which dimeDB's reply
 //! says; `plain` leaves that out. The run fails unless the operator account
 //! ends up with exactly what was confirmed.
 
@@ -21,7 +21,7 @@ use tigerbeetle as tb;
 #[path = "../tiger.rs"]
 mod tiger;
 
-/// What a seeded account holds: the same as somedb's has.
+/// What a seeded account holds: the same as dimeDB's has.
 const START: u64 = 1_000_000_000_000;
 const WARMUP: Duration = Duration::from_secs(1);
 

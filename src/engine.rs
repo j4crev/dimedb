@@ -394,13 +394,13 @@ impl<P: Program> Engine<P> {
         let housekeeper = {
             let shared = shared.clone();
             thread::Builder::new()
-                .name("somedb-house".into())
+                .name("dimedb-house".into())
                 .spawn(move || house_loop(dir, shared, options))?
         };
         let flusher = {
             let shared = shared.clone();
             thread::Builder::new()
-                .name("somedb-flush".into())
+                .name("dimedb-flush".into())
                 .spawn(move || flush_loop(store, shared))?
         };
         Ok(Engine {
@@ -601,7 +601,7 @@ async fn lookup_async<P: Program>(
     let searcher = Searcher(found.clone());
     let shared = shared.clone();
     thread::Builder::new()
-        .name("somedb-lookup".into())
+        .name("dimedb-lookup".into())
         .spawn(move || {
             let answer = conclude(&shared, request_id, outcome);
             searcher.0.put(answer);
@@ -748,7 +748,7 @@ fn house_loop<P: Program, D: Dir>(dir: D, shared: Arc<Shared<P>>, options: Optio
         if let Err(e) = chores::<P, D>(&dir, &shared, options, generation, refresh) {
             // As after any failed flush, nothing more is accepted.
             shared.stopped.store(true, Ordering::Release);
-            eprintln!("somedb: stopping after an error making a snapshot or log: {e}");
+            eprintln!("dimedb: stopping after an error making a snapshot or log: {e}");
             return;
         }
     }
@@ -809,7 +809,7 @@ fn chores<P: Program, D: Dir>(
             front.writer.set_full(full);
             shared.full.store(full, Ordering::Relaxed);
             if full {
-                eprintln!("somedb: refusing new changes: {used} bytes of files, limit {limit}");
+                eprintln!("dimedb: refusing new changes: {used} bytes of files, limit {limit}");
             }
         }
     }
@@ -879,7 +879,7 @@ fn flush_loop<P: Program, D: Dir>(mut store: Store<D>, shared: Arc<Shared<P>>) {
             shared.stopped.store(true, Ordering::Release);
             if !reported {
                 reported = true;
-                eprintln!("somedb: stopping after a disk error: {e}");
+                eprintln!("dimedb: stopping after a disk error: {e}");
             }
         }
         shared

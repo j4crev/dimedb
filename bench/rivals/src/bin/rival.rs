@@ -1,4 +1,4 @@
-//! The same HTTP server and API as somedb-server, with the accounts kept in
+//! The same HTTP server and API as dimedb-server, with the accounts kept in
 //! Postgres, Redis or TigerBeetle instead. Seats are not implemented here.
 //!
 //! ```text
@@ -15,7 +15,7 @@
 //! which would take far longer for millions. Accounts made this way have no
 //! record of the request that made them.
 //!
-//! All of them give what somedb gives: a debit and the record of its
+//! All of them give what dimeDB gives: a debit and the record of its
 //! idempotency key are stored together, and a repeated key gets the first
 //! answer, or is refused if the command differs. One difference: TigerBeetle
 //! will not use the ID of a transfer it refused again, so a retry of a refused
@@ -26,12 +26,12 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use dimedb::app::{App, Command, PER_MILLION, Reply, fee};
+use dimedb::wire::hash128;
+use dimedb::{Outcome, Program};
+use dimedb_http::api::{Call, account, health, route, written};
+use dimedb_http::http::{Config, Later, Mailbox, Request, Response, Server, Service};
 use redis::aio::MultiplexedConnection;
-use somedb::app::{App, Command, PER_MILLION, Reply, fee};
-use somedb::wire::hash128;
-use somedb::{Outcome, Program};
-use somedb_http::api::{Call, account, health, route, written};
-use somedb_http::http::{Config, Later, Mailbox, Request, Response, Server, Service};
 use tiger::{LEDGER, MOVE, OPERATOR, tiger_id};
 use tigerbeetle as tb;
 use tokio::runtime::Runtime;
@@ -434,7 +434,7 @@ struct Debit {
 }
 
 /// Takes whatever arrived during the last transaction and puts it in the next,
-/// as somedb does with its log. Each account belongs to one batcher.
+/// as dimeDB does with its log. Each account belongs to one batcher.
 async fn batcher(client: Client, mut inbox: UnboundedReceiver<Debit>) {
     let mut batch = Vec::new();
     while inbox.recv_many(&mut batch, MAX_BATCH).await > 0 {

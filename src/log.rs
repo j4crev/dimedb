@@ -42,6 +42,7 @@ pub const MAX_BATCH: usize = 1 << 20;
 /// magic, log id, batch number, first seq, count, payload len, crc
 pub const FRAME_HEADER: usize = 4 + 8 + 8 + 8 + 4 + 4 + 4;
 
+// Spells the old name: it marks the format on disk, so it stays.
 const LOG_MAGIC: u64 = u64::from_le_bytes(*b"somedb02");
 const FRAME_MAGIC: u32 = u32::from_le_bytes(*b"btch");
 const CRC_AT: usize = FRAME_HEADER - 4;

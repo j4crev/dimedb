@@ -1,7 +1,7 @@
 //! The example application as one program: HTTP API and database.
 //!
 //! ```text
-//! somedb-server <dir> [--listen 127.0.0.1:8080] [--workers n] [--log-mb n]
+//! dimedb-server <dir> [--listen 127.0.0.1:8080] [--workers n] [--log-mb n]
 //!                     [--retry-window seconds] [--lookup-window seconds]
 //!                     [--disk-limit-mb n]
 //! ```
@@ -16,9 +16,9 @@ use std::path::Path;
 use std::process::exit;
 use std::sync::Arc;
 
-use somedb::{Engine, Options};
-use somedb_http::api::Api;
-use somedb_http::http::{Config, Server};
+use dimedb::{Engine, Options};
+use dimedb_http::api::Api;
+use dimedb_http::http::{Config, Server};
 
 const RETRY_WINDOW_S: u64 = 600;
 const LOOKUP_WINDOW_S: u64 = 3600;
@@ -62,20 +62,20 @@ fn main() {
     let db = Engine::open(Path::new(&dir), options).unwrap_or_else(|e| fail(&dir, e));
     let server = Server::start(listener, Arc::new(Api::new(db)), config)
         .unwrap_or_else(|e| fail(&listen, e));
-    eprintln!("somedb: {dir} on http://{}", server.address());
+    eprintln!("dimedb: {dir} on http://{}", server.address());
     // Runs until killed, which is safe: whatever was acknowledged is on disk.
     server.join();
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: somedb-server <dir> [--listen addr] [--workers n] [--log-mb n] \
+        "usage: dimedb-server <dir> [--listen addr] [--workers n] [--log-mb n] \
          [--retry-window seconds] [--lookup-window seconds] [--disk-limit-mb n]"
     );
     exit(2);
 }
 
 fn fail(what: &str, why: impl std::fmt::Display) -> ! {
-    eprintln!("somedb: {what}: {why}");
+    eprintln!("dimedb: {what}: {why}");
     exit(1);
 }

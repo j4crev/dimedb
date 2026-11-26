@@ -13,9 +13,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{FakeDir, Rng};
-use somedb::{Engine, Options};
-use somedb_http::api::Api;
-use somedb_http::http::{Config, MAX_BODY, Server};
+use dimedb::{Engine, Options};
+use dimedb_http::api::Api;
+use dimedb_http::http::{Config, MAX_BODY, Server};
 
 fn dir(name: &str) -> PathBuf {
     let dir =
@@ -594,7 +594,7 @@ fn a_disk_failure_is_reported_and_reads_go_on() {
     let mut c = Client::new(server.address());
     c.post("/accounts", 1, "{\"id\":1,\"balance\":10}");
     // Wait for the spare, so that the housekeeper is idle.
-    while !somedb::disk::Dir::list(&disk)
+    while !dimedb::disk::Dir::list(&disk)
         .unwrap()
         .contains(&"spare".to_string())
     {
@@ -653,7 +653,7 @@ struct Process(Child, SocketAddr);
 
 impl Process {
     fn start(dir: &Path) -> Process {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_somedb-server"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dimedb-server"))
             .arg(dir)
             // Small logs, so that kills land while snapshots are made.
             .args(["--listen", "127.0.0.1:0", "--log-mb", "1"])

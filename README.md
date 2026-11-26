@@ -1,4 +1,6 @@
-# somedb
+# dimeDB
+
+**D**urable **I**n-**M**emory **E**mbedded **D**ata**B**ase.
 
 An experiment: a database compiled together with its application, so that
 there is no query language, protocol or process boundary between them. This is
@@ -7,12 +9,31 @@ a prototype of that database as a library.
 
 | Folder | What it holds |
 |---|---|
-| [`src/`](src/lib.rs) | The database: the `somedb` library |
+| [`src/`](src/lib.rs) | The database: the `dimedb` library |
 | [`http/`](http/src/lib.rs) | An HTTP server for the example application, for demos and benchmarks |
 | [`examples/axum/`](examples/axum/src/main.rs) | The database inside an ordinary web application |
 | [`bench/`](bench) | Benchmarks; `bench/rivals/` does the same work on other databases |
 
+## When dimeDB fits, and when it doesn't
+
+Figures are from 10 million accounts on 4 virtual CPUs, in short runs
+([deltas](bench/results/2026-11-26-deltas.md)). Over HTTP, the server had 2 of
+the CPUs.
+
+| Shines when | Don't use it when |
+|---|---|
+| All the data fits in memory, with room for 2 to 3 copies (10 million accounts peaked at 3.8 GiB in the in-process benchmark) | The data is, or will grow, larger than memory |
+| One application process owns the data | Several application servers must share it, or you need replication or failover |
+| Many small writes are guarded by business rules (no overspending, holds that expire), each decided against the newest state | You need ad-hoc queries, SQL, reporting or analytics |
+| Clients retry, and a request ID must be applied at most once | The schema will change: there are no migrations or format conversions |
+| Many writes arrive at once and share flushes: about 500,000 debits a second in-process, 100,000 to 115,000 over HTTP | Losing a disk must not lose data: there is one copy. This is a prototype, so keep no real data in it |
+| Reads are frequent: about 147,000 a second over HTTP | The application must restart quickly with a lot of data: reopening took 8 to 14 s |
+| Delay matters at moderate load: 99th percentile 1.1 ms for debits at 10,000 requests a second over HTTP | Writes come one at a time, each waiting for the last: every one pays for a flush, about 4,000 a second here |
+| You want no database server to install, run or talk to | Other processes or languages need the data directly, or you need authentication or TLS built in |
+
 ## How it works
+
+![dimeDB's architecture](docs/architecture.svg)
 
 An application implements [`Program`](src/program.rs): `check` judges a command
 and says what to change, `apply` makes the change.
@@ -149,8 +170,8 @@ There is no conversion.
 ## Use it as a library
 
 ```rust
-use somedb::app::{App, Command};
-use somedb::{Engine, Options};
+use dimedb::app::{App, Command};
+use dimedb::{Engine, Options};
 
 let db: Engine<App> = Engine::open("data/demo".as_ref(), Options::default())?;
 db.call(1, Command::CreateAccount { account: 7, balance: 100 })?;
@@ -182,7 +203,7 @@ These work on any async runtime; the library depends on none.
   Nothing limits how many searches run at once.
 
 [`examples/axum`](examples/axum/src/main.rs) puts the database in an axum
-application: `cargo run --release -p somedb-axum-example`.
+application: `cargo run --release -p dimedb-axum-example`.
 
 ## Run the HTTP server
 
@@ -190,7 +211,7 @@ For demos and benchmarks. An application would use its own web framework and cal
 the library.
 
 ```sh
-cargo run --release -p somedb-http --bin somedb-server -- data/demo
+cargo run --release -p dimedb-http --bin dimedb-server -- data/demo
 curl -H "Idempotency-Key: $(uuidgen --time-v7)" -d '{"id":7,"balance":100}' localhost:8080/accounts
 curl -H "Idempotency-Key: $(uuidgen --time-v7)" -d '{"amount":30}' localhost:8080/accounts/7/debit
 curl -H "Idempotency-Key: $(uuidgen --time-v7)" -d '{"per_million":2500}' localhost:8080/accounts/7/fee
@@ -218,8 +239,8 @@ bodies, and anything two parsers could read differently.
 
 ```sh
 cargo test --release --workspace   # the benchmarks' SQLite needs a C compiler
-SOMEDB_SIM_RUNS=100000 cargo test --release --test sim   # a few minutes
-SOMEDB_SEED=123 cargo test --release --test sim crashes  # replay one run
+DIMEDB_SIM_RUNS=100000 cargo test --release --test sim   # a few minutes
+DIMEDB_SEED=123 cargo test --release --test sim crashes  # replay one run
 ```
 
 [`tests/sim.rs`](tests/sim.rs) drives the core and its files against a fake
@@ -265,7 +286,7 @@ crash explains any of these.
 ```sh
 bench/compare-http.sh     # over HTTP, with Postgres, Redis and TigerBeetle; needs Docker and 4 CPUs; about 40 minutes
 bench/compare.sh          # in-process, with SQLite, Postgres and Redis; needs Docker; about 20 minutes
-bench/compare-scale.sh    # in-process, millions of accounts: somedb, SQLite, TigerBeetle; about 30 minutes
+bench/compare-scale.sh    # in-process, millions of accounts: dimeDB, SQLite, TigerBeetle; about 30 minutes
 bench/long-run.sh         # a minute of debits, then kill -9 and reopen
 cargo run --release --bin bench -- recover data/recover   # opening, snapshots
 ```
@@ -274,7 +295,11 @@ cargo run --release --bin bench -- recover data/recover   # opening, snapshots
 `compare-scale.sh` takes a list in `ACCOUNTS_LIST`. At 10 million, TigerBeetle as
 set up here reserves 8 GiB of memory.
 
-Results: [snapshots of what changed](bench/results/2026-11-26-deltas.md),
+Results from before the rename on 2026-11-26 call it somedb.
+
+Results: [dimeDB against the others in one chart](bench/results/2026-11-26-dimedb-vs-rivals.html)
+(synthetic, from the next two),
+[snapshots of what changed](bench/results/2026-11-26-deltas.md),
 [millions of accounts](bench/results/2026-11-26-scale.md),
 [SQLite, TigerBeetle and fees](bench/results/2026-11-26-rivals.md),
 [ID files, lookups and a disk limit](bench/results/2026-11-26-idfiles.md),

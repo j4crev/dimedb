@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{FakeDir, Rng};
-use somedb::app::{App, Command, Reply};
-use somedb::core::{self, Faults, Limits, Opened};
-use somedb::log::{self, BLOCK, OpenError};
-use somedb::wire::Reader;
-use somedb::{Engine, Lookup, Options, Outcome, Program, SnapshotPolicy, Stopped, completions};
+use dimedb::app::{App, Command, Reply};
+use dimedb::core::{self, Faults, Limits, Opened};
+use dimedb::log::{self, BLOCK, OpenError};
+use dimedb::wire::Reader;
+use dimedb::{Engine, Lookup, Options, Outcome, Program, SnapshotPolicy, Stopped, completions};
 
 fn dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
@@ -778,7 +778,7 @@ fn a_disk_failure_stops_the_engine() {
     let db: Engine<App> = Engine::start(disk.clone(), small()).unwrap();
     db.call(1, CREATE).unwrap();
     // Wait for the spare, so that the housekeeper is idle.
-    while !somedb::disk::Dir::list(&disk)
+    while !dimedb::disk::Dir::list(&disk)
         .unwrap()
         .contains(&"spare".to_string())
     {
@@ -885,19 +885,19 @@ fn recovery_clears_a_partial_last_block() {
     )
     .unwrap();
 
-    let mut file = somedb::disk::Dir::open(&disk, FIRST_LOG).unwrap();
+    let mut file = dimedb::disk::Dir::open(&disk, FIRST_LOG).unwrap();
     let mut bytes = vec![0; CAPACITY as usize];
-    somedb::disk::Disk::read_at(&mut file, 0, &mut bytes).unwrap();
+    dimedb::disk::Disk::read_at(&mut file, 0, &mut bytes).unwrap();
     // Past the end of the file: most of a block, starting with an old frame.
     let old = bytes[BLOCK..2 * BLOCK].to_vec();
     bytes.extend_from_slice(&old[..7 * 512]);
     disk.plant(FIRST_LOG, &bytes);
     drop(open());
-    let mut file = somedb::disk::Dir::open(&disk, FIRST_LOG).unwrap();
-    let len = somedb::disk::Disk::len(&mut file).unwrap();
+    let mut file = dimedb::disk::Dir::open(&disk, FIRST_LOG).unwrap();
+    let len = dimedb::disk::Disk::len(&mut file).unwrap();
     assert!(len.is_multiple_of(BLOCK as u64));
     let mut tail = vec![0; (len - CAPACITY) as usize];
-    somedb::disk::Disk::read_at(&mut file, CAPACITY, &mut tail).unwrap();
+    dimedb::disk::Disk::read_at(&mut file, CAPACITY, &mut tail).unwrap();
     assert!(tail.iter().all(|&b| b == 0), "the old frame is still there");
 }
 
@@ -913,7 +913,7 @@ fn many_logs() -> Options {
 #[test]
 #[ignore]
 fn child_writer() {
-    let Ok(dir) = std::env::var("SOMEDB_CHILD_DIR") else {
+    let Ok(dir) = std::env::var("DIMEDB_CHILD_DIR") else {
         return;
     };
     let db: Engine<App> = Engine::open(Path::new(&dir), many_logs()).unwrap();
@@ -948,7 +948,7 @@ fn acknowledged_changes_survive_kill_9() {
         let dir = dir(&format!("kill-{round}"));
         let mut child = Process::new(std::env::current_exe().unwrap())
             .args(["child_writer", "--exact", "--ignored", "--nocapture"])
-            .env("SOMEDB_CHILD_DIR", &dir)
+            .env("DIMEDB_CHILD_DIR", &dir)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();

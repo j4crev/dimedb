@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use somedb::app::{App, Command, Reply, Seat};
-use somedb::{Engine, Limits, Options, Outcome, completions};
+use dimedb::app::{App, Command, Reply, Seat};
+use dimedb::{Engine, Limits, Options, Outcome, completions};
 
 const START: u64 = 1_000_000_000_000;
 const HOT: u64 = 1;
@@ -211,7 +211,7 @@ fn hot(dir: &Path, mode: &str, max_batch_ops: usize, outstanding: usize, seconds
     drop(db);
     fs::remove_dir_all(dir).unwrap();
     println!(
-        "RESULT system=somedb scenario=hot mode={mode} outstanding={outstanding} ops_s={} p50_us={} p99_us={} batch={:.1} verified=yes",
+        "RESULT system=dimedb scenario=hot mode={mode} outstanding={outstanding} ops_s={} p50_us={} p99_us={} batch={:.1} verified=yes",
         load.per_second, load.p50_us, load.p99_us, load.mean_batch
     );
 }
@@ -277,7 +277,7 @@ fn rush(dir: &Path, outstanding: usize) {
     drop(db);
     fs::remove_dir_all(dir).unwrap();
     println!(
-        "RESULT system=somedb scenario=rush outstanding={outstanding} total_ms={:.1} winners={winners} p50_us={} p99_us={} verified=yes",
+        "RESULT system=dimedb scenario=rush outstanding={outstanding} total_ms={:.1} winners={winners} p50_us={} p99_us={} verified=yes",
         total.as_secs_f64() * 1000.0,
         percentile(&latencies, 50),
         percentile(&latencies, 99)
@@ -329,7 +329,7 @@ fn reads(dir: &Path, seconds: u64) {
     });
     samples.sort_unstable();
     println!(
-        "RESULT system=somedb scenario=reads accounts={ACCOUNTS} read_p50_ns={} read_p99_block_ns={} writes_s={}",
+        "RESULT system=dimedb scenario=reads accounts={ACCOUNTS} read_p50_ns={} read_p99_block_ns={} writes_s={}",
         percentile(&samples, 50),
         percentile(&samples, 99),
         load.per_second
@@ -404,7 +404,7 @@ fn spread(dir: &Path, accounts: u64, seconds: u64) {
 
     let mut random = 0x9e3779b97f4a7c15u64;
     let mut confirmed = 0;
-    let loads: Vec<(usize, Load, somedb::engine::Stats)> = [1, 16, 256, 1000, 10_000]
+    let loads: Vec<(usize, Load, dimedb::engine::Stats)> = [1, 16, 256, 1000, 10_000]
         .into_iter()
         .map(|outstanding| {
             let load = debits(&db, outstanding, seconds, || {
@@ -445,7 +445,7 @@ fn spread(dir: &Path, accounts: u64, seconds: u64) {
     fs::remove_dir_all(dir).unwrap();
     for (outstanding, load, stats) in loads {
         println!(
-            "RESULT system=somedb scenario=spread accounts={accounts} mode=group outstanding={outstanding} ops_s={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} peak_rss_mb={rss} snapshot_ms={} snapshot_mb={} snapshots={} full_snapshots={} full_snapshot_ms={} snapshots_total_mb={snapshots_mb} verified=yes",
+            "RESULT system=dimedb scenario=spread accounts={accounts} mode=group outstanding={outstanding} ops_s={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} peak_rss_mb={rss} snapshot_ms={} snapshot_mb={} snapshots={} full_snapshots={} full_snapshot_ms={} snapshots_total_mb={snapshots_mb} verified=yes",
             load.per_second,
             load.p50_us,
             load.p99_us,
@@ -563,7 +563,7 @@ fn recover(dir: &Path) {
         }
         times.sort_unstable();
         println!(
-            "RESULT system=somedb scenario=recover mode={mode} open_ms={} disk_mb={} rotations={} inline_logs={} snapshots={} last_snapshot_ms={} last_snapshot_mb={} verified=yes",
+            "RESULT system=dimedb scenario=recover mode={mode} open_ms={} disk_mb={} rotations={} inline_logs={} snapshots={} last_snapshot_ms={} last_snapshot_mb={} verified=yes",
             times[1],
             bytes >> 20,
             stats.rotations,

@@ -1,4 +1,4 @@
-//! somedb: a small database that is compiled together with its application.
+//! dimeDB: a small database that is compiled together with its application.
 //!
 //! The application implements [`Program`]: `check` judges a command and says
 //! what to change, `apply` makes the change. One writer judges commands in
@@ -29,7 +29,7 @@
 //! There is one copy of the data. See the README for what that leaves open.
 //!
 //! This crate is the database alone. An HTTP server for the example
-//! application, used by the benchmarks, is in the `somedb-http` crate.
+//! application, used by the benchmarks, is in the `dimedb-http` crate.
 
 pub mod app;
 pub mod core;

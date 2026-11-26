@@ -1,18 +1,18 @@
 //! Seeded crash simulation of the core and its files against an independent
 //! record of what was accepted.
 //!
-//! `SOMEDB_SIM_RUNS=n` sets how many seeds to run, `SOMEDB_SEED=n` replays one.
+//! `DIMEDB_SIM_RUNS=n` sets how many seeds to run, `DIMEDB_SEED=n` replays one.
 
 mod common;
 
 use std::collections::{HashMap, VecDeque};
 
 use common::{FakeDir, Rng};
-use somedb::app::{App, Change, Command, Reply, SEATS_PER_BUYER, Seat, State};
-use somedb::core::{self, Batch, Faults, Limits, Opened, Publisher, Writer};
-use somedb::log::OpenError;
-use somedb::store::{self, Store, Times};
-use somedb::{Outcome, Program, SnapshotPolicy, Verdict, key_time};
+use dimedb::app::{App, Change, Command, Reply, SEATS_PER_BUYER, Seat, State};
+use dimedb::core::{self, Batch, Faults, Limits, Opened, Publisher, Writer};
+use dimedb::log::OpenError;
+use dimedb::store::{self, Store, Times};
+use dimedb::{Outcome, Program, SnapshotPolicy, Verdict, key_time};
 
 const SEATS: u64 = 12;
 const BUYERS: u64 = 3;
@@ -778,9 +778,9 @@ fn env(name: &str) -> Option<u64> {
 
 #[test]
 fn crashes_never_break_a_promise() {
-    let seeds = match env("SOMEDB_SEED") {
+    let seeds = match env("DIMEDB_SEED") {
         Some(seed) => seed..seed + 1,
-        None => 0..env("SOMEDB_SIM_RUNS").unwrap_or(1500),
+        None => 0..env("DIMEDB_SIM_RUNS").unwrap_or(1500),
     };
     let runs = seeds.end - seeds.start;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
@@ -794,7 +794,7 @@ fn crashes_never_break_a_promise() {
                         let (t, result) = run(seed, Faults::default());
                         totals.add(t);
                         if let Err(why) = result {
-                            panic!("{why}\nreplay with SOMEDB_SEED={seed}");
+                            panic!("{why}\nreplay with DIMEDB_SEED={seed}");
                         }
                     }
                     totals

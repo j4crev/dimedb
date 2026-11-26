@@ -1,8 +1,8 @@
-//! somedb inside an ordinary axum web application: the database is a value the
+//! dimeDB inside an ordinary axum web application: the database is a value the
 //! handlers share, not a server they connect to.
 //!
 //! ```text
-//! cargo run --release -p somedb-axum-example [data directory]
+//! cargo run --release -p dimedb-axum-example [data directory]
 //!
 //! POST /accounts               {"id": 7, "balance": 100}
 //! POST /accounts/{id}/debit    {"amount": 30}
@@ -23,15 +23,15 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use dimedb::app::{App, Command, Reply};
+use dimedb::{Engine, Lookup, LookupError, Options, Outcome};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use somedb::app::{App, Command, Reply};
-use somedb::{Engine, Lookup, LookupError, Options, Outcome};
 use uuid::Uuid;
 
 type Db = Arc<Engine<App>>;
 
-/// The `Idempotency-Key` header, which somedb takes as the request ID.
+/// The `Idempotency-Key` header, which dimeDB takes as the request ID.
 struct Key(u128);
 
 impl<S: Send + Sync> FromRequestParts<S> for Key {

@@ -37,7 +37,7 @@ BIN=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps |
     python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release
 
 start() {
-    taskset -c 0,1 "$BIN/somedb-server" "$DATA" --listen "$ADDRESS" --workers 2 \
+    taskset -c 0,1 "$BIN/dimedb-server" "$DATA" --listen "$ADDRESS" --workers 2 \
         --log-mb "$LOG_MB" --retry-window "$RETRY_WINDOW_S" 2>>"$ROOT/data/long-$$.err" &
     SERVER=$!
     # Millions of accounts take a while to open.
@@ -97,7 +97,7 @@ sample "$SERVER" >>"$OUT" &
 SAMPLER=$!
 # Checks every reply, and that the balances add up afterwards.
 line=$(taskset -c 2,3 "$BIN/load" run "$ADDRESS" "$ACCOUNTS" hot 256 "$SECONDS_EACH" 0 0,1)
-echo "RESULT system=somedb accounts=$ACCOUNTS log_mb=$LOG_MB window_s=$RETRY_WINDOW_S seconds=$SECONDS_EACH $line" >>"$OUT"
+echo "RESULT system=dimedb accounts=$ACCOUNTS log_mb=$LOG_MB window_s=$RETRY_WINDOW_S seconds=$SECONDS_EACH $line" >>"$OUT"
 kill "$SAMPLER"
 wait "$SAMPLER" 2>/dev/null || true
 SAMPLER=
@@ -114,7 +114,7 @@ if [ "$before" != "$after" ]; then
     echo "after kill -9 the balance is $after, was $before" >&2
     exit 1
 fi
-echo "RESULT system=somedb accounts=$ACCOUNTS scenario=reopen log_mb=$LOG_MB window_s=$RETRY_WINDOW_S logs_left=$left" \
+echo "RESULT system=dimedb accounts=$ACCOUNTS scenario=reopen log_mb=$LOG_MB window_s=$RETRY_WINDOW_S logs_left=$left" \
     "open_ms=$(((end - begin) / 1000000)) balance_kept=yes" >>"$OUT"
 if grep -q stopping "$ROOT/data/long-$$.err"; then
     cat "$ROOT/data/long-$$.err" >&2

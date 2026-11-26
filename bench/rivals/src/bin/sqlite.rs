@@ -1,4 +1,4 @@
-//! SQLite inside this process, doing what `bench run` has somedb do: debits
+//! SQLite inside this process, doing what `bench run` has dimeDB do: debits
 //! that are on disk before they are confirmed, each stored with its request ID,
 //! and a rush for seats.
 //!
@@ -7,7 +7,7 @@
 //! sqlite spread <dir> <accounts> [seconds per measurement]
 //! ```
 //!
-//! `spread` is what `bench spread` has somedb do: debits of random accounts
+//! `spread` is what `bench spread` has dimeDB do: debits of random accounts
 //! among many, grouped.
 //!
 //! `SQLITE_CACHE_MB` sets the page cache (SQLite's default is 2 MB), and
@@ -20,7 +20,7 @@
 //! - `each`: every debit is its own transaction, made by as many threads as
 //!   there are requests outstanding, each with its own connection.
 //! - `batch`: one thread puts whatever has queued, up to 1000 commands, in one
-//!   transaction, as somedb does with its log.
+//!   transaction, as dimeDB does with its log.
 //!
 //! Results are printed as `RESULT key=value ...` lines.
 
@@ -31,10 +31,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use dimedb::Program;
+use dimedb::app::{App, Command, SEATS_PER_BUYER};
+use dimedb::wire::hash128;
 use rusqlite::{Connection, OptionalExtension, params};
-use somedb::Program;
-use somedb::app::{App, Command, SEATS_PER_BUYER};
-use somedb::wire::hash128;
 
 const START: i64 = 1_000_000_000_000;
 const HOT: u64 = 1;
@@ -133,7 +133,7 @@ fn fresh(dir: &Path) -> rusqlite::Result<Connection> {
     fs::create_dir_all(dir).expect("create");
     let db = connect(dir)?;
     db.execute_batch(SCHEMA)?;
-    // Let the disk settle, as for somedb.
+    // Let the disk settle, as for dimeDB.
     thread::sleep(Duration::from_secs(1));
     Ok(db)
 }
@@ -461,7 +461,7 @@ fn rush(dir: &Path, outstanding: usize) -> rusqlite::Result<()> {
         let written = &written;
         let writer_db = &mut db;
         let writing = scope.spawn(move || writer(writer_db, inbox, outbox, written));
-        // The same seats in the same order as for somedb.
+        // The same seats in the same order as for dimeDB.
         let mut random = 0x2545f4914f6cdd1du64;
         let begin = Instant::now();
         let mut sent = Vec::with_capacity(BUYERS as usize);

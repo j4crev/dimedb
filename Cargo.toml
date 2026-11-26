@@ -2,7 +2,7 @@
 members = ["http", "bench/rivals", "examples/axum"]
 
 [package]
-name = "somedb"
+name = "dimedb"
 version = "0.1.0"
 edition = "2024"
 

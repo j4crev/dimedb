@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# The same HTTP API on somedb, Postgres, Redis and TigerBeetle, one at a time.
+# The same HTTP API on dimeDB, Postgres, Redis and TigerBeetle, one at a time.
 #
 #   bench/compare-http.sh [repetitions] [seconds per measurement]
 #
 # ACCOUNTS is how many accounts there are (10000). Above 10,000 the rivals are
-# filled directly (`rival seed`); somedb is always filled over HTTP.
-# SOMEDB_LOG_MB sets somedb's log size (64), and RETRY_WINDOW_S how long it
+# filled directly (`rival seed`); dimeDB is always filled over HTTP.
+# DIMEDB_LOG_MB sets dimeDB's log size (64), and RETRY_WINDOW_S how long it
 # keeps request IDs (600; 0 for ever).
-# SYSTEMS picks what runs ("somedb postgres postgres-batch redis tigerbeetle"),
+# SYSTEMS picks what runs ("dimedb postgres postgres-batch redis tigerbeetle"),
 # LOADS what is measured ("scenario:connections:rate ..."), OUT where raw
 # results go.
 # PG_CONNECTIONS, PG_BATCHERS, REDIS_CONNECTIONS and TB_CLIENTS tune the
@@ -15,7 +15,7 @@
 # none was best at every load. TB_CACHE_GRID is TigerBeetle's block cache (4GiB):
 # it reads its file without the operating system's cache, which Postgres uses.
 # TB_CACHE_ACCOUNTS is its cache of accounts (2GiB, room for 16 million): by
-# default it holds about a million, while somedb holds every account in memory.
+# default it holds about a million, while dimeDB holds every account in memory.
 # TigerBeetle calls that flag experimental; set it empty for the default.
 #
 # The server, and its database if that is another process, share CPUs 0 and 1
@@ -30,7 +30,7 @@ SECONDS_EACH=${2:-5}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DATA="$ROOT/data"
 OUT=${OUT:-"$ROOT/bench/results/$(date +%F)-http-raw.txt"}
-SYSTEMS=${SYSTEMS:-"somedb postgres postgres-batch redis tigerbeetle"}
+SYSTEMS=${SYSTEMS:-"dimedb postgres postgres-batch redis tigerbeetle"}
 LOADS=${LOADS:-"health:64:0 read:64:0 read:256:0 mixed:64:0 mixed:256:0
     spread:1:0 spread:64:0 spread:256:0 spread:1000:0 spread:256:10000
     hot:1:0 hot:64:0 hot:256:0 hot:1000:0 hot:256:1000 hot:256:10000
@@ -46,12 +46,12 @@ if [ -n "$TB_CACHE_ACCOUNTS" ]; then
     tb_flags+=(--experimental --cache-accounts="$TB_CACHE_ACCOUNTS")
 fi
 ACCOUNTS=${ACCOUNTS:-10000}
-# somedb's log size. A snapshot is made each time a log fills.
-SOMEDB_LOG_MB=${SOMEDB_LOG_MB:-64}
+# dimeDB's log size. A snapshot is made each time a log fills.
+DIMEDB_LOG_MB=${DIMEDB_LOG_MB:-64}
 RETRY_WINDOW_S=${RETRY_WINDOW_S:-600}
 ADDRESS=127.0.0.1:18080
-PG=somedb-bench-pg-$$
-REDIS=somedb-bench-redis-$$
+PG=dimedb-bench-pg-$$
+REDIS=dimedb-bench-redis-$$
 # Must be the version of the client in bench/rivals/Cargo.toml.
 TB_IMAGE=ghcr.io/tigerbeetle/tigerbeetle:0.17.9
 TB_ADDRESS=127.0.0.1:3010
@@ -96,7 +96,7 @@ BIN=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps |
     echo "# $(uname -sr), $(nproc) vCPUs, $(lscpu | sed -n 's/^Model name: *//p')"
     echo "# $(findmnt -no FSTYPE,OPTIONS -T "$DATA")"
     echo "# $(cargo --version)"
-    echo "# PG_CONNECTIONS=$PG_CONNECTIONS PG_BATCHERS=$PG_BATCHERS REDIS_CONNECTIONS=$REDIS_CONNECTIONS TB_CLIENTS=$TB_CLIENTS SOMEDB_LOG_MB=$SOMEDB_LOG_MB RETRY_WINDOW_S=$RETRY_WINDOW_S"
+    echo "# PG_CONNECTIONS=$PG_CONNECTIONS PG_BATCHERS=$PG_BATCHERS REDIS_CONNECTIONS=$REDIS_CONNECTIONS TB_CLIENTS=$TB_CLIENTS DIMEDB_LOG_MB=$DIMEDB_LOG_MB RETRY_WINDOW_S=$RETRY_WINDOW_S"
 } >"$OUT"
 
 start_postgres() {
@@ -173,11 +173,11 @@ measure() { # measure <system>
     mkdir -p "$DATA/http-$$" "$DATA/sock-$$"
     chmod 777 "$DATA/sock-$$"
     case $system in
-    somedb)
-        taskset -c 0,1 "$BIN/somedb-server" "$DATA/http-$$/db" \
-            --listen "$ADDRESS" --workers 2 --log-mb "$SOMEDB_LOG_MB" \
+    dimedb)
+        taskset -c 0,1 "$BIN/dimedb-server" "$DATA/http-$$/db" \
+            --listen "$ADDRESS" --workers 2 --log-mb "$DIMEDB_LOG_MB" \
             --retry-window "$RETRY_WINDOW_S" &
-        # Only somedb's keys expire.
+        # Only dimeDB's keys expire.
         window=$RETRY_WINDOW_S
         ;;
     postgres)
@@ -216,7 +216,7 @@ measure() { # measure <system>
     done
     python3 -I "$ROOT/bench/check-api.py" "$ADDRESS" $window
     local filling=$SECONDS
-    if [ "$system" = somedb ] || ((ACCOUNTS <= 10000)); then
+    if [ "$system" = dimedb ] || ((ACCOUNTS <= 10000)); then
         "$BIN/load" setup "$ADDRESS" "$ACCOUNTS"
     else
         "$BIN/rival" seed "$system" "$store" "$ACCOUNTS"
@@ -228,7 +228,7 @@ measure() { # measure <system>
     for load in $LOADS; do
         IFS=: read -r scenario connections rate <<<"$load"
         # Answered before any database is asked, so the same for all of them.
-        if [ "$scenario" = health ] && [ "$system" != somedb ]; then continue; fi
+        if [ "$scenario" = health ] && [ "$system" != dimedb ]; then continue; fi
         sleep 1
         line=$(taskset -c 2,3 "$BIN/load" run "$ADDRESS" "$ACCOUNTS" \
             "$scenario" "$connections" "$SECONDS_EACH" "$rate" 0,1)

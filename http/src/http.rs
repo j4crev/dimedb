@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mio::net::TcpStream;
 use mio::{Events, Interest, Poll, Token, Waker};
 
-use somedb::{Outcome, Sink};
+use dimedb::{Outcome, Sink};
 
 pub const MAX_HEAD: usize = 8 * 1024;
 pub const MAX_BODY: usize = 16 * 1024;
@@ -244,14 +244,14 @@ impl Server {
             };
             server.threads.push(
                 thread::Builder::new()
-                    .name(format!("somedb-http-{n}"))
+                    .name(format!("dimedb-http-{n}"))
                     .spawn(move || worker.run())?,
             );
         }
         let stop = server.stop.clone();
         server.threads.push(
             thread::Builder::new()
-                .name("somedb-accept".into())
+                .name("dimedb-accept".into())
                 .spawn(move || accept_loop(listener, mailboxes, open, stop, config))?,
         );
         Ok(server)

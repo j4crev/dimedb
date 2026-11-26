@@ -60,6 +60,8 @@ use crate::wire::{Reader, put_u32, put_u64, put_u128};
 /// The smallest log: a header, and one block to write batches in.
 pub const MIN_LOG: u64 = 2 * BLOCK as u64;
 
+// The magic numbers spell the old name, somedb. They mark the format on disk,
+// so renaming them would refuse every existing database.
 const SNAPSHOT_MAGIC: u64 = u64::from_le_bytes(*b"somesna4");
 /// Before request IDs could expire, before ID files, and before deltas.
 const OLD_SNAPSHOT_MAGICS: [[u8; 8]; 3] = [*b"somesnap", *b"somesna2", *b"somesna3"];
@@ -637,7 +639,7 @@ fn snapshot_header<D: Dir>(dir: &D, generation: u64) -> Result<(Head, u64), Open
     file.read_at(0, &mut bytes)?;
     if OLD_SNAPSHOT_MAGICS.iter().any(|m| bytes.starts_with(m)) {
         return Err(OpenError::Corrupt(
-            "it was made by an earlier version of somedb".into(),
+            "it was made by an earlier version of dimeDB".into(),
         ));
     }
     let (head, _) = Head::parse(&bytes, generation).ok_or_else(damaged)?;
@@ -893,7 +895,7 @@ pub(crate) fn open<P: Program, D: Dir>(
     let names = dir.list()?;
     if names.iter().any(|n| n == "log") {
         return Err(OpenError::Corrupt(
-            "it was made by an earlier version of somedb".into(),
+            "it was made by an earlier version of dimeDB".into(),
         ));
     }
     for name in names.iter().filter(|n| n.ends_with(".tmp")) {

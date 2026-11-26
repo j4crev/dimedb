@@ -1,4 +1,4 @@
 [env]
 # SQLite, which only the benchmark builds, flushes with `fsync` unless told the
-# system has `fdatasync`, which somedb and the other rivals use.
+# system has `fdatasync`, which dimeDB and the other rivals use.
 LIBSQLITE3_FLAGS = "-DHAVE_FDATASYNC=1"

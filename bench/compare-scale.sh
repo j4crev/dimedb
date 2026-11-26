@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# Debits of random accounts among millions: somedb and SQLite inside the
+# Debits of random accounts among millions: dimeDB and SQLite inside the
 # benchmark's own process, and TigerBeetle spoken to directly, with no HTTP.
 #
 #   bench/compare-scale.sh [repetitions] [seconds per measurement]
 #
 # ACCOUNTS_LIST says how many accounts ("1000000 10000000"), SYSTEMS what runs
-# ("somedb sqlite tigerbeetle") and OUT where the raw results go. REPS and
+# ("dimedb sqlite tigerbeetle") and OUT where the raw results go. REPS and
 # SECONDS_EACH may be set instead of the two arguments. Nothing is pinned to
 # CPUs: each has the whole machine while it is measured.
 #
 # TB_CACHE_GRID is TigerBeetle's block cache (4GiB). TB_CACHE_ACCOUNTS is its
 # cache of accounts (2GiB, room for 16 million): by default it holds about a
-# million, while somedb holds every account in memory. TigerBeetle calls that
+# million, while dimeDB holds every account in memory. TigerBeetle calls that
 # flag experimental; set it empty for the default.
 #
 # SQLITE_CACHE_MB is SQLite's page cache (2048; its default is 2 MB), and
 # SQLITE_CHECKPOINT_PAGES how long its write-ahead log grows between checkpoints
-# (16384 pages of 4 KiB, the 64 MiB of one somedb log). Set both empty for
+# (16384 pages of 4 KiB, the 64 MiB of one dimeDB log). Set both empty for
 # SQLite's defaults.
 #
 # TigerBeetle's own benchmark runs too, against a fresh server each time.
@@ -30,7 +30,7 @@ DATA="$ROOT/data"
 WORK="$DATA/scale-$$"
 OUT=${OUT:-"$ROOT/bench/results/$(date +%F)-scale-raw.txt"}
 ACCOUNTS_LIST=${ACCOUNTS_LIST:-"1000000 10000000"}
-SYSTEMS=${SYSTEMS:-"somedb sqlite tigerbeetle"}
+SYSTEMS=${SYSTEMS:-"dimedb sqlite tigerbeetle"}
 TB_CACHE_GRID=${TB_CACHE_GRID:-4GiB}
 TB_CACHE_ACCOUNTS=${TB_CACHE_ACCOUNTS-2GiB}
 tb_flags=(--cache-grid="$TB_CACHE_GRID")
@@ -111,8 +111,8 @@ finish_tigerbeetle() {
     stop_tigerbeetle
 }
 
-somedb() { # somedb <accounts>
-    "$BIN/bench" spread "$WORK/somedb" "$1" "$SECONDS_EACH" | tee -a "$OUT"
+dimedb() { # dimedb <accounts>
+    "$BIN/bench" spread "$WORK/dimedb" "$1" "$SECONDS_EACH" | tee -a "$OUT"
 }
 
 sqlite() { # sqlite <accounts>
