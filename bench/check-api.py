@@ -137,4 +137,38 @@ with ThreadPoolExecutor(32) as pool:
     got = list(pool.map(lambda k: ask("POST", busy + "/fee", rate(100_000), k), [key() for _ in range(200)]))
 expect(sorted(got), sorted(want))
 expect(ask("GET", busy), balance(left))
+
+# A transfer: one request takes from one account and gives to another.
+source, destination = ACCOUNT + 4, ACCOUNT + 5
+for account, opening in ((source, 1000), (destination, 0)):
+    new = f'{{"id":{account},"balance":{opening}}}'
+    expect(ask("POST", "/accounts", new, key()), (200, '{"ok":true}'))
+path = f"/accounts/{source}/transfer"
+
+
+def move(to, amount):
+    return f'{{"to":{to},"amount":{amount}}}'
+
+
+made = 200, '{"ok":true}'
+first = key()
+expect(ask("POST", path, move(destination, 10), first), made)
+expect(ask("POST", path, move(destination, 10), first), made)
+expect(ask("GET", f"/accounts/{source}"), balance(990))
+expect(ask("GET", f"/accounts/{destination}"), balance(10))
+expect(ask("POST", path, move(destination, 11), first), reused)
+short = 409, '{"error":"insufficient","balance":990}'
+expect(ask("POST", path, move(destination, 991), key()), short)
+nobody = 404, '{"error":"no_such_account"}'
+expect(ask("POST", path, move(ACCOUNT + 3, 1), key()), nobody)
+invalid = 422, '{"error":"invalid"}'
+expect(ask("POST", path, move(source, 1), key()), invalid)
+expect(ask("POST", path, move(destination, 0), key()), invalid)
+# More demand than funds, all at once: every unit moves exactly once.
+with ThreadPoolExecutor(32) as pool:
+    got = list(pool.map(lambda k: ask("POST", path, move(destination, 1), k), [key() for _ in range(1200)]))
+expect(sum(answer == made for answer in got), 990)
+expect(sum(status == 409 for status, _ in got), 210)
+expect(ask("GET", f"/accounts/{source}"), balance(0))
+expect(ask("GET", f"/accounts/{destination}"), balance(1000))
 print(f"{ADDRESS}: keeps its promises")

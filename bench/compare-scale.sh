@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Debits of random accounts among millions: dimeDB and SQLite inside the
+# Payments between distinct random accounts among millions: dimeDB and SQLite inside the
 # benchmark's own process, and TigerBeetle spoken to directly, with no HTTP.
 #
 #   bench/compare-scale.sh [repetitions] [seconds per measurement]
 #
 # ACCOUNTS_LIST says how many accounts ("1000000 10000000"), SYSTEMS what runs
-# ("dimedb sqlite tigerbeetle") and OUT where the raw results go. REPS and
+# ("dimedb sqlite tigerbeetle tigerbeetle-own") and OUT where the raw results go. REPS and
 # SECONDS_EACH may be set instead of the two arguments. Nothing is pinned to
 # CPUs: each has the whole machine while it is measured.
 #
@@ -19,8 +19,8 @@
 # (16384 pages of 4 KiB, the 64 MiB of one dimeDB log). Set both empty for
 # SQLite's defaults.
 #
-# TigerBeetle's own benchmark runs too, against a fresh server each time.
-# Needs cargo and Docker, which only supplies the TigerBeetle binary.
+# tigerbeetle-own is the separate vendor peak benchmark on a fresh server,
+# not a row of the application TPS comparison. Only TigerBeetle needs Docker.
 set -euo pipefail
 
 REPS=${1:-${REPS:-3}}
@@ -30,7 +30,7 @@ DATA="$ROOT/data"
 WORK="$DATA/scale-$$"
 OUT=${OUT:-"$ROOT/bench/results/$(date +%F)-scale-raw.txt"}
 ACCOUNTS_LIST=${ACCOUNTS_LIST:-"1000000 10000000"}
-SYSTEMS=${SYSTEMS:-"dimedb sqlite tigerbeetle"}
+SYSTEMS=${SYSTEMS:-"dimedb sqlite tigerbeetle tigerbeetle-own"}
 TB_CACHE_GRID=${TB_CACHE_GRID:-4GiB}
 TB_CACHE_ACCOUNTS=${TB_CACHE_ACCOUNTS-2GiB}
 tb_flags=(--cache-grid="$TB_CACHE_GRID")
@@ -65,23 +65,36 @@ export SQLITE_CHECKPOINT_PAGES=${SQLITE_CHECKPOINT_PAGES-16384}
 ulimit -n 65536
 mkdir -p "$WORK" "$(dirname "$OUT")"
 # From the root, where .cargo/config.toml says how to build SQLite.
-(cd "$ROOT" && cargo build --release --workspace)
+need_tb=false
+for system in $SYSTEMS; do
+    case "$system" in
+        dimedb) (cd "$ROOT" && cargo build --release -p dimedb --bin bench) ;;
+        sqlite) (cd "$ROOT" && cargo build --release -p rivals --bin sqlite) ;;
+        tigerbeetle) (cd "$ROOT" && cargo build --release -p rivals --bin tbload); need_tb=true ;;
+        tigerbeetle-own) need_tb=true ;;
+        *) echo "unknown system: $system" >&2; exit 2 ;;
+    esac
+done
 BIN=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps |
     python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release
 
-docker image inspect "$TB_IMAGE" >/dev/null 2>&1 || docker pull -q "$TB_IMAGE" >/dev/null
-copy=$(docker create "$TB_IMAGE")
-docker cp "$copy":/tigerbeetle "$WORK/tigerbeetle"
-docker rm "$copy" >/dev/null
-TB=$WORK/tigerbeetle
+if "$need_tb"; then
+    docker image inspect "$TB_IMAGE" >/dev/null 2>&1 || docker pull -q "$TB_IMAGE" >/dev/null
+    copy=$(docker create "$TB_IMAGE")
+    docker cp "$copy":/tigerbeetle "$WORK/tigerbeetle"
+    docker rm "$copy" >/dev/null
+    TB=$WORK/tigerbeetle
+fi
 
 {
     echo "# $(date -Is) reps=$REPS seconds=$SECONDS_EACH accounts=$ACCOUNTS_LIST, nothing pinned to CPUs"
     echo "# $(uname -sr), $(nproc) vCPUs, $(lscpu | sed -n 's/^Model name: *//p'), $(free -g | awk '/^Mem:/ {print $2}') GiB"
     echo "# $(findmnt -no FSTYPE,OPTIONS -T "$DATA")"
     echo "# $(cargo --version)"
-    echo "# $("$TB" version | head -1), one replica, grid cache $TB_CACHE_GRID, accounts cache ${TB_CACHE_ACCOUNTS:-default};" \
-        "net.core.rmem_max=$(cat /proc/sys/net/core/rmem_max) wmem_max=$(cat /proc/sys/net/core/wmem_max)"
+    if "$need_tb"; then
+        echo "# $("$TB" version | head -1), one replica, grid cache $TB_CACHE_GRID, accounts cache ${TB_CACHE_ACCOUNTS:-default};" \
+            "net.core.rmem_max=$(cat /proc/sys/net/core/rmem_max) wmem_max=$(cat /proc/sys/net/core/wmem_max)"
+    fi
     echo "# sqlite: cache MB ${SQLITE_CACHE_MB:-default}, checkpoint pages ${SQLITE_CHECKPOINT_PAGES:-default}"
 } >"$OUT"
 
@@ -112,7 +125,7 @@ finish_tigerbeetle() {
 }
 
 dimedb() { # dimedb <accounts>
-    "$BIN/bench" spread-debit "$WORK/dimedb" "$1" "$SECONDS_EACH" | tee -a "$OUT"
+    "$BIN/bench" spread "$WORK/dimedb" "$1" "$SECONDS_EACH" | tee -a "$OUT"
 }
 
 sqlite() { # sqlite <accounts>
@@ -120,7 +133,7 @@ sqlite() { # sqlite <accounts>
 }
 
 tigerbeetle() { # tigerbeetle <accounts>
-    local accounts=$1 mode outstanding began result
+    local accounts=$1 mode outstanding began
     start_tigerbeetle
     began=$SECONDS
     "$BIN/tbload" seed "$TB_ADDRESS" "$accounts"
@@ -134,13 +147,16 @@ tigerbeetle() { # tigerbeetle <accounts>
     done
     "$BIN/tbload" run "$TB_ADDRESS" "$accounts" hot 10000 "$SECONDS_EACH" plain | tee -a "$OUT"
     finish_tigerbeetle direct "$accounts"
+}
 
+tigerbeetle-own() { # vendor peak batching, not the tbload workload
+    local accounts=$1 result
     start_tigerbeetle
     result=$(cd "$WORK" && timeout 1800 "$TB" benchmark --addresses="$TB_ADDRESS" --account-count="$accounts" \
         --transfer-batch-count=8189 --transfer-count=2000000 --query-count=0 2>&1) ||
         { echo "$result" >&2; exit 1; }
     field() { sed -n "s/^$1 *= *\([0-9]*\).*/\1/p" <<<"$result"; }
-    echo "RESULT system=tigerbeetle-own scenario=spread accounts=$accounts batch=8189 ops_s=$(field 'load accepted')" \
+    echo "RESULT system=tigerbeetle-own scenario=vendor-peak accounts=$accounts batch=8189 vendor_accepted_s=$(field 'load accepted')" \
         "batch_p50_ms=$(field 'batch latency p50') batch_p99_ms=$(field 'batch latency p99')" | tee -a "$OUT"
     finish_tigerbeetle own "$accounts"
 }

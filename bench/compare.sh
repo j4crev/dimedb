@@ -7,14 +7,15 @@
 # SYSTEMS="dimedb sqlite postgres redis" picks what runs; OUT=file picks where
 # the raw results go.
 #
-# Needs cargo and Docker. Postgres and Redis run in throwaway containers with
-# no network; only the containers and data this script created are removed.
+# Needs cargo. Only the selected server backends need Docker; each runs in a
+# throwaway container with no network and a private directory on the same disk.
 set -euo pipefail
 
 REPS=${1:-3}
 SECONDS_EACH=${2:-5}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-DATA="$ROOT/data"
+mkdir -p "$ROOT/data"
+DATA=$(mktemp -d "$ROOT/data/compare-XXXXXXXX")
 OUT=${OUT:-"$ROOT/bench/results/$(date +%F)-raw.txt"}
 SYSTEMS=${SYSTEMS:-"dimedb sqlite postgres redis"}
 PG=dimedb-bench-pg-$$
@@ -24,25 +25,34 @@ REDIS_IMAGE=redis:8
 START=1000000000000
 
 cleanup() {
-    docker rm -f "$PG" "$REDIS" >/dev/null 2>&1 || true
-    rm -rf "$DATA/dimedb-$$" "$DATA/sqlite-$$" "$DATA/flush-probe"
-    if [ -d "$DATA" ]; then
-        # The containers' files belong to other users.
-        docker run --rm --network none -v "$DATA":/data busybox \
-            rm -rf "/data/pg-$$" "/data/redis-$$" >/dev/null 2>&1 || true
-    fi
+    clean_server "$PG" "$PG_IMAGE" pg
+    clean_server "$REDIS" "$REDIS_IMAGE" redis
+    rm -rf "$DATA"
+}
+
+clean_server() {
+    # No Docker invocation (not even cleanup) for an unselected system.
+    [[ -d $DATA/$3 ]] || return 0
+    docker rm -f "$1" >/dev/null 2>&1 || true
+    # Remove container-owned files using its own image, no extra dependency.
+    docker run --rm --network none --entrypoint rm -v "$DATA":/run-data "$2" -rf "/run-data/$3"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-mkdir -p "$DATA" "$(dirname "$OUT")"
-# From the root, where .cargo/config.toml says how to build SQLite.
-(cd "$ROOT" && cargo build --release --workspace)
+mkdir -p "$(dirname "$OUT")"
+(cd "$ROOT" && cargo build --release --bin bench)
+for system in $SYSTEMS; do
+    case $system in
+    dimedb) ;;
+    sqlite) (cd "$ROOT" && cargo build --release -p rivals --bin sqlite) ;;
+    postgres|redis) ;; # docker run pulls its selected image if missing
+    *) echo "unknown system: $system" >&2; exit 2 ;;
+    esac
+done
 BIN=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps |
     python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release
 BENCH=$BIN/bench
-docker pull -q "$PG_IMAGE" >/dev/null
-docker pull -q "$REDIS_IMAGE" >/dev/null
 
 emit() { echo "RESULT $*" | tee -a "$OUT"; }
 expect() { # expect <what> <got> <want>
@@ -63,7 +73,7 @@ expect() { # expect <what> <got> <want>
 
 psql_() { docker exec "$PG" psql -U postgres -X -q -t -A -v ON_ERROR_STOP=1 "$@"; }
 
-pg_reset() { psql_ -f /bench/schema.sql >/dev/null; psql_ -c checkpoint >/dev/null; }
+pg_reset() { psql_ -v start="$START" -f /bench/schema.sql >/dev/null; psql_ -c checkpoint >/dev/null; }
 
 # pg_bench <script> <clients> <pgbench args...>: prints "tps p50_us p99_us n"
 pg_bench() {
@@ -73,7 +83,7 @@ pg_bench() {
         cd /tmp && rm -f lat.* && clients=$1 && shift &&
         pgbench -U postgres -n -M prepared -j 4 -f "/bench/$0" -c "$clients" -l --log-prefix=lat "$@" postgres >out 2>err ||
             { cat err >&2; exit 1; }
-        grep "^tps" out; cat lat.*' "$script" "$clients" "$@" |
+        grep "^tps" out && cat lat.*' "$script" "$clients" "$@" |
         python3 -I -c '
 import sys
 tps = None; lat = []
@@ -82,29 +92,33 @@ for line in sys.stdin:
         tps = float(line.split()[2])
     else:
         lat.append(int(line.split()[2]))
+if not tps or not lat:
+    sys.exit("pgbench returned no completed transactions")
 lat.sort()
 print(tps, lat[len(lat)//2], lat[len(lat)*99//100], len(lat))'
 }
 
-# pg_hot <mode> <script> <clients> <changes per transaction>
+# pg_hot <mode> <clients>: one hot pair, one independent transfer per call.
 pg_hot() {
-    local mode=$1 script=$2 clients=$3 per=$4 tps p50 p99 n
+    local mode=$1 clients=$2 tps p50 p99 n warm stats
     pg_reset
-    pg_bench "$script" "$clients" -T 1 >/dev/null
-    read -r tps p50 p99 n < <(pg_bench "$script" "$clients" -T "$SECONDS_EACH")
-    expect "postgres $mode balance" \
-        "$(psql_ -c 'select sum(balance) from account')" \
-        "$(psql_ -c "select 17 * $START - coalesce(sum(amount), 0) from request")"
-    expect "postgres $mode applied" \
-        "$(psql_ -c "select (count(*) >= $n * $per)::int from request")" 1
-    emit "system=postgres scenario=hot mode=$mode outstanding=$((clients * per)) clients=$clients" \
-        "ops_s=$(python3 -I -c "print(round($tps * $per))") p50_us=$p50 p99_us=$p99 verified=yes"
+    stats=$(pg_bench hot.sql "$clients" -D seq=0 -D stride="$clients" -D phase=-1 -T 1)
+    read -r _ _ _ warm <<<"$stats"
+    stats=$(pg_bench hot.sql "$clients" -D seq=0 -D stride="$clients" -D phase=1 -T "$SECONDS_EACH")
+    read -r tps p50 p99 n <<<"$stats"
+    expect "postgres warm-up receipts" "$(psql_ -c 'select count(*) from transfer where id < 0')" "$warm"
+    expect "postgres measured receipts" "$(psql_ -c 'select count(*) from transfer where id > 0')" "$n"
+    expect "postgres source" "$(psql_ -c 'select balance from account where id = 1')" "$((START - warm - n))"
+    expect "postgres destination" "$(psql_ -c 'select balance from account where id = 2')" "$((START + warm + n))"
+    # Each timed pgbench transaction has exactly one verified unique receipt.
+    emit "system=postgres scenario=hot-transfer mode=$mode outstanding=$clients clients=$clients" \
+        "accepted=$n transfers_s=$(python3 -I -c "print(round($tps))") p50_us=$p50 p99_us=$p99 verified=yes"
 }
 
 postgres() {
     docker run -d --name "$PG" --network none --shm-size 1g \
         -e POSTGRES_HOST_AUTH_METHOD=trust \
-        -v "$DATA/pg-$$":/var/lib/postgresql \
+        -v "$DATA/pg":/var/lib/postgresql \
         -v "$ROOT/bench/postgres":/bench:ro \
         "$PG_IMAGE" -c max_connections=300 -c shared_buffers=1GB -c max_wal_size=8GB >/dev/null
     # Over TCP: the temporary server used during setup does not listen there.
@@ -114,11 +128,8 @@ postgres() {
     done
     echo "# postgres: $(psql_ -c 'show server_version'); fsync=$(psql_ -c 'show fsync')" \
         "synchronous_commit=$(psql_ -c 'show synchronous_commit') wal_sync_method=$(psql_ -c 'show wal_sync_method')" >>"$OUT"
-    for c in 1 16 64 256; do pg_hot naive hot.sql "$c" 1; done
-    for c in 16 64 256; do pg_hot shards16 shards.sql "$c" 1; done
-    for c in 1 16 64; do pg_hot batch100 batch100.sql "$c" 100; done
-    for c in 1 16 64; do pg_hot batch1000 batch1000.sql "$c" 1000; done
-    PGOPTIONS_EXTRA="-c synchronous_commit=off" pg_hot async-NOT-DURABLE hot.sql 64 1
+    for c in 1 16 64 256; do pg_hot durable "$c"; done
+    PGOPTIONS_EXTRA="-c synchronous_commit=off" pg_hot async-NOT-DURABLE 64
 
     local tps p50 p99 n winners
     pg_reset
@@ -127,12 +138,12 @@ postgres() {
     expect "postgres rush ledger" "$(psql_ -c 'select count(*) from request')" "$winners"
     emit "system=postgres scenario=rush outstanding=250 total_ms=$(python3 -I -c "print(round($n / $tps * 1000, 1))")" \
         "winners=$winners p50_us=$p50 p99_us=$p99 verified=yes"
-    docker rm -f "$PG" >/dev/null
+    clean_server "$PG" "$PG_IMAGE" pg
 }
 
 # ---- Redis -----------------------------------------------------------------
 
-rcli() { docker exec "$REDIS" redis-cli -s /tmp/redis.sock "$@"; }
+rcli() { docker exec "$REDIS" redis-cli -e -s /tmp/redis.sock "$@"; }
 
 # redis_bench <clients> <pipeline> <requests> <command...>: "rps p50_us p99_us"
 redis_bench() {
@@ -144,12 +155,12 @@ redis_bench() {
 import csv, sys
 rows = list(csv.reader(l for l in sys.stdin if l.startswith("\"")))
 r = dict(zip(rows[0], rows[-1]))
-print(round(float(r["rps"])), round(float(r["p50_latency_ms"]) * 1000), round(float(r["p99_latency_ms"]) * 1000))'
+print(float(r["rps"]), round(float(r["p50_latency_ms"]) * 1000), round(float(r["p99_latency_ms"]) * 1000))'
 }
 
 redis_() {
     docker run -d --name "$REDIS" --network none \
-        -v "$DATA/redis-$$":/data \
+        -v "$DATA/redis":/data \
         -v "$ROOT/bench/redis":/bench:ro \
         "$REDIS_IMAGE" redis-server --appendonly yes --appendfsync always --save '' \
         --auto-aof-rewrite-percentage 0 --unixsocket /tmp/redis.sock --unixsocketperm 777 >/dev/null
@@ -160,26 +171,34 @@ redis_() {
     echo "# redis: $(rcli info server | tr -d '\r' | sed -n 's/^redis_version://p');" \
         "appendonly=$(rcli config get appendonly | tail -1) appendfsync=$(rcli config get appendfsync | tail -1)" \
         "io-threads=$(rcli config get io-threads | tail -1) (default)" >>"$OUT"
-    local debit rush rps p50 p99 load c p n applied
-    debit=$(docker exec "$REDIS" sh -c 'redis-cli -s /tmp/redis.sock script load "$(cat /bench/debit.lua)"')
+    local transfer rush rps p50 p99 load c p n applied rate stats
+    transfer=$(docker exec "$REDIS" sh -c 'redis-cli -s /tmp/redis.sock script load "$(cat /bench/transfer.lua)"')
+    local -a cmd=(evalsha "$transfer" 3 source destination req:__rand_int__)
     rush=$(docker exec "$REDIS" sh -c 'redis-cli -s /tmp/redis.sock script load "$(cat /bench/reserve.lua)"')
     for load in "1 1" "16 1" "64 1" "256 1" "1000 1" "1000 10" "100 100" "1000 100"; do
         read -r c p <<<"$load"
         rcli flushall >/dev/null
-        rcli set balance "$START" >/dev/null
-        # A short run to learn the rate, so the real one lasts long enough.
-        read -r rps _ _ < <(redis_bench "$c" "$p" $((c * p * 20 + 2000)) evalsha "$debit" 2 balance req:__rand_int__ 1)
+        rcli mset source "$START" destination "$START" >/dev/null
+        # A short calibration; start the timed run with an empty receipt ledger.
+        stats=$(redis_bench "$c" "$p" $((c * p + 2000)) "${cmd[@]}")
+        read -r rps _ _ <<<"$stats"
         rcli flushall >/dev/null
-        rcli set balance "$START" >/dev/null
-        n=$((rps * SECONDS_EACH))
-        read -r rps p50 p99 < <(redis_bench "$c" "$p" "$n" evalsha "$debit" 2 balance req:__rand_int__ 1)
-        # One key per applied debit, plus the balance.
-        applied=$(($(rcli dbsize) - 1))
-        expect "redis balance" "$(rcli get balance)" "$((START - applied))"
-        # Repeated IDs are answered without writing, so they must be rare.
-        expect "redis distinct requests (of $n, applied $applied)" "$((applied >= n * 99 / 100))" 1
-        emit "system=redis scenario=hot mode=lua-always outstanding=$((c * p)) clients=$c pipeline=$p" \
-            "ops_s=$rps p50_us=$p50 p99_us=$p99 verified=yes"
+        rcli mset source "$START" destination "$START" >/dev/null
+        # redis-benchmark can send a full final pipeline even if -n ends mid-pipeline.
+        n=$(python3 -I -c "import math; print(max($c, math.ceil($rps * $SECONDS_EACH / $p)) * $p)")
+        rcli config resetstat >/dev/null
+        stats=$(redis_bench "$c" "$p" "$n" "${cmd[@]}")
+        read -r rps p50 p99 <<<"$stats"
+        expect "redis completed calls" "$(rcli info commandstats | sed -n 's/^cmdstat_evalsha:calls=\([0-9]*\),.*/\1/p')" "$n"
+        # Only the two balance keys and one receipt per unique accepted ID exist.
+        applied=$(($(rcli dbsize) - 2))
+        expect "redis source" "$(rcli get source)" "$((START - applied))"
+        expect "redis destination" "$(rcli get destination)" "$((START + applied))"
+        expect "redis unique receipts (of $n, applied $applied)" "$((applied > 0 && applied <= n && applied * 100 >= n * 99))" 1
+        # rps includes replayed calls; only first-time accepts count as transfers.
+        rate=$(python3 -I -c "print(round($rps * $applied / $n))")
+        emit "system=redis scenario=hot-transfer mode=lua-always outstanding=$((c * p)) clients=$c pipeline=$p" \
+            "attempted=$n accepted=$applied transfers_s=$rate p50_us=$p50 p99_us=$p99 verified=yes"
     done
     rcli flushall >/dev/null
     # redis-benchmark draws each placeholder from 0..-r, so the seat and the
@@ -191,7 +210,7 @@ redis_() {
     expect "redis rush ledger" "$(rcli eval "return #redis.call('keys', 'req:*')" 0)" "$winners"
     emit "system=redis scenario=rush outstanding=250 total_ms=$(python3 -I -c "print(round(10000 / $rps * 1000, 1))")" \
         "winners=$winners p50_us=$p50 p99_us=$p99 verified=yes"
-    docker rm -f "$REDIS" >/dev/null
+    clean_server "$REDIS" "$REDIS_IMAGE" redis
 }
 
 for rep in $(seq "$REPS"); do
@@ -200,7 +219,7 @@ for rep in $(seq "$REPS"); do
     for system in $SYSTEMS; do
         case $system in
         dimedb)
-            "$BENCH" run-debit "$DATA/dimedb-$$" "$SECONDS_EACH" | tee -a "$OUT"
+            "$BENCH" run "$DATA/dimedb-$$" "$SECONDS_EACH" | tee -a "$OUT"
             rmdir "$DATA/dimedb-$$"
             ;;
         sqlite)
@@ -212,7 +231,6 @@ for rep in $(seq "$REPS"); do
         *) echo "unknown system: $system" >&2; exit 2 ;;
         esac
     done
-    cleanup
 done
 
 python3 -I "$ROOT/bench/summarize.py" "$OUT"

@@ -15,7 +15,7 @@
 //! which would take far longer for millions. Accounts made this way have no
 //! record of the request that made them.
 //!
-//! All of them give what dimeDB gives: a debit and the record of its
+//! All of them give what dimeDB gives: a transfer (both postings) or debit and the record of its
 //! idempotency key are stored together, and a repeated key gets the first
 //! answer, or is refused if the command differs. One difference: TigerBeetle
 //! will not use the ID of a transfer it refused again, so a retry of a refused
@@ -50,7 +50,7 @@ const START: u64 = 1_000_000_000_000;
 type Param<'a> = &'a (dyn tokio_postgres::types::ToSql + Sync);
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// Accounts per batcher transaction, at most.
+/// Commands per batcher transaction, at most.
 const MAX_BATCH: usize = 1000;
 
 enum Late {
@@ -77,7 +77,7 @@ impl Job {
 
 enum Backend {
     Postgres(Arc<Postgres>),
-    Batched(Arc<Postgres>, Vec<UnboundedSender<Debit>>),
+    Batched(Arc<Postgres>, Vec<UnboundedSender<Posting>>),
     Redis(Arc<Redis>),
     Tiger(Arc<Tiger>),
 }
@@ -107,7 +107,7 @@ impl Service for Rival {
                 if taken(&command).is_some() =>
             {
                 let (account, take) = taken(&command).expect("just checked");
-                let debit = Debit {
+                let posting = Posting {
                     job,
                     key: Uuid::from_u128(key),
                     hash: hash(&command),
@@ -115,7 +115,9 @@ impl Service for Rival {
                     take,
                 };
                 let n = account as usize % batchers.len();
-                let _ = batchers[n].send(debit);
+                if let Err(e) = batchers[n].send(posting) {
+                    e.0.job.answer(Err("batcher stopped".into()));
+                }
             }
             (Backend::Postgres(pg) | Backend::Batched(pg, _), call) => {
                 let pg = pg.clone();
@@ -160,6 +162,8 @@ enum Take {
     Amount(i64),
     /// This many millionths of the balance ([`fee`]).
     Fee(i64),
+    /// Move this much to another customer account.
+    Transfer { to: i64, amount: i64 },
 }
 
 /// The account a command takes from, and what. `None` for other commands, and
@@ -169,6 +173,17 @@ fn taken(command: &Command) -> Option<(i64, Take)> {
     let (account, take) = match *command {
         Command::Debit { account, amount: a } => (account, Take::Amount(amount(a)?)),
         Command::Credit { account, amount: a } => (account, Take::Amount(-amount(a)?)),
+        Command::Transfer {
+            from,
+            to,
+            amount: a,
+        } => (
+            from,
+            Take::Transfer {
+                to: i64::try_from(to).ok()?,
+                amount: amount(a)?,
+            },
+        ),
         Command::Fee {
             account,
             per_million,
@@ -202,6 +217,7 @@ const SCHEMA: &str = "
 struct Client {
     client: tokio_postgres::Client,
     debit: Statement,
+    transfer: Statement,
     fee: Statement,
     create: Statement,
     seen: Statement,
@@ -229,6 +245,26 @@ impl Client {
                      select $1, $2, balance from d returning reply",
                 )
                 .await?,
+            // Lock in the same order as the batcher. Only a valid pair reaches
+            // the update; its two postings and the key commit in one statement.
+            transfer: client.prepare("
+                with locked as materialized (
+                    select id, balance from account where id in ($3, $4) order by id for update
+                ), decision as (
+                    select s.balance, case
+                        when $3 = $4 or $5::bigint = 0 then 5
+                        when s.balance is null or d.balance is null then 2
+                        when s.balance < $5 then 3
+                        when d.balance > 9223372036854775807 - $5 then 5
+                        else 0 end as status
+                    from (select 1) anchor
+                    left join locked s on s.id = $3 left join locked d on d.id = $4
+                ), posted as (
+                    update account a set balance = case when a.id = $3 then a.balance - $5 else a.balance + $5 end
+                    from decision where status = 0 and a.id in ($3, $4)
+                ), recorded as (
+                    insert into request (id, hash, reply) select $1, $2, -1 from decision where status = 0
+                ) select status, balance from decision").await?,
             // The share is worked out in two parts, so that it cannot overflow.
             fee: client
                 .prepare(
@@ -301,9 +337,32 @@ impl Client {
         account: i64,
         take: Take,
     ) -> Result<Outcome<Reply>, Error> {
+        if let Take::Transfer { to, amount } = take {
+            let result = self
+                .client
+                .query_one(&self.transfer, &[&key, &hash, &account, &to, &amount])
+                .await;
+            let rejection = match result {
+                Ok(row) => match row.get::<_, i32>(0) {
+                    0 => return Ok(done(-1)),
+                    2 => refused(None),
+                    3 => refused(row.get(1)),
+                    _ => Outcome::Rejected(Reply::Invalid),
+                },
+                Err(e) if e.code() == Some(&SqlState::UNIQUE_VIOLATION) => {
+                    return self
+                        .seen(key, hash)
+                        .await?
+                        .ok_or_else(|| "missing recorded transfer".into());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            return Ok(self.seen(key, hash).await?.unwrap_or(rejection));
+        }
         let (statement, argument) = match take {
             Take::Amount(amount) => (&self.debit, amount),
             Take::Fee(rate) => (&self.fee, rate),
+            Take::Transfer { .. } => unreachable!(),
         };
         let row = self
             .client
@@ -423,9 +482,9 @@ impl Postgres {
     }
 }
 
-// ---- Postgres, with the application gathering debits into transactions -------
+// ---- Postgres, with the application gathering postings into transactions -----
 
-struct Debit {
+struct Posting {
     job: Job,
     key: Uuid,
     hash: Uuid,
@@ -434,8 +493,8 @@ struct Debit {
 }
 
 /// Takes whatever arrived during the last transaction and puts it in the next,
-/// as dimeDB does with its log. Each account belongs to one batcher.
-async fn batcher(client: Client, mut inbox: UnboundedReceiver<Debit>) {
+/// as dimeDB does with its log. Shard by source; lock destinations too.
+async fn batcher(client: Client, mut inbox: UnboundedReceiver<Posting>) {
     let mut batch = Vec::new();
     while inbox.recv_many(&mut batch, MAX_BATCH).await > 0 {
         match transact(&client, &batch).await {
@@ -464,10 +523,14 @@ async fn batcher(client: Client, mut inbox: UnboundedReceiver<Debit>) {
     }
 }
 
-async fn transact(client: &Client, batch: &[Debit]) -> Result<Vec<Outcome<Reply>>, Error> {
+async fn transact(client: &Client, batch: &[Posting]) -> Result<Vec<Outcome<Reply>>, Error> {
     let pg = &client.client;
     let keys: Vec<Uuid> = batch.iter().map(|d| d.key).collect();
     let mut ids: Vec<i64> = batch.iter().map(|d| d.account).collect();
+    ids.extend(batch.iter().filter_map(|d| match d.take {
+        Take::Transfer { to, .. } => Some(to),
+        _ => None,
+    }));
     ids.sort_unstable();
     ids.dedup();
     // Sent together, in this order.
@@ -491,16 +554,13 @@ async fn transact(client: &Client, batch: &[Debit]) -> Result<Vec<Outcome<Reply>
             outcomes.push(recorded(stored, d.hash, reply));
             continue;
         }
-        let balance = balances.get(&d.account).copied();
-        let left = balance.and_then(|b| match d.take {
-            Take::Amount(amount) => b.checked_sub(amount).filter(|_| b >= amount),
-            Take::Fee(rate) => (b > 0).then(|| b - fee(b as u64, rate as u64) as i64),
-        });
-        let Some(left) = left else {
-            outcomes.push(refused(balance));
-            continue;
+        let left = match post(&mut balances, d.account, d.take) {
+            Ok(reply) => reply,
+            Err(rejection) => {
+                outcomes.push(rejection);
+                continue;
+            }
         };
-        balances.insert(d.account, left);
         known.insert(d.key, (d.hash, left));
         new_keys.push(d.key);
         hashes.push(d.hash);
@@ -517,6 +577,38 @@ async fn transact(client: &Client, batch: &[Debit]) -> Result<Vec<Outcome<Reply>
         pg.batch_execute("commit"),
     )?;
     Ok(outcomes)
+}
+
+/// Apply one command to already locked balances; don't change either account on rejection.
+/// Negative replies encode `Reply::Ok` in the request table.
+fn post(balances: &mut HashMap<i64, i64>, account: i64, take: Take) -> Result<i64, Outcome<Reply>> {
+    if let Take::Transfer { to, amount } = take {
+        if to == account || amount == 0 {
+            return Err(Outcome::Rejected(Reply::Invalid));
+        }
+        let (&source, &dest) = balances
+            .get(&account)
+            .zip(balances.get(&to))
+            .ok_or_else(|| refused(None))?;
+        if source < amount {
+            return Err(refused(Some(source)));
+        }
+        let dest = dest
+            .checked_add(amount)
+            .ok_or(Outcome::Rejected(Reply::Invalid))?;
+        balances.insert(account, source - amount);
+        balances.insert(to, dest);
+        return Ok(-1);
+    }
+    let b = balances.get_mut(&account).ok_or_else(|| refused(None))?;
+    let left = match take {
+        Take::Amount(amount) => b.checked_sub(amount).filter(|_| *b >= amount),
+        Take::Fee(rate) => (*b > 0).then(|| *b - fee(*b as u64, rate as u64) as i64),
+        Take::Transfer { .. } => unreachable!(),
+    }
+    .ok_or_else(|| refused(Some(*b)))?;
+    *b = left;
+    Ok(left)
 }
 
 // ---- Redis --------------------------------------------------------------------
@@ -567,6 +659,42 @@ const FEE: &str = "
     redis.call('SET', KEYS[2], ARGV[1] .. ' ' .. string.format('%.0f', left))
     return {0, left}";
 
+/// KEYS: source, request, destination. ARGV: command hash, positive amount.
+/// Lua numbers lose precision above 2^53. Work in base 10^9 limbs so both
+/// postings and the key can be prepared exactly and published by one MSET.
+/// A Lua error cannot roll back earlier writes, so make no intermediate writes.
+const TRANSFER: &str = "
+    local seen = redis.call('GET', KEYS[2])
+    if seen then
+        if string.match(seen, '^%S+') == ARGV[1] then return {0, -1} end
+        return {1, 0}
+    end
+    local amount = ARGV[2]
+    if KEYS[1] == KEYS[3] or amount == '0' then return {5, 0} end
+    local src = redis.call('GET', KEYS[1])
+    local dst = redis.call('GET', KEYS[3])
+    if not src or not dst then return {2, 0} end
+    if #src < #amount or (#src == #amount and src < amount) then return {3, src} end
+    local base = 1000000000
+    local function split(s)
+        return tonumber(string.sub(s, 1, -10)) or 0, tonumber(string.sub(s, -9))
+    end
+    local function decimal(high, low)
+        if high == 0 then return string.format('%.0f', low) end
+        return string.format('%.0f%09d', high, low)
+    end
+    local sh, sl = split(src)
+    local dh, dl = split(dst)
+    local ah, al = split(amount)
+    sh, sl = sh - ah, sl - al
+    if sl < 0 then sh, sl = sh - 1, sl + base end
+    dh, dl = dh + ah, dl + al
+    if dl >= base then dh, dl = dh + 1, dl - base end
+    local dest = decimal(dh, dl)
+    if #dest > 19 or (#dest == 19 and dest > '9223372036854775807') then return {5, 0} end
+    redis.call('MSET', KEYS[1], decimal(sh, sl), KEYS[3], dest, KEYS[2], ARGV[1] .. ' -1')
+    return {0, -1}";
+
 struct Redis {
     /// Commands from all requests are pipelined on these.
     connections: Vec<MultiplexedConnection>,
@@ -574,6 +702,7 @@ struct Redis {
     debit: String,
     create: String,
     fee: String,
+    transfer: String,
 }
 
 impl Redis {
@@ -584,7 +713,7 @@ impl Redis {
             list.push(client.get_multiplexed_async_connection().await?);
         }
         let mut scripts = Vec::new();
-        for script in [DEBIT, CREATE, FEE] {
+        for script in [DEBIT, CREATE, FEE, TRANSFER] {
             let sha: String = redis::cmd("SCRIPT")
                 .arg("LOAD")
                 .arg(script)
@@ -595,9 +724,10 @@ impl Redis {
         Ok(Redis {
             connections: list,
             turn: AtomicUsize::new(0),
-            fee: scripts.pop().expect("three"),
-            create: scripts.pop().expect("three"),
-            debit: scripts.pop().expect("three"),
+            transfer: scripts.pop().expect("transfer"),
+            fee: scripts.pop().expect("fee"),
+            create: scripts.pop().expect("create"),
+            debit: scripts.pop().expect("debit"),
         })
     }
 
@@ -615,23 +745,31 @@ impl Redis {
             }
             _ => return Err("not implemented".into()),
         };
-        let (script, account, amount) = match command {
+        let (script, account, amount, dest) = match command {
             Command::CreateAccount { account, balance } => (
                 &self.create,
                 i64::try_from(account)?,
                 i64::try_from(balance)?,
+                None,
             ),
             _ => match taken(&command) {
-                Some((account, Take::Amount(amount))) => (&self.debit, account, amount),
-                Some((account, Take::Fee(rate))) => (&self.fee, account, rate),
+                Some((account, Take::Amount(amount))) => (&self.debit, account, amount, None),
+                Some((account, Take::Fee(rate))) => (&self.fee, account, rate, None),
+                Some((account, Take::Transfer { to, amount })) => {
+                    (&self.transfer, account, amount, Some(to))
+                }
                 None => return Ok(Late::Written(untaken(&command)?)),
             },
         };
-        let (status, reply): (i64, i64) = redis::cmd("EVALSHA")
-            .arg(script)
-            .arg(2)
+        let mut eval = redis::cmd("EVALSHA");
+        eval.arg(script)
+            .arg(if dest.is_some() { 3 } else { 2 })
             .arg(format!("account:{account}"))
-            .arg(format!("request:{key:032x}"))
+            .arg(format!("request:{key:032x}"));
+        if let Some(to) = dest {
+            eval.arg(format!("account:{to}"));
+        }
+        let (status, reply): (i64, i64) = eval
             .arg(hash(&command).simple().to_string())
             .arg(amount)
             .query_async(&mut connection)
@@ -641,7 +779,9 @@ impl Redis {
             1 => Outcome::IdConflict,
             2 => refused(None),
             3 => refused(Some(reply)),
-            _ => Outcome::Rejected(Reply::Exists),
+            4 => Outcome::Rejected(Reply::Exists),
+            5 => Outcome::Rejected(Reply::Invalid),
+            _ => return Err("unexpected Redis script reply".into()),
         }))
     }
 }
@@ -819,6 +959,54 @@ impl Tiger {
         })
     }
 
+    /// One native transfer, with no operator account or historical-balance lookup.
+    /// Share both fee locks in account order to avoid blocking opposite moves.
+    async fn move_funds(
+        &self,
+        key: u128,
+        hash: u128,
+        from: u64,
+        to: u64,
+        amount: u64,
+    ) -> Result<Outcome<Reply>, Error> {
+        use tb::CreateTransferStatus as S;
+        if from == to || amount == 0 {
+            let seen = self.reader().lookup_transfers(&[key]).await?;
+            return Ok(if seen.is_empty() {
+                Outcome::Rejected(Reply::Invalid)
+            } else {
+                Outcome::IdConflict
+            });
+        }
+        let lower = self.lock(from.min(to));
+        let upper = self.lock(from.max(to));
+        let _lower = lower.read().await;
+        let _upper = upper.read().await;
+        let result = self
+            .transfer(tb::Transfer {
+                id: key,
+                debit_account_id: tiger_id(from),
+                credit_account_id: tiger_id(to),
+                amount: amount.into(),
+                user_data_128: hash,
+                ledger: LEDGER,
+                code: MOVE,
+                ..Default::default()
+            })
+            .await?;
+        Ok(match result.status {
+            S::Created | S::Exists => Outcome::Done(Reply::Ok),
+            S::DebitAccountNotFound | S::CreditAccountNotFound => refused(None),
+            S::IdAlreadyFailed if self.balance(to).await?.is_none() => refused(None),
+            S::ExceedsCredits | S::IdAlreadyFailed => self.balance(from).await?.map_or_else(
+                || refused(None),
+                |balance| Outcome::Rejected(Reply::Insufficient { balance }),
+            ),
+            status if differs(status) => Outcome::IdConflict,
+            other => return Err(format!("moving funds: {other:?}").into()),
+        })
+    }
+
     /// TigerBeetle does no arithmetic on balances, so: look for the key, read
     /// the balance, then take the share. Three requests, with the account held
     /// throughout.
@@ -885,6 +1073,10 @@ impl Tiger {
                 }
                 Some((account, Take::Fee(rate))) => {
                     self.charge(key, hash, account as u64, rate as u64).await?
+                }
+                Some((from, Take::Transfer { to, amount })) => {
+                    self.move_funds(key, hash, from as u64, to as u64, amount as u64)
+                        .await?
                 }
                 None => untaken(&command)?,
             },
@@ -991,4 +1183,31 @@ fn main() -> Result<(), Error> {
     eprintln!("rival: {kind} on http://{}", server.address());
     server.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_posts_both_legs_or_neither() {
+        let mut balances = HashMap::from([(0, 10), (1, 3), (2, i64::MAX)]);
+        for (to, amount, error) in [
+            (0, 1, Reply::Invalid),
+            (1, 0, Reply::Invalid),
+            (3, 11, Reply::NoSuchAccount),
+            (1, 11, Reply::Insufficient { balance: 10 }),
+            (2, 1, Reply::Invalid),
+        ] {
+            let before = balances.clone();
+            assert_eq!(
+                post(&mut balances, 0, Take::Transfer { to, amount }),
+                Err(Outcome::Rejected(error))
+            );
+            assert_eq!(balances, before);
+        }
+        let reply = post(&mut balances, 0, Take::Transfer { to: 1, amount: 10 }).unwrap();
+        assert_eq!(done(reply), Outcome::Done(Reply::Ok));
+        assert_eq!((balances[&0], balances[&1]), (0, 13));
+    }
 }

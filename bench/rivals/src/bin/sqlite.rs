@@ -1,23 +1,22 @@
-//! SQLite inside this process, doing what `bench run` has dimeDB do: debits
-//! that are on disk before they are confirmed, each stored with its request ID,
-//! and a rush for seats.
+//! SQLite inside this process: atomic one-unit transfers between two funded
+//! accounts, on disk with their request IDs before confirmation, and a seat rush.
 //!
 //! ```text
 //! sqlite run <dir> [seconds per measurement]
 //! sqlite spread <dir> <accounts> [seconds per measurement]
 //! ```
 //!
-//! `spread` is what `bench spread` has dimeDB do: debits of random accounts
-//! among many, grouped.
+//! `run` transfers on one hot pair; `spread` draws distinct random endpoints
+//! as in `bench spread`. Neither rate counts the two legs as two transfers.
 //!
 //! `SQLITE_CACHE_MB` sets the page cache (SQLite's default is 2 MB), and
 //! `SQLITE_CHECKPOINT_PAGES` how long the write-ahead log grows before it is
 //! copied into the database (1000 pages).
 //!
 //! The journal is a write-ahead log with `synchronous=FULL`, so every commit is
-//! flushed. Debits are written in two ways:
+//! flushed. Transfers are written in two ways:
 //!
-//! - `each`: every debit is its own transaction, made by as many threads as
+//! - `each`: every transfer is its own transaction, made by as many threads as
 //!   there are requests outstanding, each with its own connection.
 //! - `batch`: one thread puts whatever has queued, up to 1000 commands, in one
 //!   transaction, as dimeDB does with its log.
@@ -37,6 +36,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 const START: i64 = 1_000_000_000_000;
 const HOT: u64 = 1;
+const DESTINATION: u64 = 2;
 const WARMUP: Duration = Duration::from_secs(1);
 /// Commands in one transaction, at most.
 const MAX_BATCH: usize = 1000;
@@ -44,7 +44,9 @@ const MAX_BATCH: usize = 1000;
 const SCHEMA: &str = "
     create table account (
         id      integer primary key,
-        balance integer not null check (balance >= 0)
+        balance integer not null check (balance >= 0),
+        debited integer not null default 0,
+        credited integer not null default 0
     );
     create table seat (id integer primary key, buyer integer, until_ms integer);
     create index seat_buyer on seat (buyer);
@@ -76,6 +78,7 @@ fn main() -> rusqlite::Result<()> {
 }
 
 fn run(dir: &Path, seconds: u64) -> rusqlite::Result<()> {
+    assert!(seconds > 0, "seconds must be positive");
     let db = fresh(&dir.join("settings"))?;
     let journal: String = db.query_row("pragma journal_mode", [], |r| r.get(0))?;
     let synchronous: i64 = db.query_row("pragma synchronous", [], |r| r.get(0))?;
@@ -166,13 +169,27 @@ fn apply(db: &Connection, request_id: u128, command: &Command) -> rusqlite::Resu
     // SQLite's numbers are signed; every one here is small enough.
     let signed = |n: u64| n as i64;
     let reply: Option<i64> = match *command {
-        Command::Debit { account, amount } => db
-            .prepare_cached(
-                "update account set balance = balance - ?2
-                 where id = ?1 and balance >= ?2 returning balance",
-            )?
-            .query_row(params![signed(account), signed(amount)], |r| r.get(0))
-            .optional()?,
+        Command::Transfer { from, to, amount } => {
+            // Check all refusal conditions before changing either account. The
+            // caller's write transaction also covers the credit and request ID.
+            if from == to
+                || amount == 0
+                || db
+                    .prepare_cached(
+                        "update account set balance = balance - ?2, debited = debited + ?2
+                 where id = ?1 and balance >= ?2 and exists (select 1 from account where id = ?3)",
+                    )?
+                    .execute(params![signed(from), signed(amount), signed(to)])?
+                    == 0
+            {
+                return Ok(false);
+            }
+            let changed = db.prepare_cached(
+                "update account set balance = balance + ?2, credited = credited + ?2 where id = ?1",
+            )?.execute(params![signed(to), signed(amount)])?;
+            assert_eq!(changed, 1, "destination disappeared inside the transaction");
+            Some(1) // Reply::Ok; no extra balance read.
+        }
         Command::Reserve {
             seat,
             buyer,
@@ -265,15 +282,16 @@ enum Mode {
 }
 
 struct Load {
-    /// Debits confirmed, warm-up and tail included.
+    /// Transfers confirmed, warm-up and tail included.
     confirmed: u64,
     /// Microseconds, for those confirmed while measuring.
     latencies: Vec<u64>,
     mean_batch: f64,
 }
 
-const DEBIT: Command = Command::Debit {
-    account: HOT,
+const HOT_TRANSFER: Command = Command::Transfer {
+    from: HOT,
+    to: DESTINATION,
     amount: 1,
 };
 
@@ -299,7 +317,7 @@ fn each(dir: &Path, threads: usize, seconds: u64) -> rusqlite::Result<Load> {
                         }
                         let id = next_id.fetch_add(1, Ordering::Relaxed);
                         run_cached(&db, "begin immediate")?;
-                        assert!(apply(&db, id.into(), &DEBIT)?, "refused");
+                        assert!(apply(&db, id.into(), &HOT_TRANSFER)?, "refused");
                         run_cached(&db, "commit")?;
                         confirmed += 1;
                         let now = Instant::now();
@@ -399,12 +417,12 @@ fn one(db: &Connection, sql: &str) -> rusqlite::Result<i64> {
     db.query_row(sql, [], |r| r.get(0))
 }
 
-/// Experiment A: every request debits the same account.
+/// Experiment A: every request pays the same destination from the same source.
 fn hot(dir: &Path, mode: Mode, outstanding: usize, seconds: u64) -> rusqlite::Result<()> {
     let db = fresh(dir)?;
     db.execute(
-        "insert into account (id, balance) values (?1, ?2)",
-        params![HOT as i64, START],
+        "insert into account (id, balance) values (?1, ?3), (?2, ?3)",
+        params![HOT as i64, DESTINATION as i64, START],
     )?;
     let mut load = match mode {
         Mode::Each => {
@@ -416,21 +434,28 @@ fn hot(dir: &Path, mode: Mode, outstanding: usize, seconds: u64) -> rusqlite::Re
             let mut next_id = 1000;
             batched(&mut db, outstanding, seconds, &mut || {
                 next_id += 1;
-                (next_id, DEBIT)
+                (next_id, HOT_TRANSFER)
             })?
         }
     };
     // Checked by a new connection, once all the others are closed.
     let db = connect(dir)?;
-    let balance = one(&db, "select balance from account")?;
     let confirmed = load.confirmed as i64;
-    assert_eq!(balance, START - confirmed);
+    let account = |id: u64| -> rusqlite::Result<(i64, i64, i64)> {
+        db.query_row(
+            "select balance, debited, credited from account where id = ?1",
+            [id as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+    };
+    assert_eq!(account(HOT)?, (START - confirmed, confirmed, 0));
+    assert_eq!(account(DESTINATION)?, (START + confirmed, 0, confirmed));
     assert_eq!(one(&db, "select count(*) from request")?, confirmed);
     drop(db);
     fs::remove_dir_all(dir).expect("remove");
     load.latencies.sort_unstable();
     println!(
-        "RESULT system=sqlite scenario=hot mode={} outstanding={outstanding} ops_s={} p50_us={} p99_us={} batch={:.1} verified=yes",
+        "RESULT system=sqlite scenario=hot-transfer mode={} outstanding={outstanding} transfers_s={} p50_us={} p99_us={} batch={:.1} verified=yes",
         match mode {
             Mode::Each => "each",
             Mode::Batch => "batch",
@@ -522,8 +547,10 @@ fn rush(dir: &Path, outstanding: usize) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Experiment E: debits of random accounts among many.
+/// Experiment E: payments between distinct random accounts among many.
 fn spread(dir: &Path, accounts: u64, seconds: u64) -> rusqlite::Result<()> {
+    assert!(accounts >= 2, "spread needs at least two accounts");
+    assert!(seconds > 0, "seconds must be positive");
     let mut db = fresh(dir)?;
     let filling = Instant::now();
     run_cached(&db, "begin")?;
@@ -546,16 +573,22 @@ fn spread(dir: &Path, accounts: u64, seconds: u64) -> rusqlite::Result<()> {
     let checkpoint_pages = one(&db, "pragma wal_autocheckpoint")?;
 
     let mut random = 0x9e3779b97f4a7c15u64;
+    let mut draw = || {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random
+    };
     let mut next_id: u128 = 1000;
     let mut loads = Vec::new();
     for outstanding in [1, 16, 256, 1000, 10_000] {
         let load = batched(&mut db, outstanding, seconds, &mut || {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
+            let from = draw() % accounts;
+            let other = draw() % (accounts - 1);
             next_id += 1;
-            let command = Command::Debit {
-                account: random % accounts,
+            let command = Command::Transfer {
+                from,
+                to: other + u64::from(other >= from),
                 amount: 1,
             };
             (next_id, command)
@@ -569,19 +602,24 @@ fn spread(dir: &Path, accounts: u64, seconds: u64) -> rusqlite::Result<()> {
     one(&db, "select balance from account where id = 0")?;
     let reopen_ms = begin.elapsed().as_millis();
     let confirmed: u64 = loads.iter().map(|(_, load)| load.confirmed).sum();
-    // The sum of the balances themselves can be too large for SQLite.
-    let taken: i64 = db.query_row("select sum(?1 - balance) from account", [START], |r| {
-        r.get(0)
-    })?;
-    assert_eq!(taken, confirmed as i64);
-    assert_eq!(one(&db, "select count(*) from account")?, accounts as i64);
+    // Sum only movements, never all opening funds (which may overflow i64).
+    let (rows, sent, received, inconsistent): (i64, i64, i64, i64) = db.query_row(
+        "select count(*), sum(debited), sum(credited),
+                sum(balance != ?1 + credited - debited) from account",
+        [START],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    assert_eq!(
+        (rows, sent, received, inconsistent),
+        (accounts as i64, confirmed as i64, confirmed as i64, 0)
+    );
     assert_eq!(one(&db, "select count(*) from request")?, confirmed as i64);
     drop(db);
     fs::remove_dir_all(dir).expect("remove");
     for (outstanding, mut load) in loads {
         load.latencies.sort_unstable();
         println!(
-            "RESULT system=sqlite scenario=spread accounts={accounts} mode=batch outstanding={outstanding} ops_s={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} cache_kb={cache_kb} checkpoint_pages={checkpoint_pages} verified=yes",
+            "RESULT system=sqlite scenario=spread-transfer accounts={accounts} mode=batch outstanding={outstanding} transfers_s={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} cache_kb={cache_kb} checkpoint_pages={checkpoint_pages} verified=yes",
             load.latencies.len() as u64 / seconds,
             percentile(&load.latencies, 50),
             percentile(&load.latencies, 99),
@@ -589,4 +627,41 @@ fn spread(dir: &Path, accounts: u64, seconds: u64) -> rusqlite::Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_legs_and_request_commit_or_roll_back_together() -> rusqlite::Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch("insert into account (id, balance) values (1, 1), (2, 1)")?;
+        let balances = |db: &Connection| -> rusqlite::Result<(i64, i64, i64)> {
+            Ok((
+                one(db, "select balance from account where id=1")?,
+                one(db, "select balance from account where id=2")?,
+                one(db, "select count(*) from request")?,
+            ))
+        };
+        let tx = db.transaction()?;
+        assert!(apply(&tx, 7, &HOT_TRANSFER)?);
+        tx.rollback()?;
+        assert_eq!(balances(&db)?, (1, 1, 0));
+
+        let tx = db.transaction()?;
+        let missing = Command::Transfer {
+            from: 1,
+            to: 3,
+            amount: 1,
+        };
+        assert!(!apply(&tx, 6, &missing)?);
+        assert!(apply(&tx, 7, &HOT_TRANSFER)?);
+        assert!(apply(&tx, 7, &HOT_TRANSFER)?); // replay, not another payment
+        assert!(!apply(&tx, 8, &HOT_TRANSFER)?); // insufficient funds
+        tx.commit()?;
+        assert_eq!(balances(&db)?, (0, 2, 1));
+        Ok(())
+    }
 }

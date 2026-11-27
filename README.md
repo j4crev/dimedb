@@ -312,6 +312,8 @@ cargo run --release -p dimedb-http --bin dimedb-server -- data/demo
 curl -H "Idempotency-Key: $(uuidgen --time-v7)" -d '{"id":7,"balance":100}' localhost:8080/accounts
 curl -H "Idempotency-Key: $(uuidgen --time-v7)" -d '{"amount":30}' localhost:8080/accounts/7/debit
 curl -H "Idempotency-Key: $(uuidgen --time-v7)" -d '{"per_million":2500}' localhost:8080/accounts/7/fee
+curl -H "Idempotency-Key: $(uuidgen --time-v7)" -d '{"id":8,"balance":0}' localhost:8080/accounts
+curl -H "Idempotency-Key: $(uuidgen --time-v7)" -d '{"to":8,"amount":5}' localhost:8080/accounts/7/transfer
 curl localhost:8080/accounts/7
 ```
 
@@ -432,8 +434,14 @@ warm-up and the drain, but the balance checks include both. The hot and spread
 tests check the balances and counters again after reopening. Use throwaway
 paths: the benchmark deletes its database directories.
 
-The rival comparisons still measure single-account debits on `run-debit` and
-`spread-debit`, not transfers. The old numbers below are not transfer results.
+All three comparison scripts measure the same transfer on every system: dimeDB,
+SQLite, Postgres (one request at a time, and batched), Redis and TigerBeetle.
+Each reports `transfers_s`. Over HTTP, balances are checked exactly for the
+first 100,000 accounts; with more, transfers among the others are checked by
+their replies only. Earlier comparisons are of single-account debits, so do not
+compare them with new ones. The debit numbers elsewhere in this file are not
+transfer results. The debit loads remain: `bench run-debit` and `spread-debit`,
+and `hot`, `spread`, `mixed` and `fee` for the HTTP load.
 
 ```sh
 bench/compare-http.sh     # over HTTP, with Postgres, Redis and TigerBeetle; needs Docker and 4 CPUs; about 40 minutes

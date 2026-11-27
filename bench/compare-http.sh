@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # The same HTTP API on dimeDB, Postgres, Redis and TigerBeetle, one at a time.
+# The default writes are transfers: one request debits an account and credits
+# another. The single-account loads, hot, spread, mixed, fee and fee-hot, are
+# still there for LOADS.
 #
 #   bench/compare-http.sh [repetitions] [seconds per measurement]
 #
@@ -31,10 +34,11 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DATA="$ROOT/data"
 OUT=${OUT:-"$ROOT/bench/results/$(date +%F)-http-raw.txt"}
 SYSTEMS=${SYSTEMS:-"dimedb postgres postgres-batch redis tigerbeetle"}
-LOADS=${LOADS:-"health:64:0 read:64:0 read:256:0 mixed:64:0 mixed:256:0
-    spread:1:0 spread:64:0 spread:256:0 spread:1000:0 spread:256:10000
-    hot:1:0 hot:64:0 hot:256:0 hot:1000:0 hot:256:1000 hot:256:10000
-    fee:256:0 fee-hot:256:0 fee:256:10000"}
+LOADS=${LOADS:-"health:64:0 read:64:0 read:256:0 mixed-transfer:64:0 mixed-transfer:256:0
+    spread-transfer:1:0 spread-transfer:64:0 spread-transfer:256:0 spread-transfer:1000:0
+    spread-transfer:256:10000
+    hot-transfer:1:0 hot-transfer:64:0 hot-transfer:256:0 hot-transfer:1000:0
+    hot-transfer:256:1000 hot-transfer:256:10000"}
 PG_CONNECTIONS=${PG_CONNECTIONS:-16}
 PG_BATCHERS=${PG_BATCHERS:-2}
 REDIS_CONNECTIONS=${REDIS_CONNECTIONS:-2}

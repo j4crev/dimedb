@@ -201,6 +201,41 @@ fn accounts() {
 }
 
 #[test]
+fn transfers() {
+    let server = server();
+    let mut c = Client::new(server.address());
+    for (key, new) in [
+        (1, "{\"id\":7,\"balance\":100}"),
+        (2, "{\"id\":8,\"balance\":0}"),
+    ] {
+        assert_eq!(c.post("/accounts", key, new).0, 200);
+    }
+    let made = (200, "{\"ok\":true}".to_string());
+    let path = "/accounts/7/transfer";
+    let thirty = "{\"to\":8,\"amount\":30}";
+    assert_eq!(c.post(path, 3, thirty), made);
+    // A retry gets the first answer, and moves nothing more.
+    assert_eq!(c.post(path, 3, thirty), made);
+    assert_eq!(c.get("/accounts/7"), ok(70));
+    assert_eq!(c.get("/accounts/8"), ok(30));
+    let more = "{\"to\":8,\"amount\":31}";
+    assert_eq!(c.post(path, 3, more), error(422, "idempotency_key_reused"));
+    assert_eq!(
+        c.post(path, 4, "{\"to\":8,\"amount\":71}"),
+        (409, "{\"error\":\"insufficient\",\"balance\":70}".into())
+    );
+    assert_eq!(
+        c.post(path, 5, "{\"to\":9,\"amount\":1}"),
+        error(404, "no_such_account")
+    );
+    let invalid = error(422, "invalid");
+    assert_eq!(c.post(path, 6, "{\"to\":7,\"amount\":1}"), invalid);
+    assert_eq!(c.post(path, 7, "{\"to\":8,\"amount\":0}"), invalid);
+    assert_eq!(c.get("/accounts/7"), ok(70));
+    assert_eq!(c.get("/accounts/8"), ok(30));
+}
+
+#[test]
 fn fees() {
     let server = server();
     let mut c = Client::new(server.address());

@@ -7,6 +7,7 @@
 //! POST /accounts/{id}/debit    {"amount": 30}
 //! POST /accounts/{id}/credit   {"amount": 30}
 //! POST /accounts/{id}/fee      {"per_million": 2500}
+//! POST /accounts/{id}/transfer {"to": 8, "amount": 30}
 //! GET  /seats/{id}
 //! POST /seats                  {"count": 500}
 //! POST /seats/{id}/hold        {"buyer": 1, "hold_ms": 600000}
@@ -14,6 +15,8 @@
 //! POST /seats/{id}/cancel      {"buyer": 1}
 //! GET  /requests/{key}         what became of the request with this key
 //! ```
+//!
+//! A transfer debits `{id}` and credits `to` in one request: `{"ok":true}`.
 //!
 //! Every `POST` needs an `Idempotency-Key` header holding a UUIDv7, which says
 //! when it was made. A key can be retried for as long as the server's retry
@@ -71,6 +74,13 @@ struct NewAccount {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Amount {
+    amount: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Move {
+    to: u64,
     amount: u64,
 }
 
@@ -168,6 +178,12 @@ pub fn route(request: &Request<'_>) -> Result<Call, Response> {
             } else {
                 Command::Credit { account, amount }
             }
+        }
+        ("accounts", Some(id), Some("transfer")) => {
+            let from = number(id)?;
+            allow("POST")?;
+            let Move { to, amount } = body(request)?;
+            Command::Transfer { from, to, amount }
         }
         ("accounts", Some(id), Some("fee")) => {
             let account = number(id)?;

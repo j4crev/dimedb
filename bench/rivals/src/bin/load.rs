@@ -9,6 +9,12 @@
 //! of random accounts), `hot` (debits of one account), `fee` and `fee-hot`
 //! (fees of a millionth of the balance, from random accounts or from one).
 //!
+//! Transfers debit one account and credit another in one request, of one unit:
+//! `hot-transfer` (account 0 to 1), `spread-transfer` (distinct random
+//! accounts) and `mixed-transfer` (9 reads to 1 spread transfer). They report
+//! `transfers_s`, the transfers confirmed per second. `mixed-transfer` also
+//! reports `ops_s`, and its latencies cover reads and transfers alike.
+//!
 //! `rate` 0 is a closed loop: each connection sends its next request when the
 //! last is answered. Otherwise requests are due at fixed times, and latency is
 //! counted from when one was due, so a slow server cannot hide its queue.
@@ -18,6 +24,12 @@
 //! one account must count down by one, and add up to the number of successes.
 //! With up to 100,000 accounts every balance is also read before the run, so the
 //! first answer must follow on from it, and no other account may have changed.
+//!
+//! After a run with transfers, what was debited, what was credited and the
+//! transfers confirmed must be equal, and each of the first 100,000 accounts
+//! must hold what it did before, plus what it was sent, less what it sent. Above
+//! that many, other accounts are not read: their transfers are checked by their
+//! replies only. `checked_accounts` says how many were read.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -45,11 +57,21 @@ enum Scenario {
     Hot,
     Fee,
     FeeHot,
+    HotTransfer,
+    SpreadTransfer,
+    MixedTransfer,
 }
 
 impl Scenario {
     fn charges(self) -> bool {
         matches!(self, Scenario::Fee | Scenario::FeeHot)
+    }
+
+    fn transfers(self) -> bool {
+        matches!(
+            self,
+            Scenario::HotTransfer | Scenario::SpreadTransfer | Scenario::MixedTransfer
+        )
     }
 }
 
@@ -140,8 +162,11 @@ struct Connection {
     /// When the request in progress was sent, or was due.
     begun: Option<Instant>,
     debit: bool,
-    /// The account asked about.
+    transfer: bool,
+    /// The account asked about, or transferred from.
     account: u64,
+    /// The account transferred to.
+    to: u64,
     /// Which request of a setup this is.
     request: usize,
 }
@@ -165,7 +190,9 @@ impl Connection {
             output: Vec::new(),
             begun: None,
             debit: false,
+            transfer: false,
             account: 0,
+            to: 0,
             request: 0,
         }
     }
@@ -295,6 +322,12 @@ struct Outcome {
     /// The balances that debits or fees were answered with, by account,
     /// likewise.
     left: HashMap<u64, Vec<u64>>,
+    /// Transfers answered with success, at any time.
+    transfers: u64,
+    /// Those answered while measuring.
+    measured_transfers: u64,
+    /// What those transfers debited and credited, by account.
+    moved: HashMap<u64, (u64, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -320,16 +353,32 @@ fn generate(plan: Plan, mut connections: Vec<Connection>, mut poll: Poll) -> Out
     let mut idle: Vec<usize> = (0..connections.len()).collect();
     let mut begin = |c: &mut Connection, at: Instant| {
         c.debit = match plan.scenario {
-            Scenario::Health | Scenario::Read | Scenario::Fee | Scenario::FeeHot => false,
             Scenario::Mixed => rng.next().is_multiple_of(10),
             Scenario::Spread | Scenario::Hot => true,
+            _ => false,
+        };
+        c.transfer = match plan.scenario {
+            Scenario::MixedTransfer => rng.next().is_multiple_of(10),
+            Scenario::HotTransfer | Scenario::SpreadTransfer => true,
+            _ => false,
         };
         let account = match plan.scenario {
-            Scenario::Hot | Scenario::FeeHot => 0,
+            Scenario::Hot | Scenario::FeeHot | Scenario::HotTransfer => 0,
             _ => rng.next() % plan.accounts,
         };
         c.account = account;
-        if plan.scenario.charges() {
+        if c.transfer {
+            c.to = if plan.scenario == Scenario::HotTransfer {
+                1
+            } else {
+                let other = rng.next() % (plan.accounts - 1);
+                other + u64::from(other >= account)
+            };
+            sent += 1;
+            let path = format_args!("/accounts/{account}/transfer");
+            let body = format!("{{\"to\":{},\"amount\":1}}", c.to);
+            post(&mut c.output, path, uuid7(random, sent), &body);
+        } else if plan.scenario.charges() {
             sent += 1;
             let path = format_args!("/accounts/{account}/fee");
             let key = uuid7(random, sent);
@@ -393,15 +442,22 @@ fn generate(plan: Plan, mut connections: Vec<Connection>, mut poll: Poll) -> Out
             last_reply = now;
             let begun = c.begun.take().expect("an unasked reply");
             assert_eq!(status, 200, "{body}");
-            if plan.scenario != Scenario::Health {
+            let counted = if plan.gap == 0 { now } else { begun };
+            let measured = counted >= plan.from && counted < plan.until;
+            if c.transfer {
+                assert_eq!(body, "{\"ok\":true}");
+                outcome.moved.entry(c.account).or_default().0 += 1;
+                outcome.moved.entry(c.to).or_default().1 += 1;
+                outcome.transfers += 1;
+                outcome.measured_transfers += u64::from(measured);
+            } else if plan.scenario != Scenario::Health {
                 let left = balance(&body).unwrap_or_else(|| panic!("{body}"));
                 if c.debit || plan.scenario.charges() {
                     outcome.left.entry(c.account).or_default().push(left);
                 }
             }
             outcome.debits += u64::from(c.debit);
-            let counted = if plan.gap == 0 { now } else { begun };
-            if counted >= plan.from && counted < plan.until {
+            if measured {
                 let ns = now.saturating_duration_since(begun).as_nanos();
                 outcome.latencies.push(ns.min(u32::MAX.into()) as u32);
             }
@@ -466,6 +522,25 @@ fn verify(
     }
 }
 
+/// Checks that transfers took from one account what they gave another. `before`
+/// holds the first accounts' balances as they were.
+fn verify_transfers(
+    address: SocketAddr,
+    before: &[u64],
+    transfers: u64,
+    moved: &HashMap<u64, (u64, u64)>,
+) {
+    let debited: u64 = moved.values().map(|m| m.0).sum();
+    let credited: u64 = moved.values().map(|m| m.1).sum();
+    assert_eq!((debited, credited), (transfers, transfers));
+    let ids: Vec<u64> = (0..before.len() as u64).collect();
+    let after = read_accounts(address, &ids);
+    for ((account, &was), now) in ids.into_iter().zip(before).zip(after) {
+        let (debited, credited) = moved.get(&account).copied().unwrap_or_default();
+        assert_eq!(now, was + credited - debited, "account {account}");
+    }
+}
+
 /// Seconds that some CPUs, and all the others, have spent working.
 fn busy(cpus: &[usize]) -> (f64, f64) {
     let stat = std::fs::read_to_string("/proc/stat").expect("/proc/stat");
@@ -510,12 +585,21 @@ fn run(
         "hot" => Scenario::Hot,
         "fee" => Scenario::Fee,
         "fee-hot" => Scenario::FeeHot,
+        "hot-transfer" => Scenario::HotTransfer,
+        "spread-transfer" => Scenario::SpreadTransfer,
+        "mixed-transfer" => Scenario::MixedTransfer,
         _ => panic!("unknown scenario {name}"),
     };
+    assert!(
+        !scenario.transfers() || accounts >= 2,
+        "a transfer needs two accounts"
+    );
     let writes = !matches!(scenario, Scenario::Health | Scenario::Read);
-    let before = (writes && accounts <= FULL_CHECK).then(|| {
-        let every: Vec<u64> = (0..accounts).collect();
-        read_accounts(address, &every)
+    // Transfers always have some accounts read, to check them against.
+    let read_first = writes && (scenario.transfers() || accounts <= FULL_CHECK);
+    let before = read_first.then(|| {
+        let first: Vec<u64> = (0..accounts.min(FULL_CHECK)).collect();
+        read_accounts(address, &first)
     });
 
     let threads = THREADS.min(connections);
@@ -556,8 +640,20 @@ fn run(
         for (account, left) in outcome.left {
             all.left.entry(account).or_default().extend(left);
         }
+        all.transfers += outcome.transfers;
+        all.measured_transfers += outcome.measured_transfers;
+        for (account, (debited, credited)) in outcome.moved {
+            let moved = all.moved.entry(account).or_default();
+            moved.0 += debited;
+            moved.1 += credited;
+        }
     }
-    if writes {
+    let mut checked = String::new();
+    if scenario.transfers() {
+        let before = before.expect("read before a run with transfers");
+        verify_transfers(plan.address, &before, all.transfers, &all.moved);
+        checked = format!(" checked_accounts={}", before.len());
+    } else if writes {
         verify(plan.address, scenario, before, all.debits, all.left);
     }
     let mut l = all.latencies;
@@ -566,11 +662,21 @@ fn run(
     let at =
         |per_mille: usize| f64::from(l[(l.len() * per_mille / 1000).min(l.len() - 1)]) / 1000.0;
     let n = l.len() as f64;
+    let per_second = |count: f64| count / seconds.as_secs_f64();
+    let ops = format!("ops_s={:.0}", per_second(n));
+    let transfers = format!(
+        "transfers_s={:.0}",
+        per_second(all.measured_transfers as f64)
+    );
+    let rates = match scenario {
+        Scenario::HotTransfer | Scenario::SpreadTransfer => transfers,
+        Scenario::MixedTransfer => format!("{ops} {transfers}"),
+        _ => ops,
+    };
     println!(
-        "scenario={name} connections={} rate={rate} ops_s={:.0} p50_us={:.0} p99_us={:.0} p999_us={:.0} max_us={:.0} \
-         cpu_us={:.2} server_cores={:.2} load_cores={:.2} verified=yes",
+        "scenario={name} connections={} rate={rate} {rates} p50_us={:.0} p99_us={:.0} p999_us={:.0} max_us={:.0} \
+         cpu_us={:.2} server_cores={:.2} load_cores={:.2}{checked} verified=yes",
         plan.connections,
-        n / seconds.as_secs_f64(),
         at(500),
         at(990),
         at(999),

@@ -1,14 +1,19 @@
-drop table if exists account, request, seat;
+drop table if exists transfer, account, request, seat;
 
 create table account (
     id      bigint primary key,
     balance bigint not null check (balance >= 0)
 );
--- Row 1 is the hot account; rows 100..115 are one balance split in 16.
-insert into account select 1, 1000000000000;
-insert into account select g, 1000000000000 from generate_series(100, 115) g;
+-- Every hot transfer moves one unit from account 1 to account 2.
+insert into account values (1, :start), (2, :start);
+create table transfer (
+    id          bigint primary key,
+    source      bigint not null references account,
+    destination bigint not null references account check (source <> destination),
+    amount      bigint not null check (amount > 0)
+);
 
--- One row per accepted request: a repeated ID fails the whole statement.
+-- Receipts for the separate seat rush.
 create table request (
     id      bigint primary key,
     account bigint not null,
