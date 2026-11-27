@@ -156,6 +156,8 @@ come and go. `Engine::close` writes the whole state to one file.
 | `KeyExpired` | The request ID is older than the retry window. Nothing changed now |
 | `KeyTooNew` | The request ID is too far ahead of the clock. Nothing changed |
 | `DiskFull` | The files are at their size limit. Nothing changed |
+| `TooManyRows` | The change's rows would pass the row limit. Nothing changed |
+| `TooManyIds` | The limit of request IDs held is reached. Nothing changed |
 | `Unknown` | The disk failed. Reopen and retry the same request ID |
 
 A retried request ID is applied at most once. The same ID with a different
@@ -225,6 +227,29 @@ checked when a log closes, so a burst can pass it by up to a log.
 
 A server started with `--retry-window 0` keeps every ID. A database that has
 forgotten IDs refuses to open that way.
+
+### Capacity limits
+
+All the data and every remembered request ID are in memory. Two limits, both off
+by default, stop either growing without end:
+
+| Limit | Server flag | Refuses, with HTTP 507 |
+|---|---|---|
+| `Limits::max_rows`: rows over every table | `--max-rows` | A change that would leave more rows than the limit, and more than there are: `too_many_rows` |
+| `Limits::max_request_ids`: request IDs held in memory | `--max-request-ids` | Any new change while that many are held: `too_many_request_ids` |
+
+A refusal changes nothing and is not stored, so a retry of the same key is
+judged again. Retries of accepted requests, the program's own refusals, reads and
+lookups are still answered. Changes that add no rows, or remove some, pass the
+row limit. The limit of request IDs refuses those too.
+
+With a retry window, IDs are forgotten a 32nd of the window at a time, so each
+may count for that much longer than the window, and changes are taken again as
+they go. Without one they are never forgotten: once the limit is reached, new
+changes are refused until the database is reopened with a higher one.
+
+Neither limit is checked on recovery. A database reopened with a lower one keeps
+what it has, and only refuses what would add to it.
 
 ## Files
 
@@ -339,6 +364,8 @@ curl localhost:8080/accounts/7
 | `--retry-window` | 600 | Seconds a key can be retried; 0 for ever |
 | `--lookup-window` | 3600 | Seconds what became of a key can be looked up |
 | `--disk-limit-mb` | 0 | Refuse new changes near this size; 0 for no limit |
+| `--max-rows` | 0 | [Refuse growth past this many rows](#capacity-limits); 0 for no limit |
+| `--max-request-ids` | 0 | [Refuse new changes while this many keys are held](#capacity-limits); 0 for no limit |
 
 The routes are listed in [`http/src/api.rs`](http/src/api.rs). Every `POST` needs
 an `Idempotency-Key` holding a UUIDv7 (`uuidgen --time-v7` needs a recent

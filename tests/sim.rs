@@ -77,6 +77,7 @@ struct Totals {
     expired: u64,
     too_new: u64,
     disk_full: u64,
+    too_many_rows: u64,
     lookups: u64,
 }
 
@@ -105,6 +106,7 @@ impl Totals {
         self.expired += o.expired;
         self.too_new += o.too_new;
         self.disk_full += o.disk_full;
+        self.too_many_rows += o.too_many_rows;
         self.lookups += o.lookups;
     }
 }
@@ -420,6 +422,20 @@ impl Sim {
         }
     }
 
+    /// Whether these changes must be refused for the rows they would add: found
+    /// by making them on a copy.
+    fn over_rows(&self, state: &State, changes: &[Write]) -> bool {
+        let Some(max) = self.limits.max_rows else {
+            return false;
+        };
+        let rows = |s: &State| -> u64 { State::TAGS.iter().map(|&t| s.rows_in(t) as u64).sum() };
+        let mut after = state.clone();
+        for change in changes {
+            after.apply(change);
+        }
+        rows(&after) > max && rows(&after) > rows(state)
+    }
+
     fn submit(&mut self, p: &mut Process) -> Result<(), String> {
         // Usually something new; sometimes a retry, sometimes a reused ID.
         let kind = self.rng.below(100);
@@ -475,7 +491,8 @@ impl Sim {
             let before = p.writer.last_seq();
             let effective = now.max(self.oracle.now_ms);
             let known = self.oracle.ids.get(&id).copied();
-            let verdict = App::check(&self.oracle.state(self.oracle.last()), &command, effective);
+            let state = self.oracle.state(self.oracle.last());
+            let verdict = App::check(&state, &command, effective);
             if p.writer.submit(token, id, &command, now).is_err() {
                 check!(
                     p.writer.last_seq() == before,
@@ -524,6 +541,12 @@ impl Sim {
                         self.oracle.now_ms = effective;
                         self.totals.disk_full += 1;
                         Expect::of(Outcome::DiskFull, 0)
+                    }
+                    Verdict::Accept(ref changes, _) if self.over_rows(&state, changes) => {
+                        check!(!accepted, "a change was accepted past the row limit");
+                        self.oracle.now_ms = effective;
+                        self.totals.too_many_rows += 1;
+                        Expect::of(Outcome::TooManyRows, 0)
                     }
                     Verdict::Accept(changes, reply) => {
                         check!(accepted, "a command that must be accepted was not");
@@ -1068,6 +1091,12 @@ fn run(seed: u64, faults: Faults) -> (Totals, Result<(), String>) {
     };
     let fail_per_mille = [0, 5, 30, 100][rng.below(4) as usize];
     let workload = Workload::draw(&mut rng);
+    // In a quarter of runs, the rows are limited. Drawn apart, so that what a
+    // seed does otherwise is as before.
+    let mut caps = Rng(seed ^ 0x9e37_79b9_7f4a_7c15);
+    if caps.chance(25) {
+        limits.max_rows = Some(1 + caps.below(2 * workload.accounts));
+    }
     let mut sim = Sim {
         dir: FakeDir::new(seed),
         log_size,

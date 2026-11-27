@@ -308,6 +308,8 @@ pub fn written(outcome: Outcome<Reply>) -> Response {
         Outcome::KeyTooNew => Response::error(422, "idempotency_key_from_future"),
         Outcome::TooLarge => Response::error(413, "too_large"),
         Outcome::DiskFull => Response::error(507, "disk_full"),
+        Outcome::TooManyRows => Response::error(507, "too_many_rows"),
+        Outcome::TooManyIds => Response::error(507, "too_many_request_ids"),
         // May or may not have happened: retry with the same key.
         Outcome::Unknown => Response::error(503, "outcome_unknown"),
     }

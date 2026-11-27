@@ -94,6 +94,8 @@ async fn run(db: &Engine<App>, Key(key): Key, command: Command) -> Response {
         Ok(Outcome::KeyTooNew) => unprocessable("idempotency_key_from_future"),
         Ok(Outcome::TooLarge) => error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
         Ok(Outcome::DiskFull) => error(StatusCode::INSUFFICIENT_STORAGE, "disk_full"),
+        Ok(Outcome::TooManyRows) => error(StatusCode::INSUFFICIENT_STORAGE, "too_many_rows"),
+        Ok(Outcome::TooManyIds) => error(StatusCode::INSUFFICIENT_STORAGE, "too_many_request_ids"),
         // May or may not have happened: retry with the same key.
         Ok(Outcome::Unknown) => error(StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown"),
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "stopped"),

@@ -157,6 +157,8 @@ pub(crate) struct Ids<R> {
     slice: Option<u64>,
     /// IDs made before this may have been forgotten.
     horizon: u64,
+    /// IDs held in `groups`.
+    len: usize,
     /// Forgotten tables, freed one at a time: freeing them all at once would
     /// keep requests waiting.
     dying: Vec<Table<R>>,
@@ -192,6 +194,7 @@ impl<R> Ids<R> {
             groups: BTreeMap::new(),
             slice: window.map(|w| (w / Self::GROUPS).max(1)),
             horizon: 0,
+            len: 0,
             dying: Vec::new(),
             pick: RandomState::new(),
         }
@@ -239,7 +242,9 @@ impl<R> Ids<R> {
             return;
         }
         let (group, table) = self.place(id);
-        self.group(group)[table].insert(id, recorded);
+        if self.group(group)[table].insert(id, recorded).is_none() {
+            self.len += 1;
+        }
     }
 
     /// Inserts every ID that `read` hands to the function it is given, with
@@ -281,6 +286,8 @@ impl<R> Ids<R> {
             }
         });
         self.file(&mut shares, each, held);
+        // Counted afterwards: the threads fill their tables apart.
+        self.len = self.groups.values().flatten().map(HashMap::len).sum();
         result
     }
 
@@ -316,6 +323,11 @@ impl<R> Ids<R> {
         self.horizon
     }
 
+    /// How many IDs are held.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
     /// Raises the horizon, and forgets every group that lies wholly before it.
     /// Does nothing to IDs that never expire. Cheap enough to call often.
     pub fn forget_before(&mut self, time: u64) {
@@ -329,6 +341,7 @@ impl<R> Ids<R> {
                 break;
             }
             let tables = oldest.remove();
+            self.len -= tables.iter().map(HashMap::len).sum::<usize>();
             self.dying
                 .extend(tables.into_iter().filter(|t| t.capacity() > 0));
         }
@@ -2039,6 +2052,35 @@ fn remove_unneeded<D: Dir>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn ids_are_counted_as_they_come_and_go() {
+        let id = |time: u64, n: u64| u128::from(time) << 80 | u128::from(n);
+        let recorded = |n: u64| Recorded {
+            command_hash: 0,
+            seq: n,
+            reply: n,
+        };
+        // A window of 320: each group covers 10.
+        let mut one: Ids<u64> = Ids::new(Some(320));
+        for n in [1, 2, 2] {
+            one.insert(id(1000, n), recorded(n));
+        }
+        one.insert(id(1010, 3), recorded(3));
+        assert_eq!(one.len(), 3);
+        let mut many: Ids<u64> = Ids::new(Some(320));
+        many.insert_many(3, |insert| {
+            for (time, n) in [(1000, 1), (1000, 2), (1000, 2), (1010, 3)] {
+                insert(id(time, n), recorded(n));
+            }
+        });
+        assert_eq!(many.len(), one.len());
+        one.forget_before(1010);
+        assert_eq!(one.len(), 1);
+        // Too old to be kept, so not counted.
+        one.insert(id(1000, 4), recorded(4));
+        assert_eq!(one.len(), 1);
+    }
+
     /// The simulator's databases are too small to fill a batch or start
     /// threads, so this does.
     #[test]
@@ -2079,6 +2121,8 @@ mod tests {
                     );
                 }
                 assert_eq!(many.iter().count(), one.iter().count());
+                assert_eq!(many.len(), many.iter().count());
+                assert_eq!(one.len(), many.len());
             }
             let kept = one.iter().count() as u64;
             match window {

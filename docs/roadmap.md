@@ -37,6 +37,8 @@ would make dimeDB something else.
 
 - **Request IDs take memory**: about 105 bytes for each change in the retry
   window. It is the price of applying each request once. Size the window for it.
+  `Limits::max_request_ids` is the hard stop: new changes are refused while that
+  many are held.
 - **Keep `read` closures short.** Reads and publishing share a lock, so a slow
   read delays replies.
 - **Looking up an expired key is slow**: it reads every log. It should be rare,

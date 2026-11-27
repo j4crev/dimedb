@@ -385,6 +385,10 @@ fn tables(input: &DeriveInput) -> Result<Tokens> {
         let (variant, field, ty) = (&t.variant, t.field, t.ty);
         quote!(#writes::#variant(row) => <#ty as ::dimedb::table::Rows>::apply(&mut self.#field, row),)
     });
+    let delta_arms = tables.iter().map(|t| {
+        let (variant, field, ty) = (&t.variant, t.field, t.ty);
+        quote!(#writes::#variant(row) => <#ty as ::dimedb::table::Rows>::row_delta(&self.#field, row),)
+    });
     let tag_arms = tables.iter().map(|t| {
         let (variant, tag) = (&t.variant, t.tag);
         quote!(#writes::#variant(_) => #tag,)
@@ -507,6 +511,12 @@ fn tables(input: &DeriveInput) -> Result<Tokens> {
                 match table {
                     #(#count_arms)*
                     _ => 0,
+                }
+            }
+
+            fn row_delta(&self, write: &#writes) -> i64 {
+                match write {
+                    #(#delta_arms)*
                 }
             }
 

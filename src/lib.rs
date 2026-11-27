@@ -26,6 +26,9 @@
 //!   request ID is too old. Nothing changed now. [`Engine::lookup`] says
 //!   whether an earlier attempt did change something.
 //! - [`Outcome::DiskFull`], only with [`Options::disk_limit`]: nothing changed.
+//! - [`Outcome::TooManyRows`], only with [`Limits::max_rows`]: nothing changed.
+//! - [`Outcome::TooManyIds`], only with [`Limits::max_request_ids`]: nothing
+//!   changed.
 //! - Anything a reader saw survives a crash.
 //!
 //! [`Engine::backup`] copies the data while it runs. See the README for what

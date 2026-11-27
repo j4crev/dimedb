@@ -807,6 +807,60 @@ fn a_full_disk_refuses_changes_until_ids_expire() {
     assert!(!db.stats().full);
 }
 
+#[test]
+fn capacity_limits_refuse_growth_and_still_answer_retries() {
+    let account = |account| Command::CreateAccount {
+        account,
+        balance: 10,
+    };
+    let limited = |max_rows, max_request_ids| Options {
+        limits: Limits {
+            max_rows,
+            max_request_ids,
+            ..Limits::default()
+        },
+        ..small()
+    };
+    let done = Ok(Outcome::Done(Reply::Ok));
+
+    let dir = dir("capacity");
+    let db: Engine<App> = Engine::open(&dir, limited(Some(2), None)).unwrap();
+    assert_eq!(db.call(1, account(1)), done);
+    assert_eq!(db.call(2, account(2)), done);
+    assert_eq!(db.call(3, account(3)), Ok(Outcome::TooManyRows));
+    // A change that adds no rows is taken.
+    assert_eq!(db.call(4, DEBIT), Ok(Outcome::Done(Reply::Balance(9))));
+    // The refusal was not stored: the retry is judged again.
+    assert_eq!(db.lookup(3).unwrap(), Lookup::NotYet);
+    assert_eq!(db.call(3, account(3)), Ok(Outcome::TooManyRows));
+    assert_eq!(db.call(1, account(1)), done);
+    drop(db);
+
+    // A lower limit keeps what is there, and only refuses growth.
+    let db: Engine<App> = Engine::open(&dir, limited(Some(1), None)).unwrap();
+    assert_eq!(db.read(|s| s.accounts.len()), 2);
+    assert_eq!(db.call(5, DEBIT), Ok(Outcome::Done(Reply::Balance(8))));
+    assert_eq!(db.call(3, account(3)), Ok(Outcome::TooManyRows));
+    drop(db);
+
+    // IDs 1, 2, 4 and 5 are on record, more than the limit of 2 allows.
+    let db: Engine<App> = Engine::open(&dir, limited(None, Some(2))).unwrap();
+    assert_eq!(db.call(6, DEBIT), Ok(Outcome::TooManyIds));
+    assert_eq!(db.call(1, account(1)), done);
+    drop(db);
+
+    let dir = self::dir("capacity-ids");
+    let db: Engine<App> = Engine::open(&dir, limited(None, Some(2))).unwrap();
+    assert_eq!(db.call(1, account(1)), done);
+    assert_eq!(db.call(2, account(2)), done);
+    assert_eq!(db.call(3, account(3)), Ok(Outcome::TooManyIds));
+    assert_eq!(db.call(1, account(1)), done);
+    assert_eq!(db.call(1, account(2)), Ok(Outcome::IdConflict));
+    // A command the program refuses is still told why.
+    assert_eq!(db.call(4, account(1)), Ok(Outcome::Rejected(Reply::Exists)));
+    assert_eq!(db.read(|s| s.accounts.len()), 2);
+}
+
 /// Writes `batches` batches of one change each: batch n is in block n.
 fn one_per_block(dir: &Path, batches: u128) {
     let db = open(dir);

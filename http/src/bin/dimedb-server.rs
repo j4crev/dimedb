@@ -3,13 +3,15 @@
 //! ```text
 //! dimedb-server <dir> [--listen 127.0.0.1:8080] [--workers n] [--log-mb n]
 //!                     [--retry-window seconds] [--lookup-window seconds]
-//!                     [--disk-limit-mb n]
+//!                     [--disk-limit-mb n] [--max-rows n] [--max-request-ids n]
 //! ```
 //!
 //! `--retry-window` is how long a request can be retried with the same key (600).
 //! 0 keeps every key for ever. `--lookup-window` is how long what became of it
 //! can be looked up (3600). `--disk-limit-mb` refuses new changes near that
-//! size (0, no limit).
+//! size (0, no limit). `--max-rows` refuses changes that would add rows past
+//! that many, and `--max-request-ids` refuses new changes while that many
+//! request IDs are held (0, no limit, for both).
 
 use std::net::TcpListener;
 use std::path::Path;
@@ -54,6 +56,14 @@ fn main() {
                 let mb: u64 = value.parse().unwrap_or_else(|_| usage());
                 options.disk_limit = (mb > 0).then_some(mb << 20);
             }
+            "--max-rows" => {
+                let rows: u64 = value.parse().unwrap_or_else(|_| usage());
+                options.limits.max_rows = (rows > 0).then_some(rows);
+            }
+            "--max-request-ids" => {
+                let ids: u64 = value.parse().unwrap_or_else(|_| usage());
+                options.limits.max_request_ids = (ids > 0).then_some(ids);
+            }
             _ => usage(),
         }
     }
@@ -70,7 +80,8 @@ fn main() {
 fn usage() -> ! {
     eprintln!(
         "usage: dimedb-server <dir> [--listen addr] [--workers n] [--log-mb n] \
-         [--retry-window seconds] [--lookup-window seconds] [--disk-limit-mb n]"
+         [--retry-window seconds] [--lookup-window seconds] [--disk-limit-mb n] \
+         [--max-rows n] [--max-request-ids n]"
     );
     exit(2);
 }

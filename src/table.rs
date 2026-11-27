@@ -295,6 +295,9 @@ pub trait Rows {
 
     fn row_count(&self) -> usize;
 
+    /// As [`Tables::row_delta`].
+    fn row_delta(&self, row: &Self::Row) -> i64;
+
     /// As [`Tables::last_key`].
     fn last_key(&self) -> Option<Vec<u8>>;
 
@@ -340,6 +343,13 @@ where
 
     fn row_count(&self) -> usize {
         self.len()
+    }
+
+    fn row_delta(&self, row: &Row<K, V>) -> i64 {
+        match row {
+            Row::Put(key, _) => i64::from(!self.rows.contains_key(key)),
+            Row::Delete(key) => -i64::from(self.rows.contains_key(key)),
+        }
     }
 
     fn last_key(&self) -> Option<Vec<u8>> {
@@ -412,6 +422,10 @@ pub trait Tables: Default + Clone + Eq + Debug + Send + Sync + Encode + Decode +
 
     /// How many rows the table with this tag holds.
     fn rows_in(&self, table: u8) -> usize;
+
+    /// The rows this write alone would add to the state: 1, 0, or -1 for a
+    /// removal.
+    fn row_delta(&self, write: &Self::Write) -> i64;
 
     /// The last key of a table, encoded. `None` if it has no rows, or there is
     /// no such table.

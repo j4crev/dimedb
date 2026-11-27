@@ -6,6 +6,7 @@
 //! [`commit`] puts the batch on disk, and only then shows its changes to the
 //! [`Publisher`] and releases its replies.
 
+use std::cmp::Ordering;
 use std::io;
 use std::mem;
 
@@ -62,6 +63,15 @@ pub struct Limits {
     pub lookup_window_ms: Option<u64>,
     /// With a window, how far ahead of the database's clock an ID may be made.
     pub key_skew_ms: u64,
+    /// Rows the state may hold, over every table. A change that would add rows
+    /// past it is refused with [`Outcome::TooManyRows`]; one that adds none, or
+    /// removes some, is not. `None` has no limit.
+    pub max_rows: Option<u64>,
+    /// Request IDs held in memory. While this many are, new changes are refused
+    /// with [`Outcome::TooManyIds`]. With a window, IDs are forgotten a 32nd of
+    /// it at a time, so each is held up to that much past the window. `None`
+    /// has no limit.
+    pub max_request_ids: Option<u64>,
 }
 
 impl Default for Limits {
@@ -72,6 +82,8 @@ impl Default for Limits {
             retry_window_ms: None,
             lookup_window_ms: None,
             key_skew_ms: 5 * 60 * 1000,
+            max_rows: None,
+            max_request_ids: None,
         }
     }
 }
@@ -93,6 +105,12 @@ pub enum Outcome<R> {
     KeyTooNew,
     /// The command's changes do not fit in one batch. Nothing changed.
     TooLarge,
+    /// Adding the change's rows would pass [`Limits::max_rows`]. Nothing
+    /// changed, and the refusal is not stored: a retry is judged again.
+    TooManyRows,
+    /// [`Limits::max_request_ids`] request IDs are held. Nothing changed, and
+    /// the refusal is not stored: a retry is judged again.
+    TooManyIds,
     /// The database's files are at their size limit. Nothing changed. Retries
     /// of earlier requests, refusals and reads are still answered.
     DiskFull,
@@ -144,6 +162,33 @@ impl<P: Program, T> Batch<P, T> {
 /// bits, where a UUIDv7 keeps its time.
 pub fn key_time(request_id: u128) -> u64 {
     (request_id >> 80) as u64
+}
+
+/// Rows in every table.
+fn rows<S: Tables>(state: &S) -> u64 {
+    S::TAGS.iter().map(|&t| state.rows_in(t) as u64).sum()
+}
+
+/// True if making `writes`, in order, would leave more than `max` rows, and
+/// more than there are.
+fn over_rows<S: Tables>(state: &S, writes: &[S::Write], max: u64) -> bool {
+    let now = rows(state);
+    if now.saturating_add(writes.len() as u64) <= max {
+        return false;
+    }
+    // Only the last write to each row counts.
+    let mut order: Vec<usize> = (0..writes.len()).collect();
+    order.sort_by(|&a, &b| S::order(&writes[a], &writes[b]).then(a.cmp(&b)));
+    let mut growth = 0i64;
+    for (i, &w) in order.iter().enumerate() {
+        let last = order
+            .get(i + 1)
+            .is_none_or(|&n| S::order(&writes[w], &writes[n]) != Ordering::Equal);
+        if last {
+            growth += state.row_delta(&writes[w]);
+        }
+    }
+    growth > 0 && now.saturating_add(growth as u64) > max
 }
 
 /// The newest state, including changes that are not on disk yet.
@@ -375,6 +420,22 @@ impl<P: Program, T> Writer<P, T> {
         if self.full {
             self.now_ms = now_ms;
             self.batch.waiters.push((token, Outcome::DiskFull));
+            return Ok(());
+        }
+        if self
+            .limits
+            .max_request_ids
+            .is_some_and(|max| self.ids.len() as u64 >= max)
+        {
+            self.now_ms = now_ms;
+            self.batch.waiters.push((token, Outcome::TooManyIds));
+            return Ok(());
+        }
+        if let Some(max) = self.limits.max_rows
+            && over_rows(&self.state, &changes, max)
+        {
+            self.now_ms = now_ms;
+            self.batch.waiters.push((token, Outcome::TooManyRows));
             return Ok(());
         }
         if self.batch.len() >= self.limits.max_batch_ops.max(1) {
