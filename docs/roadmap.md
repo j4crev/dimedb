@@ -1,0 +1,56 @@
+# What we mean to fix, and what we won't
+
+## Identity
+
+dimeDB is a durable state machine for one process's business rules, called as a
+function. All the data is in memory, one writer judges every change against the
+newest state, and a request ID is applied at most once. The constraints are the
+point: the speed and the simple promises come from what it refuses to do. A
+weakness is worth fixing when it gets in the way of that, and not when fixing it
+would make dimeDB something else.
+
+## Weaknesses to fix
+
+| Weakness | Why it fits the identity | Plan | Status |
+|---|---|---|---|
+| Nothing checked `Program::part` | It is the one rule an application must get right, and recovery gets the wrong state without a word if it is wrong | `check_parts`, for tests, sets what a snapshot of what changed keeps against every change | Done: [`check_parts`](../src/program.rs). Nothing checks while running |
+| Writers were not slowed when snapshots fell behind | Logs piling up without end is a failure while the data still fits in memory | The flusher waits once too many closed logs have no snapshot | Done: `Options::max_pending_logs`. Not measured under load |
+| No schema changes | The database is compiled with the application, so any release may change the format. Without a way over, data lasts one release | A version in the state encoding. Upgrade only through a clean close that writes a whole snapshot, which the new binary decodes. Old logs are never replayed. No general migrations | Done: [`Program::VERSION`](../src/program.rs), `Engine::close` and [Changing the program](../README.md#changing-the-program) |
+| Slow reopening: 8 to 14 s with 10 million accounts, and about 1 s per GiB of log to rewrite its unused part | Every release restarts the database, so this is time out of service | A fast path after a clean close, and a stated budget for reopening | Partly: request IDs are now put in their tables in batches, on several threads. With 10 million accounts and 64 MiB logs, reopening went from 9 to 13 s to 3.5 to 4.5 s ([before](../bench/results/2026-11-27-open-times-10m-before-raw.txt), [after](../bench/results/2026-11-27-open-times-10m-after-raw.txt)); with 1 GiB logs from 13 to 10 s. Left: the budget; IDs replayed from logs, still one at a time; the newest log's replaying and clearing; and housekeeping reading the header of every needed ID file at each snapshot |
+| One copy of the data | Real data cannot be kept without a second copy | Consistent backups: copy the snapshots, ID files and closed logs a recovery needs. Closed logs no longer change, and a snapshot is only ever replaced whole. Removal of files must wait for the copy. No replication | Done: `Engine::backup` copies the files a recovery needs while it runs; tested by the simulator (copies cut short refuse to open or are empty) and on real files. No replication, no restore tool: the copy opens as a database ([Backups](../README.md#backups)) |
+| Clock jumps are untested, including a refused key being accepted after a restart | Request IDs carry their time, so this is part of applying each at most once | Add clock jumps to the simulator, then fix what it finds | Done: it found that a key refused as expired during a jump could be applied after a restart with the clock put right. A refusal now waits until the time it rests on is stored, in a frame of its own if need be. Keys are still refused until real time catches up with the stored time |
+| Delay with 10 million accounts is measured only in 5 s runs | They may never meet a whole snapshot, which takes about 4 s under load | Runs long enough to meet several | Not started |
+| Encoders are written by hand | "Compiled with the application" should not mean writing seven encoders and decoders | The language is Rust: a derive macro for the encoders, and for a starting `part`. No query language or compiler | Not started |
+
+## Will not become
+
+| Not this | Why |
+|---|---|
+| A database for data larger than memory | Holding everything in memory is where the speed comes from |
+| Replicated, with failover, or shared by several application servers | One writer in one process is what makes each decision simple and fast. Splitting it needs consensus: a different database |
+| SQL, ad-hoc queries or reporting | A query language brings back the boundary dimeDB exists to remove. If anything, export a snapshot to a database made for this |
+| A server with authentication, TLS or HTTP/2, or files other processes or languages read | The application around it does that. The [`http`](../http/src/lib.rs) crate stays a demo |
+
+## Accepted, as rules for users
+
+- **Request IDs take memory**: about 105 bytes for each change in the retry
+  window. It is the price of applying each request once. Size the window for it.
+- **Keep `read` closures short.** Reads and publishing share a lock, so a slow
+  read delays replies.
+- **Looking up an expired key is slow**: it reads every log. It should be rare,
+  and the HTTP server runs at most 4 such searches at once. An application using
+  the library has to set its own limit.
+
+## Order
+
+1. Say in the README what dimeDB will not become. Done.
+2. Check `part`, and slow writers when snapshots fall behind. Done.
+3. Upgrade through a whole snapshot, and reopen faster. Done, but for a stated
+   budget for reopening.
+4. Clock jumps in the simulator. Done, and the bug it found is fixed.
+5. Backups. Done.
+6. The derive macro.
+
+New features wait until 3 and 5 are done: together they decide whether dimeDB can
+hold data that matters. All that is left of them is the budget. Longer runs have
+no place in this order yet.

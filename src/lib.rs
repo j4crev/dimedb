@@ -42,8 +42,8 @@ pub mod wire;
 
 pub use crate::core::{Limits, Outcome, key_time};
 pub use crate::engine::{
-    Completion, Engine, Lookup, LookupError, Lookups, Options, Pending, Sink, Stopped, Submission,
-    completions,
+    BackupError, Completion, Engine, Lookup, LookupError, Lookups, Options, Pending, Sink, Stopped,
+    Submission, completions,
 };
-pub use crate::program::{Program, Verdict};
-pub use crate::store::SnapshotPolicy;
+pub use crate::program::{PartMismatch, Program, Verdict, check_parts};
+pub use crate::store::{Copied, OpenTimes, SnapshotPolicy};

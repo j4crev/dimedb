@@ -476,14 +476,19 @@ fn files(dir: &Path) -> Vec<(String, u64)> {
 
 /// Experiment D: a million accounts and a million debits, then how long it
 /// takes to open: with everything in one log, with snapshots, and with
-/// snapshots and request IDs that expire.
+/// snapshots and request IDs that expire. The last two again, closed with
+/// [`Engine::close`] instead of dropped.
 fn recover(dir: &Path) {
-    const ACCOUNTS: u64 = 1_000_000;
-    const DEBITS: u64 = 1_000_000;
-    for (mode, log_size, retry_window_ms) in [
-        ("one-log", 1u64 << 30, None),
-        ("snapshots", 64 << 20, None),
-        ("window", 64 << 20, Some(600_000)),
+    // `ACCOUNTS` sets how many, and as many debits are made.
+    let accounts: u64 = std::env::var("ACCOUNTS")
+        .map_or(1_000_000, |v| v.parse().expect("ACCOUNTS must be a number"));
+    let debits = accounts;
+    for (mode, log_size, retry_window_ms, close) in [
+        ("one-log", 1u64 << 30, None, false),
+        ("snapshots", 64 << 20, None, false),
+        ("window", 64 << 20, Some(600_000), false),
+        ("closed", 64 << 20, None, true),
+        ("window-closed", 64 << 20, Some(600_000), true),
     ] {
         let mut options = Options {
             log_size,
@@ -492,18 +497,18 @@ fn recover(dir: &Path) {
         options.limits.retry_window_ms = retry_window_ms;
         let db = fresh(dir, options);
         let (to, from) = completions();
-        for n in 0..ACCOUNTS + DEBITS {
+        for n in 0..accounts + debits {
             if n >= 1000 {
                 from.recv().expect("a reply");
             }
-            let command = if n < ACCOUNTS {
+            let command = if n < accounts {
                 Command::CreateAccount {
                     account: n,
                     balance: START,
                 }
             } else {
                 Command::Debit {
-                    account: n % ACCOUNTS,
+                    account: n % accounts,
                     amount: 1,
                 }
             };
@@ -545,7 +550,13 @@ fn recover(dir: &Path) {
             }
         }
         let stats = db.stats();
-        drop(db);
+        let begin = Instant::now();
+        if close {
+            db.close().expect("closed");
+        } else {
+            drop(db);
+        }
+        let stop_ms = begin.elapsed().as_millis();
         let bytes: u64 = fs::read_dir(dir)
             .unwrap()
             .map(|f| f.unwrap().metadata().unwrap().len())
@@ -554,17 +565,24 @@ fn recover(dir: &Path) {
         for _ in 0..3 {
             let begin = Instant::now();
             let db: Engine<App> = Engine::open(dir, options).expect("reopen");
-            times.push(begin.elapsed().as_millis() as u64);
+            times.push((begin.elapsed().as_millis() as u64, db.stats().open));
             db.read(|s| {
-                assert_eq!(s.accounts.len() as u64, ACCOUNTS);
+                assert_eq!(s.accounts.len() as u64, accounts);
                 let total: u64 = s.accounts.values().map(|a| a.debited).sum();
-                assert_eq!(total, DEBITS);
+                assert_eq!(total, debits);
             });
         }
-        times.sort_unstable();
+        times.sort_unstable_by_key(|&(ms, _)| ms);
+        // Where the time went in the median one.
+        let (open_ms, parts) = times[1];
         println!(
-            "RESULT system=dimedb scenario=recover mode={mode} open_ms={} disk_mb={} rotations={} inline_logs={} snapshots={} last_snapshot_ms={} last_snapshot_mb={} verified=yes",
-            times[1],
+            "RESULT system=dimedb scenario=recover accounts={accounts} mode={mode} open_ms={open_ms} files_ms={} snapshots_ms={} id_files_ms={} logs_ms={} newest_log_ms={} copy_ms={} stop_ms={stop_ms} disk_mb={} rotations={} inline_logs={} snapshots={} last_snapshot_ms={} last_snapshot_mb={} verified=yes",
+            parts.files_us / 1000,
+            parts.snapshots_us / 1000,
+            parts.id_files_us / 1000,
+            parts.logs_us / 1000,
+            parts.newest_log_us / 1000,
+            parts.copy_us / 1000,
             bytes >> 20,
             stats.rotations,
             stats.inline_logs,

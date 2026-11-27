@@ -185,6 +185,8 @@ impl Program for App {
     type Reply = Reply;
     type Part = Part;
 
+    const VERSION: u32 = 1;
+
     fn check(state: &State, command: &Command, now_ms: u64) -> Verdict<Change, Reply> {
         use Verdict::{Accept, Reject};
         match *command {

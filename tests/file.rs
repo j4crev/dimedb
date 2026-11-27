@@ -7,15 +7,21 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{FakeDir, Rng};
-use dimedb::app::{App, Command, Reply};
+use dimedb::app::{App, Change, Command, Part, Reply, State};
 use dimedb::core::{self, Faults, Limits, Opened};
+use dimedb::disk::{Dir, FileDir, FileDisk};
 use dimedb::log::{self, BLOCK, OpenError};
-use dimedb::wire::Reader;
-use dimedb::{Engine, Lookup, Options, Outcome, Program, SnapshotPolicy, Stopped, completions};
+use dimedb::store::{self, Times};
+use dimedb::wire::{Reader, put_u64};
+use dimedb::{
+    BackupError, Engine, Lookup, Options, Outcome, PartMismatch, Program, SnapshotPolicy, Stopped,
+    Verdict, check_parts, completions,
+};
 
 fn dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
@@ -833,7 +839,7 @@ fn decoding_noise_never_panics() {
     // sometimes a snapshot of noise too.
     for seed in 0..300 {
         let mut rng = Rng(seed);
-        let header = log::header(7, 0, 1, 64 * 1024, 16 * 1024);
+        let header = log::header(7, 0, 1, 64 * 1024, 16 * 1024, App::VERSION);
         let mut noise: Vec<u8> = (0..64 * 1024).map(|_| rng.next() as u8).collect();
         if rng.chance(90) {
             noise[..BLOCK].copy_from_slice(&header);
@@ -857,15 +863,18 @@ fn decoding_noise_never_panics() {
                 })
                 .collect();
             if len >= 16 && rng.chance(80) {
-                snapshot[..8].copy_from_slice(b"dimesna1");
+                snapshot[..8].copy_from_slice(b"dimesna2");
                 snapshot[8..16].fill(0);
             }
             // Often with a right length and checksum, to get past them.
-            if len >= 92 && rng.chance(60) {
+            if len >= 100 && rng.chance(60) {
                 let end = len - 4;
                 // No ID files, and whole: it builds on nothing.
                 snapshot[48..80].fill(0);
-                snapshot[80..88].copy_from_slice(&((end - 88) as u64).to_le_bytes());
+                // Mostly this version's, so that the body is decoded.
+                let version = if rng.chance(80) { App::VERSION } else { 0 };
+                snapshot[80..88].copy_from_slice(&u64::from(version).to_le_bytes());
+                snapshot[88..96].copy_from_slice(&((end - 96) as u64).to_le_bytes());
                 let crc = crc32c::crc32c(&snapshot[..end]);
                 snapshot[end..].copy_from_slice(&crc.to_le_bytes());
             }
@@ -919,6 +928,647 @@ fn recovery_clears_a_partial_last_block() {
     let mut tail = vec![0; (len - CAPACITY) as usize];
     dimedb::disk::Disk::read_at(&mut file, CAPACITY, &mut tail).unwrap();
     assert!(tail.iter().all(|&b| b == 0), "the old frame is still there");
+}
+
+#[test]
+fn app_parts_replace_each_other() {
+    fn run(
+        state: &mut State,
+        command: Command,
+        now_ms: u64,
+        changes: &mut Vec<<App as Program>::Change>,
+    ) {
+        if let Verdict::Accept(made, _) = App::check(state, &command, now_ms) {
+            for change in &made {
+                App::apply(state, change);
+            }
+            changes.extend(made);
+        }
+    }
+
+    for seed in 0..10 {
+        let mut rng = Rng(seed);
+        let mut state = State::default();
+        let mut changes = Vec::new();
+        run(
+            &mut state,
+            Command::CreateSeats { count: 20 },
+            0,
+            &mut changes,
+        );
+        for account in 0..8 {
+            let create = Command::CreateAccount {
+                account,
+                balance: 1000,
+            };
+            run(&mut state, create, 0, &mut changes);
+        }
+
+        let start = state.clone();
+        changes.clear();
+        // The state before every 500th command, and the changes made by then.
+        let mut marks = Vec::new();
+        let mut now_ms = 0;
+        for i in 0..5000 {
+            if i % 500 == 0 {
+                marks.push((state.clone(), changes.len()));
+            }
+            now_ms += rng.below(21);
+            let seat = rng.below(20);
+            let buyer = rng.below(5);
+            let account = rng.below(12);
+            let amount = rng.below(50);
+            let command = match rng.below(7) {
+                0 => Command::Reserve {
+                    seat,
+                    buyer,
+                    hold_ms: 1 + rng.below(49),
+                },
+                1 => Command::Confirm { seat, buyer },
+                2 => Command::Cancel { seat, buyer },
+                3 => Command::Debit { account, amount },
+                4 => Command::Credit { account, amount },
+                5 => Command::Fee {
+                    account,
+                    per_million: 1 + rng.below(100_000),
+                },
+                _ => Command::CreateAccount {
+                    account,
+                    balance: amount,
+                },
+            };
+            run(&mut state, command, now_ms, &mut changes);
+        }
+
+        assert_eq!(check_parts::<App>(&start, &changes), Ok(()), "seed {seed}");
+        for (from, at) in marks {
+            assert_eq!(
+                check_parts::<App>(&from, &changes[at..]),
+                Ok(()),
+                "seed {seed}, from change {at}"
+            );
+        }
+    }
+}
+
+/// Adds up, but says that each addition replaces the one before.
+struct Counter;
+
+#[derive(Debug, Clone, Copy)]
+struct Add(u64);
+
+impl Program for Counter {
+    type State = u64;
+    type Command = Add;
+    type Change = Add;
+    type Reply = u64;
+    type Part = ();
+
+    const VERSION: u32 = 1;
+
+    fn check(state: &u64, command: &Add, _now_ms: u64) -> Verdict<Add, u64> {
+        Verdict::Accept(vec![*command], state + command.0)
+    }
+
+    fn apply(state: &mut u64, change: &Add) {
+        *state += change.0;
+    }
+
+    fn part(_: &Add) -> Option<()> {
+        Some(())
+    }
+
+    fn encode_command(command: &Add, out: &mut Vec<u8>) {
+        put_u64(out, command.0);
+    }
+
+    fn encode_change(change: &Add, out: &mut Vec<u8>) {
+        put_u64(out, change.0);
+    }
+
+    fn decode_change(input: &mut Reader<'_>) -> Option<Add> {
+        input.u64().map(Add)
+    }
+
+    fn encode_reply(reply: &u64, out: &mut Vec<u8>) {
+        put_u64(out, *reply);
+    }
+
+    fn decode_reply(input: &mut Reader<'_>) -> Option<u64> {
+        input.u64()
+    }
+
+    fn encode_state(state: &u64, out: &mut Vec<u8>) {
+        put_u64(out, *state);
+    }
+
+    fn decode_state(input: &mut Reader<'_>) -> Option<u64> {
+        input.u64()
+    }
+}
+
+#[test]
+fn check_parts_finds_a_wrong_part() {
+    assert_eq!(
+        check_parts::<Counter>(&0, &[Add(1), Add(2)]),
+        Err(PartMismatch { all: 3, kept: 2 })
+    );
+}
+
+/// A directory that holds back the making of snapshots while told to.
+#[derive(Clone)]
+struct Held {
+    inner: FileDir,
+    hold: Arc<AtomicBool>,
+    /// Once let go, making a snapshot panics.
+    panics: bool,
+}
+
+impl Dir for Held {
+    type File = FileDisk;
+
+    fn create(&self, name: &str) -> std::io::Result<FileDisk> {
+        if name == "snapshot.tmp" {
+            while self.hold.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!self.panics, "the panic this test is about");
+        }
+        self.inner.create(name)
+    }
+
+    fn open(&self, name: &str) -> std::io::Result<FileDisk> {
+        self.inner.open(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        self.inner.remove(name)
+    }
+
+    fn list(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list()
+    }
+
+    fn sync(&self) -> std::io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn new_id(&self) -> std::io::Result<u64> {
+        self.inner.new_id()
+    }
+}
+
+/// A database with small logs, whose snapshots are held back, and which lets
+/// 2 closed logs wait for them.
+fn held(path: &Path, panics: bool) -> (Engine<App>, Arc<AtomicBool>) {
+    let hold = Arc::new(AtomicBool::new(true));
+    let dir = Held {
+        inner: FileDir::open(path).unwrap(),
+        hold: hold.clone(),
+        panics,
+    };
+    let options = Options {
+        log_size: 16 * 1024,
+        max_pending_logs: Some(2),
+        ..Options::default()
+    };
+    (Engine::start(dir, options).expect("open"), hold)
+}
+
+/// Waits up to 10 s for `done`, and says whether it came.
+fn soon(done: impl Fn() -> bool) -> bool {
+    let begin = Instant::now();
+    while !done() && begin.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    done()
+}
+
+#[test]
+fn writers_wait_for_snapshots_that_fall_behind() {
+    let path = dir("behind");
+    let (db, hold) = held(&path, false);
+    db.call(1, CREATE).unwrap();
+    let (to, from) = completions();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 0..20_000 {
+                db.submit(10 + i, DEBIT, i as u64, to.clone()).unwrap();
+            }
+        });
+        let stalled = soon(|| db.stats().stalls >= 1);
+        let before = db.stats().rotations;
+        std::thread::sleep(Duration::from_millis(200));
+        let after = db.stats().rotations;
+        // Let go before anything can fail, or the test would never end.
+        hold.store(false, Ordering::Relaxed);
+        assert!(stalled, "no writer was held up");
+        assert_eq!(before, after, "logs went on being closed");
+    });
+    drop(db);
+    drop(to);
+    let replies: Vec<_> = from.iter().collect();
+    assert_eq!(replies.len(), 20_000);
+    assert!(replies.iter().all(|(_, o)| matches!(o, Outcome::Done(_))));
+    assert_eq!(balance(&open(&path)), 980_000);
+}
+
+#[test]
+fn a_panic_making_a_snapshot_releases_waiting_writers() {
+    let (db, hold) = held(&dir("panic"), true);
+    let db = Arc::new(db);
+    db.call(1, CREATE).unwrap();
+    let writer = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            let (to, _from) = completions();
+            (0..100_000).any(|i| db.submit(10 + i, DEBIT, 0, to.clone()) == Err(Stopped))
+        })
+    };
+    let stalled = soon(|| db.stats().stalls >= 1);
+    hold.store(false, Ordering::Relaxed);
+    assert!(stalled, "no writer was held up");
+    assert!(soon(|| writer.is_finished()), "the writer is still waiting");
+    assert!(writer.join().unwrap(), "the writer was never refused");
+    assert!(db.is_stopped());
+}
+
+/// The next version of the example application: the same encodings under a new
+/// number, so that only what an upgrade reads is accepted from the old one.
+struct AppV2;
+
+impl Program for AppV2 {
+    type State = State;
+    type Command = Command;
+    type Change = Change;
+    type Reply = Reply;
+    type Part = Part;
+
+    const VERSION: u32 = App::VERSION + 1;
+
+    fn check(state: &State, command: &Command, now_ms: u64) -> Verdict<Change, Reply> {
+        App::check(state, command, now_ms)
+    }
+
+    fn apply(state: &mut State, change: &Change) {
+        App::apply(state, change);
+    }
+
+    fn part(change: &Change) -> Option<Part> {
+        App::part(change)
+    }
+
+    fn encode_command(command: &Command, out: &mut Vec<u8>) {
+        App::encode_command(command, out);
+    }
+
+    fn encode_change(change: &Change, out: &mut Vec<u8>) {
+        App::encode_change(change, out);
+    }
+
+    fn decode_change(input: &mut Reader<'_>) -> Option<Change> {
+        App::decode_change(input)
+    }
+
+    fn encode_reply(reply: &Reply, out: &mut Vec<u8>) {
+        App::encode_reply(reply, out);
+    }
+
+    fn decode_reply(input: &mut Reader<'_>) -> Option<Reply> {
+        App::decode_reply(input)
+    }
+
+    fn encode_state(state: &State, out: &mut Vec<u8>) {
+        App::encode_state(state, out);
+    }
+
+    fn decode_state(input: &mut Reader<'_>) -> Option<State> {
+        App::decode_state(input)
+    }
+
+    fn upgrade_state(from: u32, input: &mut Reader<'_>) -> Option<State> {
+        (from == App::VERSION)
+            .then(|| App::decode_state(input))
+            .flatten()
+    }
+
+    fn upgrade_reply(from: u32, input: &mut Reader<'_>) -> Option<Reply> {
+        (from == App::VERSION)
+            .then(|| App::decode_reply(input))
+            .flatten()
+    }
+}
+
+#[test]
+fn close_leaves_one_whole_snapshot() {
+    let dir = dir("close");
+    let db = open(&dir);
+    db.call(1, CREATE).unwrap();
+    // Each alone in a block of its own, so some 255 to a log.
+    for id in 2..1002 {
+        db.call(id, DEBIT).unwrap();
+    }
+    assert!(db.stats().rotations >= 3, "{:?}", db.stats());
+    assert_eq!(db.close(), Ok(()));
+    let names = files(&dir);
+    assert_eq!(count(&names, "snapshot-"), 1, "{names:?}");
+    assert_eq!(count(&names, "log-"), 1, "{names:?}");
+    let db = open(&dir);
+    assert_eq!(balance(&db), 999_000);
+    // Closing again, with nothing new.
+    assert_eq!(db.close(), Ok(()));
+    assert_eq!(balance(&open(&dir)), 999_000);
+}
+
+#[test]
+fn a_new_version_opens_what_the_old_one_closed() {
+    for retry_window_ms in [None, Some(3_600_000)] {
+        let dir = dir(&format!("upgrade-{}", retry_window_ms.is_some()));
+        let mut options = Options {
+            log_size: 16 * 1024,
+            ..Options::default()
+        };
+        options.limits.retry_window_ms = retry_window_ms;
+        // With a window, an ID says when it was made.
+        let id = |n: u128| match retry_window_ms {
+            Some(_) => id_made(0, n),
+            None => n,
+        };
+
+        let db: Engine<App> = Engine::open(&dir, options).unwrap();
+        db.call(id(1), CREATE).unwrap();
+        let early = id(2);
+        let first = db.call(early, DEBIT).unwrap();
+        for n in 3..100 {
+            db.call(id(n), DEBIT).unwrap();
+        }
+        db.close().unwrap();
+
+        let db: Engine<AppV2> = Engine::open(&dir, options).unwrap();
+        assert_eq!(db.read(|s| s.accounts[&1].balance), 999_902);
+        assert_eq!(db.call(early, DEBIT), Ok(first.clone()));
+        assert_eq!(db.call(early, CREATE), Ok(Outcome::IdConflict));
+        for n in 100..200 {
+            db.call(id(n), DEBIT).unwrap();
+        }
+        assert!(soon(|| db.stats().snapshots >= 2), "{:?}", db.stats());
+        drop(db);
+
+        let db: Engine<AppV2> = Engine::open(&dir, options).unwrap();
+        assert_eq!(db.read(|s| s.accounts[&1].balance), 999_802);
+        assert_eq!(db.call(early, DEBIT), Ok(first));
+        drop(db);
+        match Engine::<App>::open(&dir, options) {
+            Err(OpenError::Version(why)) => println!("{why}"),
+            Err(e) => panic!("unexpected error: {e}"),
+            Ok(_) => panic!("an earlier version opened it"),
+        }
+    }
+}
+
+#[test]
+fn a_new_version_refuses_what_was_not_closed() {
+    // With logs closed since the last whole snapshot, and with none.
+    for (name, log_size) in [("unclosed-small", 16 * 1024), ("unclosed", 1 << 20)] {
+        let dir = dir(name);
+        let options = Options {
+            log_size,
+            ..Options::default()
+        };
+        let db: Engine<App> = Engine::open(&dir, options).unwrap();
+        db.call(1, CREATE).unwrap();
+        for id in 2..50 {
+            db.call(id, DEBIT).unwrap();
+        }
+        drop(db);
+        match Engine::<AppV2>::open(&dir, options) {
+            Err(OpenError::Version(why)) => assert!(why.contains("close"), "{why}"),
+            Err(e) => panic!("unexpected error: {e}"),
+            Ok(_) => panic!("opened without a clean close"),
+        }
+        // Nothing was changed, so the old version carries on.
+        let db: Engine<App> = Engine::open(&dir, options).unwrap();
+        assert_eq!(balance(&db), 999_952);
+        db.close().unwrap();
+        let db: Engine<AppV2> = Engine::open(&dir, options).unwrap();
+        assert_eq!(db.read(|s| s.accounts[&1].balance), 999_952);
+    }
+}
+
+/// Commits one command, and expects it to be accepted.
+fn commit_one<P: Program, D: Dir>(db: &mut Opened<P, (), D>, id: u128, command: P::Command) {
+    assert!(db.writer.submit((), id, &command, 0).is_ok());
+    let batch = db.writer.take_batch().unwrap();
+    core::commit(
+        &mut db.store,
+        batch,
+        Faults::default(),
+        &mut |changes, seq| db.publisher.publish(changes, seq),
+        &mut |(), outcome| assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}"),
+    )
+    .unwrap();
+}
+
+/// What [`Engine::close`] does to the files, up to removing the old ones.
+fn close_by_hand(db: &mut Opened<App, (), FakeDir>, disk: &FakeDir, limits: &Limits) {
+    db.store.rotate(db.writer.last_seq() + 1).unwrap();
+    let times = Times {
+        now_ms: db.writer.now_ms(),
+        horizon: db.writer.horizon(),
+    };
+    let generation = db.store.generation();
+    store::build_whole::<App, _>(disk, generation, limits, times, Faults::default()).unwrap();
+}
+
+#[test]
+fn an_upgrade_survives_crashes() {
+    const SIZE: u64 = 16 * 1024;
+    for seed in 0..200 {
+        let mut rng = Rng(seed);
+        let disk = FakeDir::new(seed);
+        let limits = Limits::default();
+        let crash = |rng: &mut Rng| {
+            if rng.chance(50) {
+                disk.power_loss();
+            } else {
+                disk.kill();
+            }
+        };
+        let mut old =
+            core::open::<App, (), _>(disk.clone(), SIZE, limits, Faults::default()).unwrap();
+        commit_one(&mut old, 1, CREATE);
+        for id in 0..rng.below(12) {
+            commit_one(&mut old, 2 + u128::from(id), DEBIT);
+        }
+        close_by_hand(&mut old, &disk, &limits);
+        let generation = old.store.generation();
+        store::prune(&disk, generation, Faults::default(), &mut |_| {}).unwrap();
+        let closed = old.publisher.state().clone();
+        drop(old);
+        crash(&mut rng);
+
+        // The first open by the new version, dying along the way.
+        let mut attempt = 0;
+        let mut new = loop {
+            disk.machine().dies_in = (attempt < 6).then(|| rng.below(8));
+            match core::open::<AppV2, (), _>(disk.clone(), SIZE, limits, Faults::default()) {
+                Ok(opened) => break opened,
+                Err(OpenError::Io(_)) if attempt < 6 => crash(&mut rng),
+                Err(e) => panic!("seed {seed}: {e}"),
+            }
+            attempt += 1;
+        };
+        disk.machine().dies_in = None;
+        assert_eq!(*new.publisher.state(), closed, "seed {seed}");
+
+        for id in 0..1 + rng.below(8) {
+            commit_one(&mut new, 100 + u128::from(id), DEBIT);
+        }
+        let after = new.publisher.state().clone();
+        drop(new);
+        disk.power_loss();
+        let again = core::open::<AppV2, (), _>(disk.clone(), SIZE, limits, Faults::default())
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(*again.publisher.state(), after, "seed {seed}");
+    }
+}
+
+/// A removal cut short leaves logs the new version must not read, even to look
+/// a request up.
+#[test]
+fn a_lookup_passes_over_logs_an_earlier_version_left() {
+    const SIZE: u64 = 16 * 1024;
+    let disk = FakeDir::new(1);
+    let limits = Limits {
+        retry_window_ms: Some(1000),
+        ..Limits::default()
+    };
+    let mut old = core::open::<App, (), _>(disk.clone(), SIZE, limits, Faults::default()).unwrap();
+    commit_one(&mut old, 1, CREATE);
+    commit_one(&mut old, 2, DEBIT);
+    // Nothing is removed.
+    close_by_hand(&mut old, &disk, &limits);
+    drop(old);
+    drop(core::open::<AppV2, (), _>(disk.clone(), SIZE, limits, Faults::default()).unwrap());
+    assert!(disk.list().unwrap().iter().any(|n| n == FIRST_LOG));
+    let found = store::find::<AppV2, _>(&disk, 2, Faults::default()).unwrap();
+    assert_eq!(found, Some((2, Reply::Balance(999_999))));
+}
+
+/// Where `Engine::backup` makes a copy before it is complete.
+fn partial(to: &Path) -> PathBuf {
+    let mut name = to.file_name().unwrap().to_os_string();
+    name.push(".partial");
+    to.with_file_name(name)
+}
+
+#[test]
+fn a_backup_holds_everything_acknowledged_before_it() {
+    // The writer stops after this many, whatever becomes of the backup.
+    const DEBITS: u64 = 2000;
+    for retry_window_ms in [None, Some(3_600_000)] {
+        let name = format!("backup-{}", retry_window_ms.is_some());
+        let dir = dir(&name);
+        let to = self::dir(&format!("{name}-copy"));
+        let mut options = Options {
+            log_size: 16 * 1024,
+            ..Options::default()
+        };
+        options.limits.retry_window_ms = retry_window_ms;
+        let id = |n: u128| match retry_window_ms {
+            Some(_) => id_made(0, n),
+            None => n,
+        };
+        let first = id(2);
+
+        let db: Engine<App> = Engine::open(&dir, options).unwrap();
+        db.call(id(1), CREATE).unwrap();
+        let acked = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        // Debits go on all the while, one at a time.
+        let (before, after) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 2..2 + u128::from(DEBITS) {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let request = if n == 2 { first } else { id(n) };
+                    assert!(matches!(db.call(request, DEBIT), Ok(Outcome::Done(_))));
+                    acked.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let started = soon(|| acked.load(Ordering::SeqCst) >= 50);
+            if !started {
+                stop.store(true, Ordering::Relaxed);
+            }
+            assert!(started, "the writes never got going");
+            let before = acked.load(Ordering::SeqCst);
+            let copied = db.backup(&to).unwrap();
+            let after = acked.load(Ordering::SeqCst);
+            println!("{copied:?}");
+            // Writes went on during and after the copy: it did not wait for
+            // them to stop.
+            let went_on =
+                after + 20 <= DEBITS && soon(|| acked.load(Ordering::SeqCst) >= after + 20);
+            stop.store(true, Ordering::Relaxed);
+            assert!(
+                went_on,
+                "the backup waited for the writes to stop: {after} of {DEBITS} done"
+            );
+            (before, after)
+        });
+        assert!(!partial(&to).exists());
+
+        let copy: Engine<App> = Engine::open(&to, options).unwrap();
+        let debited = 1_000_000 - balance(&copy);
+        // One more may have been stored, and not yet counted.
+        assert!(
+            (before..=after + 1).contains(&debited),
+            "{debited} debits, {before} before and {after} after"
+        );
+        assert_eq!(
+            copy.call(first, DEBIT),
+            Ok(Outcome::Done(Reply::Balance(999_999)))
+        );
+        drop(copy);
+        // The database went on as before.
+        let total = acked.load(Ordering::SeqCst);
+        drop(db);
+        let db: Engine<App> = Engine::open(&dir, options).unwrap();
+        assert_eq!(balance(&db), 1_000_000 - total);
+    }
+}
+
+#[test]
+fn a_backup_needs_a_place_of_its_own() {
+    let dir = dir("backup-place");
+    let to = self::dir("backup-place-copy");
+    let db = open(&dir);
+    // Nothing yet, which makes an empty copy.
+    db.backup(&to).unwrap();
+    let refused = |result: Result<_, BackupError>| match result {
+        Err(BackupError::Files(OpenError::Io(e))) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+        }
+        other => panic!("not refused: {other:?}"),
+    };
+    refused(db.backup(&to));
+    let again = self::dir("backup-place-again");
+    fs::create_dir(partial(&again)).unwrap();
+    refused(db.backup(&again));
+    assert!(!again.exists());
+    // The partial copy is not ours to remove.
+    assert!(partial(&again).exists());
+    fs::remove_dir(partial(&again)).unwrap();
+    db.call(1, CREATE).unwrap();
+    db.backup(&again).unwrap();
+    drop(db);
+    assert!(open(&to).read(|s| s.accounts.is_empty()));
+    assert_eq!(balance(&open(&again)), 1_000_000);
 }
 
 /// Small enough that kills land while logs are started and snapshots made.

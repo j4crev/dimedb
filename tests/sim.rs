@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use common::{FakeDir, Rng};
 use dimedb::app::{App, Change, Command, Reply, SEATS_PER_BUYER, Seat, State};
@@ -39,6 +39,12 @@ struct Totals {
     snapshots: u64,
     full_snapshots: u64,
     delta_snapshots: u64,
+    closes: u64,
+    backups: u64,
+    backups_opened: u64,
+    clock_jumps: u64,
+    asks: u64,
+    nevers: u64,
     retries: u64,
     conflicts: u64,
     expired: u64,
@@ -60,6 +66,12 @@ impl Totals {
         self.snapshots += o.snapshots;
         self.full_snapshots += o.full_snapshots;
         self.delta_snapshots += o.delta_snapshots;
+        self.closes += o.closes;
+        self.backups += o.backups;
+        self.backups_opened += o.backups_opened;
+        self.clock_jumps += o.clock_jumps;
+        self.asks += o.asks;
+        self.nevers += o.nevers;
         self.retries += o.retries;
         self.conflicts += o.conflicts;
         self.expired += o.expired;
@@ -83,7 +95,22 @@ struct Accepted {
 /// What a reply must say, and what must be on disk by the time it arrives.
 struct Expect {
     outcome: Option<Outcome<Reply>>,
+    /// Another answer that would do as well.
+    or: Option<Outcome<Reply>>,
     depends_on: u64,
+    /// The request ID, if this answer says that it will never be applied.
+    never: Option<u128>,
+}
+
+impl Expect {
+    fn of(outcome: Outcome<Reply>, depends_on: u64) -> Expect {
+        Expect {
+            outcome: Some(outcome),
+            or: None,
+            depends_on,
+            never: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -98,6 +125,8 @@ struct Oracle {
     max_oldest: u64,
     /// IDs made before this are refused, since the last recovery.
     floor: u64,
+    /// IDs that a reply or a lookup said would never be applied.
+    never: HashSet<u128>,
 }
 
 impl Oracle {
@@ -122,6 +151,10 @@ impl Oracle {
         check!(
             !self.ids.contains_key(&id),
             "request {id} was applied twice"
+        );
+        check!(
+            !self.never.contains(&id),
+            "request {id} was said never to be applied, and then was"
         );
         let before = self.state(self.last());
         let mut state = before.clone();
@@ -214,7 +247,10 @@ struct Sim {
     sent: Vec<(u128, Command)>,
     /// How many request IDs have been made.
     made: u128,
+    /// The clients' clock, which request IDs are made by.
     clock: u64,
+    /// How far the database's clock is ahead of it.
+    ahead: u64,
     totals: Totals,
 }
 
@@ -324,15 +360,32 @@ impl Sim {
         self.send(p, id, command)
     }
 
+    /// Lets time pass, and says what the database's clock reads.
+    fn now(&mut self) -> u64 {
+        self.clock += self.rng.below(20);
+        // Now and then the database's clock runs ahead by more than the window,
+        // and later it is put right.
+        if let Some(window) = self.limits.retry_window_ms
+            && self.rng.below(500) == 0
+        {
+            self.totals.clock_jumps += 1;
+            self.ahead = match self.ahead {
+                0 => window + 1 + self.rng.below(window),
+                _ => 0,
+            };
+        }
+        let now = self.clock + self.ahead;
+        // And it sometimes jumps backwards a little.
+        if self.rng.chance(5) {
+            now.saturating_sub(500)
+        } else {
+            now
+        }
+    }
+
     fn send(&mut self, p: &mut Process, id: u128, command: Command) -> Result<(), String> {
         self.totals.operations += 1;
-        // The clock sometimes jumps backwards.
-        self.clock += self.rng.below(20);
-        let now = if self.rng.chance(5) {
-            self.clock.saturating_sub(500)
-        } else {
-            self.clock
-        };
+        let now = self.now();
         loop {
             let token = p.expect.len();
             let before = p.writer.last_seq();
@@ -362,8 +415,8 @@ impl Sim {
                     _ => self.totals.too_new += 1,
                 }
                 Expect {
-                    outcome: Some(refusal),
-                    depends_on: 0,
+                    never: (refusal == Outcome::KeyExpired && known.is_none()).then_some(id),
+                    ..Expect::of(refusal, 0)
                 }
             } else if let Some(i) = known {
                 check!(!accepted, "request {id} was accepted again");
@@ -374,28 +427,19 @@ impl Sim {
                     self.totals.conflicts += 1;
                     Outcome::IdConflict
                 };
-                Expect {
-                    outcome: Some(outcome),
-                    depends_on: i as u64 + 1,
-                }
+                Expect::of(outcome, i as u64 + 1)
             } else {
                 match verdict {
                     Verdict::Reject(reply) => {
                         check!(!accepted, "a command that must be refused was accepted");
                         self.oracle.now_ms = effective;
-                        Expect {
-                            outcome: Some(Outcome::Rejected(reply)),
-                            depends_on: self.oracle.last(),
-                        }
+                        Expect::of(Outcome::Rejected(reply), self.oracle.last())
                     }
                     Verdict::Accept(..) if p.writer.is_full() => {
                         check!(!accepted, "a change was accepted on a full disk");
                         self.oracle.now_ms = effective;
                         self.totals.disk_full += 1;
-                        Expect {
-                            outcome: Some(Outcome::DiskFull),
-                            depends_on: 0,
-                        }
+                        Expect::of(Outcome::DiskFull, 0)
                     }
                     Verdict::Accept(changes, reply) => {
                         check!(accepted, "a command that must be accepted was not");
@@ -410,10 +454,7 @@ impl Sim {
                             *p.writer.state() == self.oracle.state(self.oracle.last()),
                             "the writer's state is wrong"
                         );
-                        Expect {
-                            outcome: Some(Outcome::Done(reply)),
-                            depends_on: self.oracle.last(),
-                        }
+                        Expect::of(Outcome::Done(reply), self.oracle.last())
                     }
                 }
             };
@@ -449,13 +490,70 @@ impl Sim {
             check!(!was_failed, "a failed database answered {outcome:?}");
             let want = &p.expect[token];
             check!(
-                want.outcome.as_ref() == Some(&outcome),
+                want.outcome.as_ref() == Some(&outcome) || want.or.as_ref() == Some(&outcome),
                 "expected {:?}, got {outcome:?}",
                 want.outcome
             );
+            if let (Some(id), Outcome::KeyExpired) = (want.never, &outcome) {
+                self.totals.nevers += 1;
+                self.oracle.never.insert(id);
+            }
             self.totals.acknowledged += 1;
             self.oracle.promised = self.oracle.promised.max(want.depends_on);
         }
+        Ok(())
+    }
+
+    /// Asks what became of a request, as `Engine::lookup` does before it
+    /// searches the files. An expired ID that was never applied is answered
+    /// as such, which `Engine::lookup` turns into `Lookup::Never`.
+    fn ask(&mut self, p: &mut Process) -> Result<(), String> {
+        let (id, _) = match self.sent.len() as u64 {
+            n if n > 0 && self.rng.chance(80) => {
+                self.sent[(n - 1 - self.rng.below(n.min(20))) as usize]
+            }
+            // A new one, which may be sent later.
+            _ => {
+                let made = (self.new_id(), self.command());
+                self.sent.push(made);
+                made
+            }
+        };
+        self.totals.asks += 1;
+        let now = self.now();
+        let token = p.expect.len();
+        let Ok(found) = p.writer.find(token, id, now) else {
+            // No room: nothing was asked.
+            p.queue.extend(p.writer.take_batch());
+            return Ok(());
+        };
+        let effective = now.max(self.oracle.now_ms);
+        let expired = match self.limits.retry_window_ms {
+            Some(window) => {
+                self.oracle.now_ms = effective;
+                let oldest = effective.saturating_sub(window);
+                self.oracle.max_oldest = self.oracle.max_oldest.max(oldest);
+                key_time(id) < oldest.max(self.oracle.floor)
+            }
+            None => false,
+        };
+        let expect = match self.oracle.ids.get(&id) {
+            // Still remembered or not, depending on how it was grouped.
+            Some(&i) => Expect {
+                or: expired.then_some(Outcome::KeyExpired),
+                ..Expect::of(Outcome::Done(self.oracle.log[i].reply), i as u64 + 1)
+            },
+            None if expired => Expect {
+                never: Some(id),
+                ..Expect::of(Outcome::KeyExpired, 0)
+            },
+            None => {
+                check!(found.is_some(), "request {id} is waited for, but not known");
+                return Ok(());
+            }
+        };
+        check!(found.is_none(), "request {id} is not waited for");
+        p.expect.push(expect);
         Ok(())
     }
 
@@ -520,6 +618,86 @@ impl Sim {
         }
     }
 
+    /// What [`dimedb::Engine::close`] does to the files, once everything is
+    /// committed.
+    fn close(&mut self, p: &mut Process) -> Result<(), String> {
+        if p.failed || p.house_failed {
+            return Ok(());
+        }
+        if p.store.rotate(p.writer.last_seq() + 1).is_err() {
+            p.failed = true;
+            return Ok(());
+        }
+        self.totals.rotations += 1;
+        let generation = p.store.generation();
+        let times = Times {
+            now_ms: p.writer.now_ms(),
+            horizon: p.writer.horizon(),
+        };
+        let result =
+            store::build_whole::<App, _>(&self.dir, generation, &self.limits, times, self.faults)
+                .and_then(|_| store::prune(&self.dir, generation, self.faults, &mut |_| {}));
+        match result {
+            Ok(()) => self.totals.closes += 1,
+            Err(OpenError::Io(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                p.house_failed = true;
+            }
+            Err(e) => return Err(format!("closing failed: {e}")),
+        }
+        Ok(())
+    }
+
+    /// What [`dimedb::Engine::backup`] does, once everything is committed: a
+    /// new log, and a copy up to it. Then the copy is opened, sometimes after
+    /// it was cut short. Whole, it holds everything accepted; cut short, it
+    /// refuses to open, or is empty.
+    fn backup(&mut self, p: &mut Process) -> Result<(), String> {
+        if p.failed || p.house_failed {
+            return Ok(());
+        }
+        if p.store.rotate(p.writer.last_seq() + 1).is_err() {
+            p.failed = true;
+            return Ok(());
+        }
+        self.totals.rotations += 1;
+        let to = FakeDir::new(self.rng.next());
+        let cut = self.rng.chance(30);
+        if cut {
+            to.machine().dies_in = Some(self.rng.below(40));
+        }
+        let made = store::backup(&self.dir, &to, p.store.generation(), self.faults);
+        let whole = match made {
+            Ok(_) => true,
+            Err(OpenError::Io(_)) if cut => false,
+            Err(e) => return Err(format!("a backup failed: {e}")),
+        };
+        self.totals.backups += 1;
+        if self.rng.chance(50) {
+            to.power_loss();
+        } else {
+            to.kill();
+        }
+        let want = self.oracle.state(self.oracle.last());
+        match core::open::<App, (), _>(to, self.log_size, self.limits, self.faults) {
+            Ok(copy) => {
+                let (seq, state) = (copy.publisher.seq(), copy.publisher.state());
+                let empty = seq == 0 && *state == State::default();
+                check!(
+                    (seq == self.oracle.last() && *state == want) || (!whole && empty),
+                    "a backup opened at change {seq} of {}, cut short: {}",
+                    self.oracle.last(),
+                    !whole
+                );
+                if !empty || whole {
+                    self.totals.backups_opened += 1;
+                }
+            }
+            Err(OpenError::Corrupt(_)) if !whole => {}
+            Err(e) => return Err(format!("a backup did not open: {e}")),
+        }
+        Ok(())
+    }
+
     fn crash(&mut self) {
         if self.rng.chance(50) {
             self.totals.power_losses += 1;
@@ -581,6 +759,7 @@ impl Sim {
         );
         check!(seq <= self.oracle.last(), "recovery invented changes");
         // 3: an unbroken prefix of what was accepted.
+        let judged = self.oracle.now_ms;
         self.oracle.truncate(seq);
         let want = self.oracle.state(seq);
         check!(
@@ -592,6 +771,16 @@ impl Sim {
             "the writer recovered a wrong state"
         );
         check!(p.writer.last_seq() == seq, "the writer is out of step");
+        // Time that nothing stored relied on may be lost, but not the time of
+        // what was recovered. The refusals that rested on it are checked when
+        // their IDs come back.
+        let recovered = p.writer.now_ms();
+        check!(
+            (self.oracle.now_ms..=judged).contains(&recovered),
+            "the writer recovered time {recovered}, outside {}..={judged}",
+            self.oracle.now_ms
+        );
+        self.oracle.now_ms = recovered;
         let window = self.limits.retry_window_ms;
         if window.is_some() {
             check!(
@@ -669,7 +858,8 @@ impl Sim {
                 1..=58 => self.submit(&mut p)?,
                 59..=68 => p.queue.extend(p.writer.take_batch()),
                 69..=83 => self.commit(&mut p)?,
-                84..=89 => self.read(&p)?,
+                84..=87 => self.read(&p)?,
+                88..=89 => self.ask(&mut p)?,
                 _ => {
                     if !self.housekeeping(&mut p)? {
                         break;
@@ -692,6 +882,12 @@ impl Sim {
                 self.commit(&mut p)?;
             }
             check!(p.answered == p.expect.len(), "a reply never came");
+            if self.rng.chance(30) {
+                self.backup(&mut p)?;
+            }
+            if self.rng.chance(30) {
+                self.close(&mut p)?;
+            }
         } else if self.rng.chance(50) {
             // Die inside the next commit.
             // The commit may start a new log, which is several operations.
@@ -749,6 +945,7 @@ fn run(seed: u64, faults: Faults) -> (Totals, Result<(), String>) {
         sent: Vec::new(),
         made: 0,
         clock: 1_000,
+        ahead: 0,
         totals: Totals::default(),
     };
     let generations = 4 + sim.rng.below(20);
@@ -820,6 +1017,28 @@ fn detects(name: &str, faults: Faults) {
         }
     }
     panic!("{name}: not found in {SEEDS} runs");
+}
+
+#[test]
+fn finds_a_backup_whose_names_are_not_synced() {
+    detects(
+        "backup without syncs",
+        Faults {
+            backup_no_sync: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_a_refusal_resting_on_a_time_not_stored() {
+    detects(
+        "refusal before its time is stored",
+        Faults {
+            unstored_refusals: true,
+            ..Faults::default()
+        },
+    );
 }
 
 #[test]

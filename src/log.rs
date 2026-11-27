@@ -1,14 +1,20 @@
 //! One log file: a header block followed by one frame per batch.
 //!
 //! ```text
-//! block 0:  magic, log id, generation, first seq, capacity, max batch, crc
-//! frame:    magic, log id, batch number, first seq, count, payload len, crc,
-//!           entries..., zeros up to the next 4096-byte boundary
+//! block 0:  magic, log id, generation, first seq, capacity, max batch,
+//!           program version, crc
+//! frame:    magic, log id, batch number, first seq, time, count, payload len,
+//!           crc, entries..., zeros up to the next 4096-byte boundary
 //! entry:    seq, now, request id, command hash, change count, changes, reply
 //! ```
 //!
 //! Only one batch is ever being written: batch N+1 starts after batch N has
 //! been flushed. So the only batch a crash can legitimately damage is the last.
+//!
+//! A frame records the newest time its batch was judged by, which may be later
+//! than any entry's. A frame may hold no entries at all, only that time: a
+//! refusal of a request ID as expired rests on it, and must not be undone by a
+//! clock set back before a restart.
 //!
 //! Recovery cannot tell whether the last batch it reads is on disk or only in
 //! the operating system's memory (after a killed process or a failed flush).
@@ -25,6 +31,10 @@
 //!
 //! All this applies to the newest log. Older ones are only read: what they hold
 //! was on disk before the next was started.
+//!
+//! A log records the [`Program::VERSION`] that wrote it. Only that version
+//! reads its entries or writes to it. A later one accepts it if it holds none,
+//! and leaves it as it is.
 
 use std::fmt;
 use std::io;
@@ -39,16 +49,18 @@ use crate::wire::{Reader, put_u32, put_u64, put_u128};
 pub const BLOCK: usize = 4096;
 /// The largest frame the engine writes.
 pub const MAX_BATCH: usize = 1 << 20;
-/// magic, log id, batch number, first seq, count, payload len, crc
-pub const FRAME_HEADER: usize = 4 + 8 + 8 + 8 + 4 + 4 + 4;
+/// magic, log id, batch number, first seq, time, count, payload len, crc
+pub const FRAME_HEADER: usize = 4 + 8 + 8 + 8 + 8 + 4 + 4 + 4;
 
-const LOG_MAGIC: u64 = u64::from_le_bytes(*b"dimedb01");
+const LOG_MAGIC: u64 = u64::from_le_bytes(*b"dimedb02");
+/// Before logs recorded the program's version.
+const UNVERSIONED_LOG_MAGIC: u64 = u64::from_le_bytes(*b"dimedb01");
 /// Before the rename to dimeDB.
 const OLD_LOG_MAGIC: u64 = u64::from_le_bytes(*b"somedb02");
 const FRAME_MAGIC: u32 = u32::from_le_bytes(*b"btch");
 const CRC_AT: usize = FRAME_HEADER - 4;
 /// What the header's checksum covers.
-const HEADER_BYTES: usize = 6 * 8;
+const HEADER_BYTES: usize = 7 * 8;
 
 /// The space a frame with this much payload takes on disk.
 pub fn frame_size(payload: usize) -> usize {
@@ -62,6 +74,7 @@ pub fn header(
     first_seq: u64,
     capacity: u64,
     max_batch: usize,
+    version: u32,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(BLOCK);
     put_u64(&mut out, LOG_MAGIC);
@@ -70,6 +83,7 @@ pub fn header(
     put_u64(&mut out, first_seq);
     put_u64(&mut out, capacity);
     put_u64(&mut out, max_batch as u64);
+    put_u64(&mut out, u64::from(version));
     let crc = crc32c::crc32c(&out);
     put_u32(&mut out, crc);
     out.resize(BLOCK, 0);
@@ -82,6 +96,7 @@ struct Header {
     first_seq: u64,
     capacity: u64,
     max_batch: u64,
+    version: u32,
 }
 
 fn read_header(disk: &mut impl Disk) -> Result<Header, OpenError> {
@@ -98,7 +113,9 @@ fn read_header(disk: &mut impl Disk) -> Result<Header, OpenError> {
     else {
         return Err(OpenError::Corrupt("unreadable header".into()));
     };
-    let (Some(capacity), Some(max_batch), Some(crc)) = (r.u64(), r.u64(), r.u32()) else {
+    let (Some(capacity), Some(max_batch), Some(version), Some(crc)) =
+        (r.u64(), r.u64(), r.u64(), r.u32())
+    else {
         return Err(OpenError::Corrupt("unreadable header".into()));
     };
     if magic == OLD_LOG_MAGIC {
@@ -106,21 +123,34 @@ fn read_header(disk: &mut impl Disk) -> Result<Header, OpenError> {
             "it was made by an earlier version, called somedb".into(),
         ));
     }
-    if magic != LOG_MAGIC || crc != crc32c::crc32c(&head[..HEADER_BYTES]) {
-        return Err(OpenError::Corrupt("a log has a bad header".into()));
+    if magic == UNVERSIONED_LOG_MAGIC {
+        return Err(OpenError::Corrupt(
+            "it was made by an earlier version of dimeDB".into(),
+        ));
     }
+    let bad = || OpenError::Corrupt("a log has a bad header".into());
+    if magic != LOG_MAGIC || crc != crc32c::crc32c(&head[..HEADER_BYTES]) {
+        return Err(bad());
+    }
+    let version = u32::try_from(version).map_err(|_| bad())?;
     Ok(Header {
         id,
         generation,
         first_seq,
         capacity,
         max_batch,
+        version,
     })
 }
 
 /// The sequence number a log starts at.
 pub fn first_seq(disk: &mut impl Disk) -> Result<u64, OpenError> {
     read_header(disk).map(|h| h.first_seq)
+}
+
+/// The version of the program that wrote a log.
+pub fn version(disk: &mut impl Disk) -> Result<u32, OpenError> {
+    read_header(disk).map(|h| h.version)
 }
 
 /// One accepted change request, as stored.
@@ -174,6 +204,9 @@ pub enum OpenError {
     Corrupt(String),
     /// The database cannot be opened with the settings given.
     Settings(String),
+    /// Made by another version of the program ([`Program::VERSION`]). Nothing
+    /// was changed.
+    Version(String),
 }
 
 impl fmt::Display for OpenError {
@@ -181,7 +214,7 @@ impl fmt::Display for OpenError {
         match self {
             OpenError::Io(e) => write!(f, "disk error: {e}"),
             OpenError::Corrupt(why) => write!(f, "the database is corrupt: {why}"),
-            OpenError::Settings(why) => f.write_str(why),
+            OpenError::Settings(why) | OpenError::Version(why) => f.write_str(why),
         }
     }
 }
@@ -197,6 +230,7 @@ impl From<io::Error> for OpenError {
 struct Frame {
     batch: u64,
     first_seq: u64,
+    time_ms: u64,
     count: u32,
     /// The whole frame, padding included.
     bytes: Vec<u8>,
@@ -217,8 +251,12 @@ pub struct Log<D> {
     id: u64,
     capacity: u64,
     max_batch: usize,
+    /// Of the program that wrote it.
+    version: u32,
     end: u64,
     next_batch: u64,
+    /// The newest time in its frames.
+    time_ms: u64,
     /// Set by the first failed write or flush, and never cleared.
     poisoned: bool,
     faults: Faults,
@@ -226,14 +264,23 @@ pub struct Log<D> {
 
 impl<D: Disk> Log<D> {
     /// A log whose header has just been written and flushed.
-    pub fn fresh(disk: D, id: u64, capacity: u64, max_batch: usize, faults: Faults) -> Log<D> {
+    pub fn fresh(
+        disk: D,
+        id: u64,
+        capacity: u64,
+        max_batch: usize,
+        version: u32,
+        faults: Faults,
+    ) -> Log<D> {
         Log {
             disk,
             id,
             capacity,
             max_batch,
+            version,
             end: BLOCK as u64,
             next_batch: 1,
+            time_ms: 0,
             poisoned: false,
             faults,
         }
@@ -245,7 +292,8 @@ impl<D: Disk> Log<D> {
     ///
     /// With `repair`, which is for the newest log, the log is made ready for
     /// appending, and on success everything handed over is on stable storage.
-    /// Without it nothing is written.
+    /// Without it nothing is written. Nor is anything written to an empty log
+    /// of an earlier version, which is not to be appended to.
     pub fn open<P: Program>(
         mut disk: D,
         faults: Faults,
@@ -261,13 +309,27 @@ impl<D: Disk> Log<D> {
                 head.generation, head.first_seq
             )));
         }
+        if head.version > P::VERSION {
+            return Err(OpenError::Version(format!(
+                "log {generation} was written by version {} of the program, later than this one, {}",
+                head.version,
+                P::VERSION
+            )));
+        }
         let len = disk.len()?;
         // Recovery copies may have grown the file.
         if len < head.capacity {
             return Err(OpenError::Corrupt("a log shrank".into()));
         }
         let max_batch = head.max_batch.min(MAX_BATCH as u64) as usize;
-        let mut log = Log::fresh(disk, head.id, head.capacity, max_batch, faults);
+        let mut log = Log::fresh(
+            disk,
+            head.id,
+            head.capacity,
+            max_batch,
+            head.version,
+            faults,
+        );
 
         let mut next_seq = first_seq;
         let mut last: Option<Frame> = None;
@@ -281,6 +343,15 @@ impl<D: Disk> Log<D> {
                     return Err(OpenError::Corrupt(format!(
                         "batch {} cannot be read, but batch {} follows at byte {at}",
                         log.next_batch, frame.batch
+                    )));
+                }
+                // Another version's changes are never read. Its time is the
+                // same for every version.
+                if log.version != P::VERSION && frame.count > 0 {
+                    return Err(OpenError::Version(format!(
+                        "log {generation} holds changes made by version {0} of the program: \
+                         open it with version {0} and close it with `Engine::close` first",
+                        log.version
                     )));
                 }
                 let payload = &frame.stored()[FRAME_HEADER..];
@@ -304,12 +375,13 @@ impl<D: Disk> Log<D> {
                     )));
                 }
                 log.next_batch += 1;
+                log.time_ms = log.time_ms.max(frame.time_ms);
             }
             log.end = at + frame.bytes.len() as u64;
             last = Some(frame);
         }
 
-        if !repair {
+        if !repair || log.version != P::VERSION {
             return Ok((log, next_seq));
         }
         // The copy goes straight after the last good batch, and zeros fill the
@@ -372,11 +444,13 @@ impl<D: Disk> Log<D> {
             Some(id),
             Some(batch),
             Some(first_seq),
+            Some(time_ms),
             Some(count),
             Some(size_of),
             Some(crc),
         ) = (
             r.u32(),
+            r.u64(),
             r.u64(),
             r.u64(),
             r.u64(),
@@ -392,7 +466,7 @@ impl<D: Disk> Log<D> {
             return Ok(None);
         }
         let size = frame_size(payload_len);
-        if count == 0 || size > self.max_batch || at + size as u64 > len {
+        if size > self.max_batch || at + size as u64 > len {
             return Ok(None);
         }
         bytes.resize(size, 0);
@@ -411,10 +485,21 @@ impl<D: Disk> Log<D> {
         Ok(Some(Frame {
             batch,
             first_seq,
+            time_ms,
             count,
             bytes,
             payload_len,
         }))
+    }
+
+    /// The version of the program that wrote it.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// The newest time its frames record.
+    pub fn time_ms(&self) -> u64 {
+        self.time_ms
     }
 
     /// Bytes left for new frames.
@@ -433,8 +518,14 @@ impl<D: Disk> Log<D> {
         self.poisoned
     }
 
-    /// Writes one batch and flushes it.
-    pub fn append(&mut self, first_seq: u64, count: u32, payload: &[u8]) -> io::Result<()> {
+    /// Writes one batch, judged by times up to `time_ms`, and flushes it.
+    pub fn append(
+        &mut self,
+        first_seq: u64,
+        count: u32,
+        payload: &[u8],
+        time_ms: u64,
+    ) -> io::Result<()> {
         if self.poisoned {
             return Err(io::Error::other("an earlier write or flush failed"));
         }
@@ -448,6 +539,7 @@ impl<D: Disk> Log<D> {
         put_u64(&mut bytes, self.id);
         put_u64(&mut bytes, self.next_batch);
         put_u64(&mut bytes, first_seq);
+        put_u64(&mut bytes, time_ms);
         put_u32(&mut bytes, count);
         put_u32(&mut bytes, payload.len() as u32);
         let crc = crc32c::crc32c_append(crc32c::crc32c(&bytes), payload);
@@ -463,6 +555,7 @@ impl<D: Disk> Log<D> {
             Ok(()) => {
                 self.end += size as u64;
                 self.next_batch += 1;
+                self.time_ms = self.time_ms.max(time_ms);
                 Ok(())
             }
             Err(e) => {

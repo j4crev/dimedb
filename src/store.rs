@@ -41,15 +41,27 @@
 //! without a window, which no ID file holds, are kept in the next whole one
 //! until they expire.
 //!
-//! Nothing here starts a thread. [`Store::append`] belongs to whoever commits;
-//! [`ensure_spare`], [`build_snapshot`] and [`prune`] may run beside it, on
-//! one other thread.
+//! Every file records the [`Program::VERSION`] that wrote it, and none written
+//! by a later version is read. A later version reads an earlier one's whole
+//! state and stored replies, never its changes, so it opens only a database
+//! whose newest snapshot is whole and whose logs after it are empty. That is
+//! how a clean close leaves it: [`Store::rotate`], then [`build_whole`]. An
+//! empty log of an earlier version is left as it is and the next one started,
+//! and the first snapshot after that is whole, so no chain mixes versions.
+//!
+//! Only opening starts threads, to put request IDs in their tables, and they end
+//! before it returns. [`Store::append`] and [`Store::rotate`] belong to whoever
+//! commits; [`ensure_spare`], [`build_snapshot`], [`build_whole`]
+//! and [`prune`] may run beside it, on one other thread.
 
 use std::collections::hash_map::Entry as Latest;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::ops::Range;
+use std::sync::OnceLock;
+use std::thread;
+use std::time::Instant;
 
 use crate::core::{Faults, Limits, key_time};
 use crate::disk::{Dir, Disk};
@@ -60,19 +72,33 @@ use crate::wire::{Reader, put_u32, put_u64, put_u128};
 /// The smallest log: a header, and one block to write batches in.
 pub const MIN_LOG: u64 = 2 * BLOCK as u64;
 
-const SNAPSHOT_MAGIC: u64 = u64::from_le_bytes(*b"dimesna1");
-/// Before request IDs could expire, before ID files, before deltas, and before
-/// the rename to dimeDB.
-const OLD_SNAPSHOT_MAGICS: [[u8; 8]; 4] = [*b"somesnap", *b"somesna2", *b"somesna3", *b"somesna4"];
+const SNAPSHOT_MAGIC: u64 = u64::from_le_bytes(*b"dimesna2");
+/// Before request IDs could expire, before ID files, before deltas, before the
+/// rename to dimeDB, and before the program's version.
+const OLD_SNAPSHOT_MAGICS: [[u8; 8]; 5] = [
+    *b"somesnap",
+    *b"somesna2",
+    *b"somesna3",
+    *b"somesna4",
+    *b"dimesna1",
+];
 /// magic, generation, last change, time, retry window, horizon, first ID file,
 /// kept from, the snapshot built on (its own generation if whole), that one's
-/// last change, body length
-const SNAPSHOT_HEADER: usize = 11 * 8;
-const IDS_MAGIC: u64 = u64::from_le_bytes(*b"dimeids1");
-/// magic, generation, oldest key, newest key, count, body length, and a
-/// checksum of those
-const IDS_HEADER: usize = 6 * 8 + 4;
+/// last change, program version, body length
+const SNAPSHOT_HEADER: usize = 12 * 8;
+const IDS_MAGIC: u64 = u64::from_le_bytes(*b"dimeids2");
+/// Before the program's version.
+const OLD_IDS_MAGIC: u64 = u64::from_le_bytes(*b"dimeids1");
+/// magic, generation, oldest key, newest key, count, body length, program
+/// version, and a checksum of those
+const IDS_HEADER: usize = 7 * 8 + 4;
 const SPARE: &str = "spare";
+/// Request IDs held back while opening, to be put in their tables together.
+const LOAD_BATCH: usize = 1 << 20;
+/// Fewer than this are not worth starting threads for.
+const LOAD_ALONE: usize = 1 << 14;
+/// The most threads that fill tables while opening.
+const LOAD_THREADS: usize = 8;
 
 fn log_name(generation: u64) -> String {
     format!("log-{generation:016x}")
@@ -103,6 +129,10 @@ fn whole_blocks(log_size: u64) -> u64 {
 
 type Table<R> = HashMap<u128, Recorded<R>>;
 
+/// The tables one thread fills while opening: some of each group's, in the
+/// order of the groups.
+type Share<'a, R> = Vec<(u64, &'a mut [Table<R>])>;
+
 /// Request IDs, in many small tables: a table that grows has to move all it
 /// holds, and one big one would keep every request waiting meanwhile.
 ///
@@ -129,6 +159,14 @@ pub(crate) struct Recorded<R> {
     pub reply: R,
 }
 
+/// A request ID on its way to its table.
+struct Placed<R> {
+    group: u64,
+    table: usize,
+    id: u128,
+    recorded: Recorded<R>,
+}
+
 impl<R> Ids<R> {
     /// Tables in the only group, without a window.
     const TABLES: usize = 4096;
@@ -147,13 +185,34 @@ impl<R> Ids<R> {
         }
     }
 
+    /// Tables in each group.
+    fn tables(&self) -> usize {
+        match self.slice {
+            Some(_) => Self::GROUP_TABLES,
+            None => Self::TABLES,
+        }
+    }
+
     /// The group and table for an ID.
     fn place(&self, id: u128) -> (u64, usize) {
-        let (group, tables) = match self.slice {
-            Some(slice) => (key_time(id) / slice, Self::GROUP_TABLES),
-            None => (0, Self::TABLES),
+        let group = match self.slice {
+            Some(slice) => key_time(id) / slice,
+            None => 0,
         };
-        (group, self.pick.hash_one(id) as usize % tables)
+        (group, self.pick.hash_one(id) as usize % self.tables())
+    }
+
+    /// The tables of a group, made if need be.
+    fn group(&mut self, group: u64) -> &mut Vec<Table<R>> {
+        let tables = self.tables();
+        self.groups
+            .entry(group)
+            .or_insert_with(|| (0..tables).map(|_| HashMap::new()).collect())
+    }
+
+    /// True if an ID is older than the horizon, and so not kept.
+    fn past(&self, id: u128) -> bool {
+        self.slice.is_some() && key_time(id) < self.horizon
     }
 
     pub fn get(&self, id: u128) -> Option<&Recorded<R>> {
@@ -164,18 +223,81 @@ impl<R> Ids<R> {
     /// An ID older than the horizon is not kept: it can only come from an old
     /// log, and is refused whether it is remembered or not.
     pub fn insert(&mut self, id: u128, recorded: Recorded<R>) {
-        if self.slice.is_some() && key_time(id) < self.horizon {
+        if self.past(id) {
             return;
         }
         let (group, table) = self.place(id);
-        let tables = match self.slice {
-            Some(_) => Self::GROUP_TABLES,
-            None => Self::TABLES,
-        };
-        self.groups
-            .entry(group)
-            .or_insert_with(|| (0..tables).map(|_| HashMap::new()).collect())[table]
-            .insert(id, recorded);
+        self.group(group)[table].insert(id, recorded);
+    }
+
+    /// Inserts every ID that `read` hands to the function it is given, with
+    /// the same result as [`Ids::insert`] for each in turn, and sooner.
+    ///
+    /// One at a time, each goes to a table somewhere else in memory, and the
+    /// processor spends its time waiting for it. Held back and gathered by
+    /// table, they wait less, and `threads` threads can fill tables at once.
+    fn insert_many<T>(
+        &mut self,
+        threads: usize,
+        read: impl FnOnce(&mut dyn FnMut(u128, Recorded<R>)) -> T,
+    ) -> T
+    where
+        R: Send,
+    {
+        let threads = threads.clamp(1, self.tables());
+        // The tables each thread fills: this many, next to each other.
+        let each = self.tables().div_ceil(threads);
+        let mut shares: Vec<Vec<Placed<R>>> = (0..threads).map(|_| Vec::new()).collect();
+        let mut held = 0;
+        let result = read(&mut |id, recorded| {
+            if self.past(id) {
+                return;
+            }
+            let (group, table) = self.place(id);
+            // Made here, where one thread has all of them.
+            self.group(group);
+            shares[table / each].push(Placed {
+                group,
+                table,
+                id,
+                recorded,
+            });
+            held += 1;
+            if held == LOAD_BATCH {
+                self.file(&mut shares, each, held);
+                held = 0;
+            }
+        });
+        self.file(&mut shares, each, held);
+        result
+    }
+
+    /// Puts the `held` IDs of `shares` in their tables, `each` tables to a
+    /// share, and leaves the shares empty. Their groups must exist.
+    fn file(&mut self, shares: &mut [Vec<Placed<R>>], each: usize, held: usize)
+    where
+        R: Send,
+    {
+        // For each share, its tables in every group, in the order of groups.
+        let mut owned: Vec<Share<'_, R>> = shares.iter().map(|_| Vec::new()).collect();
+        for (&group, tables) in &mut self.groups {
+            for (share, part) in tables.chunks_mut(each).enumerate() {
+                owned[share].push((group, part));
+            }
+        }
+        let alone = shares.len() == 1 || held < LOAD_ALONE;
+        let work = shares.iter_mut().zip(owned).enumerate();
+        if alone {
+            for (share, (placed, mut tables)) in work {
+                fill(placed, share * each, &mut tables);
+            }
+            return;
+        }
+        thread::scope(|scope| {
+            for (share, (placed, mut tables)) in work {
+                scope.spawn(move || fill(placed, share * each, &mut tables));
+            }
+        });
     }
 
     pub fn horizon(&self) -> u64 {
@@ -203,6 +325,28 @@ impl<R> Ids<R> {
 
     fn iter(&self) -> impl Iterator<Item = (&u128, &Recorded<R>)> {
         self.groups.values().flatten().flatten()
+    }
+}
+
+/// Threads to open a database with: one for each processor. Asked once, since
+/// on Linux asking reads files, which nearly doubled the simulator's time.
+fn load_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    let ask = || thread::available_parallelism().map_or(1, |n| n.get().min(LOAD_THREADS));
+    *THREADS.get_or_init(ask)
+}
+
+/// Puts request IDs in `tables`, which hold, for each group, its tables from
+/// number `from`. A table at a time: one at hand is quicker to go on with than
+/// a different one for every ID.
+fn fill<R>(placed: &mut Vec<Placed<R>>, from: usize, tables: &mut Share<'_, R>) {
+    // Keeps the order of two with one ID, so that the later still wins.
+    placed.sort_by_key(|p| (p.group, p.table));
+    for p in placed.drain(..) {
+        let at = tables
+            .binary_search_by_key(&p.group, |t| t.0)
+            .expect("a group is made as its first ID arrives");
+        tables[at].1[p.table - from].insert(p.id, p.recorded);
     }
 }
 
@@ -254,6 +398,8 @@ struct Head {
     prev: Option<u64>,
     /// The last change in that one.
     prev_seq: u64,
+    /// The version of the program that encoded the body.
+    version: u32,
 }
 
 impl Head {
@@ -268,6 +414,7 @@ impl Head {
         let (window, horizon) = (r.u64()?, r.u64()?);
         let (ids_from, kept_from) = (r.u64()?, r.u64()?);
         let (prev, prev_seq) = (r.u64()?, r.u64()?);
+        let version = u32::try_from(r.u64()?).ok()?;
         let body = usize::try_from(r.u64()?).ok()?;
         if ids_from > generation || prev > generation || prev_seq > seq {
             return None;
@@ -281,6 +428,7 @@ impl Head {
             kept_from,
             prev: (prev < generation).then_some(prev),
             prev_seq,
+            version,
         };
         Some((head, body))
     }
@@ -299,6 +447,7 @@ impl Head {
         put_u64(&mut out, self.kept_from);
         put_u64(&mut out, self.prev.unwrap_or(generation));
         put_u64(&mut out, self.prev_seq);
+        put_u64(&mut out, u64::from(self.version));
         put_u64(&mut out, 0); // The body's length, filled in by `seal`.
         out
     }
@@ -336,14 +485,43 @@ fn put_record<P: Program>(
     P::encode_reply(reply, out);
 }
 
-fn read_record<P: Program>(r: &mut Reader<'_>) -> Option<(u128, Recorded<P::Reply>)> {
+/// A record written by version `version` of the program.
+fn read_record<P: Program>(r: &mut Reader<'_>, version: u32) -> Option<(u128, Recorded<P::Reply>)> {
     let id = r.u128()?;
     let recorded = Recorded {
         command_hash: r.u128()?,
         seq: r.u64()?,
-        reply: P::decode_reply(r)?,
+        reply: if version == P::VERSION {
+            P::decode_reply(r)?
+        } else {
+            P::upgrade_reply(version, r)?
+        },
     };
     Some((id, recorded))
+}
+
+/// `what` was written by an earlier version, and the program cannot read it.
+fn cannot_read<P: Program>(what: &str, version: u32) -> OpenError {
+    OpenError::Version(format!(
+        "version {} of the program cannot read the {what} version {version} wrote",
+        P::VERSION
+    ))
+}
+
+/// `file` was written by a later version.
+fn later<P: Program>(file: &str, version: u32) -> OpenError {
+    OpenError::Version(format!(
+        "{file} was written by version {version} of the program, later than this one, {}",
+        P::VERSION
+    ))
+}
+
+/// Changes in `file` were made by another version, so they are not read.
+fn not_closed(file: &str, version: u32) -> OpenError {
+    OpenError::Version(format!(
+        "{file} holds changes made by version {version} of the program: \
+         open it with version {version} and close it with `Engine::close` first"
+    ))
 }
 
 /// IDs made before this are refused for the settings `window`.
@@ -393,7 +571,8 @@ impl IdFile {
         self.newest = self.newest.max(time);
     }
 
-    fn encode(&self, generation: u64) -> Vec<u8> {
+    /// The file for these records, as `version` of the program encoded them.
+    fn encode(&self, generation: u64, version: u32) -> Vec<u8> {
         let mut out = Vec::with_capacity(IDS_HEADER + self.body.len() + 4);
         put_u64(&mut out, IDS_MAGIC);
         put_u64(&mut out, generation);
@@ -401,6 +580,7 @@ impl IdFile {
         put_u64(&mut out, self.newest);
         put_u64(&mut out, self.count);
         put_u64(&mut out, self.body.len() as u64);
+        put_u64(&mut out, u64::from(version));
         let crc = crc32c::crc32c(&out);
         put_u32(&mut out, crc);
         out.extend_from_slice(&self.body);
@@ -412,9 +592,14 @@ impl IdFile {
     }
 }
 
-fn write_id_file<D: Dir>(dir: &D, generation: u64, ids: &IdFile, faults: Faults) -> io::Result<()> {
+fn write_id_file<P: Program, D: Dir>(
+    dir: &D,
+    generation: u64,
+    ids: &IdFile,
+    faults: Faults,
+) -> io::Result<()> {
     let mut file = dir.create("ids.tmp")?;
-    file.write_at(0, &ids.encode(generation))?;
+    file.write_at(0, &ids.encode(generation, P::VERSION))?;
     if !faults.id_file_no_flush {
         file.flush()?;
     }
@@ -432,7 +617,12 @@ fn id_file_range<D: Dir>(dir: &D, generation: u64) -> Result<(u64, u64), OpenErr
     file.read_at(0, &mut head)?;
     let mut r = Reader::new(&head);
     let (magic, g, oldest, newest) = (r.u64(), r.u64(), r.u64(), r.u64());
-    let (_count, _len, crc) = (r.u64(), r.u64(), r.u32());
+    let (_count, _len, _version, crc) = (r.u64(), r.u64(), r.u64(), r.u32());
+    if magic == Some(OLD_IDS_MAGIC) {
+        return Err(OpenError::Corrupt(
+            "it was made by an earlier version of dimeDB".into(),
+        ));
+    }
     if magic != Some(IDS_MAGIC)
         || g != Some(generation)
         || crc != Some(crc32c::crc32c(&head[..IDS_HEADER - 4]))
@@ -452,8 +642,9 @@ fn read_id_file<P: Program, D: Dir>(
     let bytes = read_whole(&mut dir.open(&ids_name(generation))?)?;
     let mut r = Reader::new(&bytes);
     let (magic, g, _oldest, _newest) = (r.u64(), r.u64(), r.u64(), r.u64());
-    let (count, len, _) = (r.u64(), r.u64(), r.u32());
-    let (Some(count), Some(len)) = (count, len) else {
+    let (count, len, version, _) = (r.u64(), r.u64(), r.u64(), r.u32());
+    let (Some(count), Some(len), Some(Ok(version))) = (count, len, version.map(u32::try_from))
+    else {
         return Err(damaged());
     };
     let end = usize::try_from(len)
@@ -469,13 +660,23 @@ fn read_id_file<P: Program, D: Dir>(
     {
         return Err(damaged());
     }
+    if version > P::VERSION {
+        return Err(later::<P>(&format!("ID file {generation}"), version));
+    }
+    let unreadable = || {
+        if version == P::VERSION {
+            damaged()
+        } else {
+            cannot_read::<P>("replies", version)
+        }
+    };
     let mut r = Reader::new(&bytes[IDS_HEADER..end]);
     for _ in 0..count {
-        let (id, recorded) = read_record::<P>(&mut r).ok_or_else(damaged)?;
+        let (id, recorded) = read_record::<P>(&mut r, version).ok_or_else(unreadable)?;
         each(id, recorded);
     }
     if !r.is_empty() {
-        return Err(damaged());
+        return Err(unreadable());
     }
     Ok(())
 }
@@ -535,6 +736,7 @@ impl<P: Program> Image<P> {
             now_ms: self.now_ms,
             prev: None,
             prev_seq: 0,
+            version: P::VERSION,
             ..*head
         };
         let mut out = head.start(generation);
@@ -560,6 +762,7 @@ impl<P: Program> Image<P> {
         bytes: &[u8],
         generation: u64,
         window: Option<u64>,
+        threads: usize,
         faults: Faults,
     ) -> Result<(Self, Head), OpenError> {
         let damaged = || OpenError::Corrupt(format!("snapshot {generation} is damaged"));
@@ -573,21 +776,36 @@ impl<P: Program> Image<P> {
         image.seq = head.seq;
         image.now_ms = head.now_ms;
         image
-            .read(&bytes[SNAPSHOT_HEADER..end], faults)
-            .ok_or_else(damaged)?;
+            .read(&bytes[SNAPSHOT_HEADER..end], head.version, threads, faults)
+            .ok_or_else(|| {
+                if head.version == P::VERSION {
+                    damaged()
+                } else {
+                    cannot_read::<P>("state", head.version)
+                }
+            })?;
         Ok((image, head))
     }
 
-    /// Fills this in from the body of a whole snapshot.
-    fn read(&mut self, body: &[u8], faults: Faults) -> Option<()> {
+    /// Fills this in from the body of a whole snapshot that `version` of the
+    /// program wrote.
+    fn read(&mut self, body: &[u8], version: u32, threads: usize, faults: Faults) -> Option<()> {
         let mut r = Reader::new(body);
-        self.state = P::decode_state(&mut r)?;
-        for _ in 0..r.u64()? {
-            let (id, recorded) = read_record::<P>(&mut r)?;
-            if !faults.forget_ids {
-                self.ids.insert(id, recorded);
+        self.state = if version == P::VERSION {
+            P::decode_state(&mut r)?
+        } else {
+            P::upgrade_state(version, &mut r)?
+        };
+        let count = r.u64()?;
+        self.ids.insert_many(threads, |insert| {
+            for _ in 0..count {
+                let (id, recorded) = read_record::<P>(&mut r, version)?;
+                if !faults.forget_ids {
+                    insert(id, recorded);
+                }
             }
-        }
+            Some(())
+        })?;
         r.is_empty().then_some(())
     }
 }
@@ -606,6 +824,9 @@ fn read_delta<P: Program, D: Dir>(
     let bytes = read_whole(&mut dir.open(&snapshot_name(generation))?)?;
     let (head, end) = check_snapshot(&bytes, generation).ok_or_else(damaged)?;
     check_window(&head, window)?;
+    if head.version != P::VERSION {
+        return Err(not_closed(&format!("snapshot {generation}"), head.version));
+    }
     if head.prev.is_none() || head.prev_seq != after {
         return Err(OpenError::Corrupt(format!(
             "snapshot {generation} does not follow the one it builds on"
@@ -616,7 +837,7 @@ fn read_delta<P: Program, D: Dir>(
         change(P::decode_change(&mut r).ok_or_else(damaged)?);
     }
     for _ in 0..r.u64().ok_or_else(damaged)? {
-        let (request_id, recorded) = read_record::<P>(&mut r).ok_or_else(damaged)?;
+        let (request_id, recorded) = read_record::<P>(&mut r, head.version).ok_or_else(damaged)?;
         id(request_id, recorded);
     }
     if !r.is_empty() {
@@ -685,12 +906,13 @@ fn chain<D: Dir>(dir: &D, newest: u64) -> Result<Vec<Link>, OpenError> {
 
 /// The newest snapshot before `limit`, put together with those it builds on, or
 /// nothing at all, which is generation 0. Also returns what that newest one
-/// says besides the state.
+/// says besides the state. `threads` threads may file its request IDs.
 fn load<P: Program, D: Dir>(
     dir: &D,
     names: &[String],
     limit: u64,
     window: Option<u64>,
+    threads: usize,
     faults: Faults,
 ) -> Result<(u64, Image<P>, Option<Head>), OpenError> {
     let newest = names
@@ -702,25 +924,38 @@ fn load<P: Program, D: Dir>(
         return Ok((0, Image::new(window), None));
     };
     let links = chain(dir, found)?;
+    if let Some(link) = links.iter().find(|l| l.head.version > P::VERSION) {
+        let file = format!("snapshot {}", link.generation);
+        return Err(later::<P>(&file, link.head.version));
+    }
+    // Before the whole one is read: the deltas are what stands in the way.
+    if links.len() > 1
+        && let Some(link) = links.iter().rfind(|l| l.head.version != P::VERSION)
+    {
+        let file = format!("snapshot {}", link.generation);
+        return Err(not_closed(&file, link.head.version));
+    }
     let whole = links[0].generation;
     let bytes = read_whole(&mut dir.open(&snapshot_name(whole))?)?;
     // It was flushed before it was given its name, so no crash damages it.
-    let (mut image, mut head) = Image::<P>::decode(&bytes, whole, window, faults)?;
+    let (mut image, mut head) = Image::<P>::decode(&bytes, whole, window, threads, faults)?;
     drop(bytes);
     for link in &links[1..] {
         let after = image.seq;
-        head = read_delta::<P, D>(
-            dir,
-            link.generation,
-            after,
-            window,
-            |change| P::apply(&mut image.state, &change),
-            |id, recorded| {
-                if !faults.forget_ids {
-                    image.ids.insert(id, recorded);
-                }
-            },
-        )?;
+        head = image.ids.insert_many(threads, |insert| {
+            read_delta::<P, D>(
+                dir,
+                link.generation,
+                after,
+                window,
+                |change| P::apply(&mut image.state, &change),
+                |id, recorded| {
+                    if !faults.forget_ids {
+                        insert(id, recorded);
+                    }
+                },
+            )
+        })?;
         image.ids.forget_before(head.horizon);
         image.seq = head.seq;
         image.now_ms = head.now_ms;
@@ -786,6 +1021,12 @@ pub fn find<P: Program, D: Dir>(
             Err(e) => return Err(e.into()),
         };
         let first_seq = log::first_seq(&mut file)?;
+        // An earlier version's log with changes in it is only here because a
+        // removal was cut short: its IDs are in an ID file, or older than what
+        // is on record.
+        if log::version(&mut file)? < P::VERSION {
+            continue;
+        }
         let mut found = None;
         Log::open::<P>(file, faults, g, first_seq, false, |entry| {
             if entry.request_id == request_id && found.is_none() {
@@ -867,6 +1108,8 @@ pub struct Store<D: Dir> {
     generation: u64,
     log_size: u64,
     max_batch: usize,
+    /// Of the program, which new logs record.
+    version: u32,
     faults: Faults,
     /// Starting a new log failed.
     failed: bool,
@@ -874,6 +1117,36 @@ pub struct Store<D: Dir> {
     inline_logs: u64,
     /// From the snapshot recovered from.
     kept_from: u64,
+    /// The newest time on disk, which recovery will start from.
+    stored_ms: u64,
+    opening: OpenTimes,
+}
+
+/// Where the time went in opening a database, in microseconds. Only measured
+/// and reported: nothing depends on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenTimes {
+    /// Listing the files, removing unfinished ones and syncing the directory.
+    pub files_us: u64,
+    /// Reading the snapshots and putting the state together from them,
+    /// request IDs included.
+    pub snapshots_us: u64,
+    /// Reading the ID files that hold IDs not yet expired.
+    pub id_files_us: u64,
+    /// Reading and applying the logs after the snapshot, but the newest.
+    pub logs_us: u64,
+    /// The newest log: reading it, looking for frames in the rest of it,
+    /// writing zeros there and flushing. Or starting a log, if it is not to
+    /// be written to.
+    pub newest_log_us: u64,
+    /// Copying the state for readers.
+    pub copy_us: u64,
+    /// All of it.
+    pub total_us: u64,
+}
+
+fn micros(since: Instant) -> u64 {
+    since.elapsed().as_micros() as u64
 }
 
 pub(crate) struct Recovered<P: Program, D: Dir> {
@@ -889,6 +1162,8 @@ pub(crate) fn open<P: Program, D: Dir>(
     window: Option<u64>,
     faults: Faults,
 ) -> Result<Recovered<P, D>, OpenError> {
+    let mut times = OpenTimes::default();
+    let begin = Instant::now();
     let log_size = whole_blocks(log_size);
     let max_batch = (log_size - BLOCK as u64).min(MAX_BATCH as u64) as usize;
     let names = dir.list()?;
@@ -902,8 +1177,14 @@ pub(crate) fn open<P: Program, D: Dir>(
     }
     // What was listed may not be sure to last yet.
     dir.sync()?;
+    times.files_us = micros(begin);
 
-    let (from, mut image, head) = load::<P, D>(&dir, &names, u64::MAX, window, faults)?;
+    let at = Instant::now();
+    // Nothing else is waiting for the processors yet.
+    let threads = load_threads();
+    let (from, mut image, head) = load::<P, D>(&dir, &names, u64::MAX, window, threads, faults)?;
+    times.snapshots_us = micros(at);
+    let at = Instant::now();
     let kept_from = match head {
         Some(h) if h.window == 0 && window.is_some() => switch_floor(&image),
         Some(h) => h.kept_from,
@@ -911,21 +1192,28 @@ pub(crate) fn open<P: Program, D: Dir>(
     };
     if let Some(head) = head.filter(|h| h.window != 0) {
         let present: HashSet<u64> = names.iter().filter_map(|n| generation(n, "ids-")).collect();
-        for g in head.ids_from..from {
-            if !present.contains(&g) {
-                return Err(OpenError::Corrupt(format!("ID file {g} is missing")));
-            }
-            // Older ones are only there to be looked up.
-            if faults.skip_id_files || id_file_range(&dir, g)?.1 < image.ids.horizon() {
-                continue;
-            }
-            read_id_file::<P, D>(&dir, g, |id, recorded| {
-                if !faults.forget_ids {
-                    image.ids.insert(id, recorded);
+        let horizon = image.ids.horizon();
+        image
+            .ids
+            .insert_many(threads, |insert| -> Result<(), OpenError> {
+                for g in head.ids_from..from {
+                    if !present.contains(&g) {
+                        return Err(OpenError::Corrupt(format!("ID file {g} is missing")));
+                    }
+                    // Older ones are only there to be looked up.
+                    if faults.skip_id_files || id_file_range(&dir, g)?.1 < horizon {
+                        continue;
+                    }
+                    read_id_file::<P, D>(&dir, g, |id, recorded| {
+                        if !faults.forget_ids {
+                            insert(id, recorded);
+                        }
+                    })?;
                 }
+                Ok(())
             })?;
-        }
     }
+    times.id_files_us = micros(at);
     let mut logs: Vec<u64> = names.iter().filter_map(|n| generation(n, "log-")).collect();
     let empty = logs.is_empty() && !names.iter().any(|n| n.starts_with("snapshot-"));
     // Older ones were left by a removal that a crash cut short.
@@ -938,8 +1226,13 @@ pub(crate) fn open<P: Program, D: Dir>(
     }
 
     let mut current = None;
+    let mut at = Instant::now();
     for (i, &g) in logs.iter().enumerate() {
         let newest = i + 1 == logs.len();
+        if newest {
+            times.logs_us = micros(at);
+            at = Instant::now();
+        }
         let skip = faults.skip_log && i == 0 && !newest;
         let file = dir.open(&log_name(g))?;
         let first_seq = image.seq + 1;
@@ -951,6 +1244,7 @@ pub(crate) fn open<P: Program, D: Dir>(
             }
         })?;
         debug_assert_eq!(next_seq, image.seq + 1);
+        image.now_ms = image.now_ms.max(log.time_ms());
         current = Some((g, log));
     }
 
@@ -959,12 +1253,25 @@ pub(crate) fn open<P: Program, D: Dir>(
     }
 
     let (generation, log, inline) = match current {
-        Some((g, log)) => (g, log, 0),
-        None => {
-            let (log, inline) = start_log(&dir, 0, 1, log_size, max_batch, faults)?;
-            (0, log, u64::from(inline))
+        Some((g, log)) if log.version() == P::VERSION => (g, log, 0),
+        // There is none yet, or the newest was left empty by an earlier
+        // version, and stays as it is.
+        older => {
+            let g = older.map_or(0, |(g, _)| g + 1);
+            let (log, inline) = start_log(
+                &dir,
+                g,
+                image.seq + 1,
+                log_size,
+                max_batch,
+                P::VERSION,
+                faults,
+            )?;
+            (g, log, u64::from(inline))
         }
     };
+    times.newest_log_us = micros(at);
+    times.total_us = micros(begin);
     Ok(Recovered {
         store: Store {
             dir,
@@ -972,11 +1279,14 @@ pub(crate) fn open<P: Program, D: Dir>(
             generation,
             log_size,
             max_batch,
+            version: P::VERSION,
             faults,
             failed: false,
             rotations: 0,
             inline_logs: inline,
             kept_from,
+            stored_ms: image.now_ms,
+            opening: times,
         },
         image,
     })
@@ -990,10 +1300,11 @@ fn start_log<D: Dir>(
     first_seq: u64,
     log_size: u64,
     max_batch: usize,
+    version: u32,
     faults: Faults,
 ) -> io::Result<(Log<D::File>, bool)> {
     let id = dir.new_id()?;
-    let header = log::header(id, generation, first_seq, log_size, max_batch);
+    let header = log::header(id, generation, first_seq, log_size, max_batch, version);
     let spare = match dir.open(SPARE) {
         // One of another size was left by other settings, or by a crash.
         Ok(mut file) => (file.len()? == log_size).then_some(file),
@@ -1016,7 +1327,8 @@ fn start_log<D: Dir>(
     if !faults.rotate_no_sync {
         dir.sync()?;
     }
-    Ok((Log::fresh(file, id, log_size, max_batch, faults), inline))
+    let log = Log::fresh(file, id, log_size, max_batch, version, faults);
+    Ok((log, inline))
 }
 
 impl<D: Dir> Store<D> {
@@ -1047,38 +1359,73 @@ impl<D: Dir> Store<D> {
 
     /// What became of a request ID made since this is on record, as of
     /// opening.
+    /// Where the time went in opening.
+    pub fn open_times(&self) -> OpenTimes {
+        self.opening
+    }
+
+    /// Counts the time taken to copy the state for readers.
+    pub(crate) fn note_copy(&mut self, copy_us: u64) {
+        self.opening.copy_us = copy_us;
+        self.opening.total_us += copy_us;
+    }
+
     pub fn kept_from(&self) -> u64 {
         self.kept_from
     }
 
-    /// Writes one batch and flushes it, starting a new log first if need be.
-    pub fn append(&mut self, first_seq: u64, count: u32, payload: &[u8]) -> io::Result<()> {
+    /// Writes one batch, judged by times up to `time_ms`, and flushes it,
+    /// starting a new log first if need be.
+    pub fn append(
+        &mut self,
+        first_seq: u64,
+        count: u32,
+        payload: &[u8],
+        time_ms: u64,
+    ) -> io::Result<()> {
         if self.is_poisoned() {
             return Err(io::Error::other("an earlier write or flush failed"));
         }
         if !self.log.fits(payload.len()) {
-            let next = self.generation + 1;
-            match start_log(
-                &self.dir,
-                next,
-                first_seq,
-                self.log_size,
-                self.max_batch,
-                self.faults,
-            ) {
-                Ok((log, inline)) => {
-                    self.log = log;
-                    self.generation = next;
-                    self.rotations += 1;
-                    self.inline_logs += u64::from(inline);
-                }
-                Err(e) => {
-                    self.failed = true;
-                    return Err(e);
-                }
+            self.rotate(first_seq)?;
+        }
+        self.log.append(first_seq, count, payload, time_ms)?;
+        self.stored_ms = self.stored_ms.max(time_ms);
+        Ok(())
+    }
+
+    /// The newest time on disk: a recovery starts from no earlier one.
+    pub fn stored_ms(&self) -> u64 {
+        self.stored_ms
+    }
+
+    /// Starts the next log now. `first_seq` is the next change's.
+    pub fn rotate(&mut self, first_seq: u64) -> io::Result<()> {
+        if self.is_poisoned() {
+            return Err(io::Error::other("an earlier write or flush failed"));
+        }
+        let next = self.generation + 1;
+        match start_log(
+            &self.dir,
+            next,
+            first_seq,
+            self.log_size,
+            self.max_batch,
+            self.version,
+            self.faults,
+        ) {
+            Ok((log, inline)) => {
+                self.log = log;
+                self.generation = next;
+                self.rotations += 1;
+                self.inline_logs += u64::from(inline);
+                Ok(())
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
             }
         }
-        self.log.append(first_seq, count, payload)
     }
 }
 
@@ -1166,7 +1513,7 @@ fn id_file_ranges<D: Dir>(dir: &D, logs: Range<u64>) -> Result<Vec<(u64, u64)>, 
 /// Reads the closed logs `logs`, which follow change `seq`, handing every entry
 /// to `each`. With a window, writes each log's ID file and notes it in `files`.
 /// Returns the last change in them, having checked that the next log starts
-/// where they end.
+/// where they end, and the newest time their frames record.
 fn read_closed_logs<P: Program, D: Dir>(
     dir: &D,
     logs: Range<u64>,
@@ -1175,19 +1522,21 @@ fn read_closed_logs<P: Program, D: Dir>(
     faults: Faults,
     files: &mut Vec<(u64, u64)>,
     mut each: impl FnMut(Entry<P>),
-) -> Result<u64, OpenError> {
+) -> Result<(u64, u64), OpenError> {
+    let mut time_ms = 0;
     for g in logs.clone() {
         let file = dir.open(&log_name(g))?;
         let mut ids = IdFile::new();
-        let (_, next) = Log::open::<P>(file, faults, g, seq + 1, false, |entry| {
+        let (log, next) = Log::open::<P>(file, faults, g, seq + 1, false, |entry| {
             if window.is_some() {
                 ids.push(&entry);
             }
             each(entry)
         })?;
         seq = next - 1;
+        time_ms = time_ms.max(log.time_ms());
         if window.is_some() {
-            write_id_file(dir, g, &ids, faults)?;
+            write_id_file::<P, D>(dir, g, &ids, faults)?;
             files.push((g, ids.newest));
         }
     }
@@ -1205,7 +1554,7 @@ fn read_closed_logs<P: Program, D: Dir>(
     if window.is_some() && !logs.is_empty() {
         dir.sync()?;
     }
-    Ok(seq)
+    Ok((seq, time_ms))
 }
 
 /// What the snapshot of `up_to` says about request IDs with a window. `so_far`
@@ -1305,10 +1654,12 @@ pub fn build_snapshot<P: Program, D: Dir>(
         && policy.max_deltas > 0
     {
         let links = chain(dir, newest)?;
-        // A change of window starts again from the whole state.
+        // A change of window or of the program's version starts again from
+        // the whole state.
         let same = links
             .last()
-            .is_some_and(|l| l.head.window == window.unwrap_or(0));
+            .is_some_and(|l| l.head.window == window.unwrap_or(0))
+            && links.iter().all(|l| l.head.version == P::VERSION);
         if same
             && let Some(built) =
                 build_delta::<P, D>(dir, up_to, limits, times, faults, policy, &links)?
@@ -1316,8 +1667,49 @@ pub fn build_snapshot<P: Program, D: Dir>(
             return Ok(Some(built));
         }
     }
+    write_whole::<P, D>(dir, &names, up_to, limits, times, faults).map(Some)
+}
 
-    let (from, mut image, base) = load::<P, D>(dir, &names, up_to + 1, window, faults)?;
+/// Writes the whole state as the snapshot of `up_to`, as [`build_snapshot`]
+/// does when one is due, also in place of a delta of `up_to`. Returns `None`
+/// if that snapshot is already whole, and made with these settings by this
+/// version of the program.
+pub fn build_whole<P: Program, D: Dir>(
+    dir: &D,
+    up_to: u64,
+    limits: &Limits,
+    times: Times,
+    faults: Faults,
+) -> Result<Option<Built>, OpenError> {
+    let names = dir.list()?;
+    if names
+        .iter()
+        .any(|n| generation(n, "snapshot-") == Some(up_to))
+    {
+        let (head, _) = snapshot_header(dir, up_to)?;
+        if head.prev.is_none()
+            && head.version == P::VERSION
+            && head.window == limits.retry_window_ms.unwrap_or(0)
+        {
+            return Ok(None);
+        }
+    }
+    write_whole::<P, D>(dir, &names, up_to, limits, times, faults).map(Some)
+}
+
+/// The whole state after every log before `up_to`, put together from the
+/// files, and written as its snapshot.
+fn write_whole<P: Program, D: Dir>(
+    dir: &D,
+    names: &[String],
+    up_to: u64,
+    limits: &Limits,
+    times: Times,
+    faults: Faults,
+) -> Result<Built, OpenError> {
+    let window = limits.retry_window_ms;
+    // On one thread: this runs beside the application.
+    let (from, mut image, base) = load::<P, D>(dir, names, up_to + 1, window, 1, faults)?;
     let switched = window.is_some() && base.is_some_and(|b| b.window == 0);
     let floor = if switched { switch_floor(&image) } else { 0 };
     // The ID files this one may rely on, and when the newest ID in each was
@@ -1327,19 +1719,15 @@ pub fn build_snapshot<P: Program, D: Dir>(
         None => Vec::new(),
     };
     let seq = image.seq;
-    read_closed_logs::<P, D>(
-        dir,
-        from..up_to,
-        seq,
-        window,
-        faults,
-        &mut files,
-        |entry| match window {
-            // The IDs go to an ID file instead.
-            Some(_) => image.advance(&entry),
-            None => image.apply(entry, faults),
-        },
-    )?;
+    let (_, time_ms) =
+        read_closed_logs::<P, D>(dir, from..up_to, seq, window, faults, &mut files, |entry| {
+            match window {
+                // The IDs go to an ID file instead.
+                Some(_) => image.advance(&entry),
+                None => image.apply(entry, faults),
+            }
+        })?;
+    image.now_ms = image.now_ms.max(time_ms);
 
     let head = match window {
         None => Head {
@@ -1358,13 +1746,13 @@ pub fn build_snapshot<P: Program, D: Dir>(
     };
     let bytes = image.encode(up_to, &head);
     write_snapshot(dir, up_to, &bytes, faults)?;
-    Ok(Some(Built {
+    Ok(Built {
         bytes: bytes.len() as u64,
         room: bytes.len() as u64,
         full: true,
         delta: false,
         kept_from: head.kept_from,
-    }))
+    })
 }
 
 /// Writes the snapshot of `up_to` as the changes since the last of `links`, or,
@@ -1406,7 +1794,7 @@ fn build_delta<P: Program, D: Dir>(
         None => Vec::new(),
     };
     let mut now_ms = last.head.now_ms;
-    let seq = read_closed_logs::<P, D>(
+    let (seq, time_ms) = read_closed_logs::<P, D>(
         dir,
         last.generation..up_to,
         last.head.seq,
@@ -1424,6 +1812,7 @@ fn build_delta<P: Program, D: Dir>(
             }
         },
     )?;
+    now_ms = now_ms.max(time_ms);
 
     let on = if merge { whole } else { last };
     let about_ids = match window {
@@ -1444,6 +1833,7 @@ fn build_delta<P: Program, D: Dir>(
         now_ms,
         prev: Some(on.generation),
         prev_seq: on.head.seq,
+        version: P::VERSION,
         ..about_ids
     };
     let mut bytes = head.start(up_to);
@@ -1497,6 +1887,127 @@ fn renew<D: Dir>(
         delta: false,
         kept_from: head.kept_from,
     })
+}
+
+/// What [`backup`] copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Copied {
+    /// The log the copy starts writing to, empty in it: it holds every change
+    /// stored before that log.
+    pub generation: u64,
+    /// Files written.
+    pub files: u64,
+    /// Bytes in them.
+    pub bytes: u64,
+}
+
+/// The name a backup's file has until it is complete.
+const BACKUP_TMP: &str = "backup.tmp";
+
+/// Copies to `to`, which must be empty, what recovery needs of the state before
+/// log `up_to`, which must have been started: the newest snapshot up to it and
+/// those it builds on, the ID files it names, the logs from it to `up_to`, and
+/// log `up_to` with nothing in it. Opened, the copy is the database as it was
+/// when that log was started.
+///
+/// Only reads `dir`. Must not run beside [`build_snapshot`], [`build_whole`]
+/// or [`prune`], which replace and remove what it copies; [`Store::append`] and
+/// [`Store::rotate`] may run beside it.
+///
+/// Every file is flushed and its name synced before the next is written, the
+/// empty log first and the newest snapshot last. Cut short, the copy refuses to
+/// open, or opens empty if not even the first file lasted.
+pub fn backup<D: Dir, B: Dir>(
+    dir: &D,
+    to: &B,
+    up_to: u64,
+    faults: Faults,
+) -> Result<Copied, OpenError> {
+    if to.list()?.iter().any(|n| n != "LOCK") {
+        return Err(OpenError::Settings(
+            "a backup must be made in an empty directory".into(),
+        ));
+    }
+    let newest = dir
+        .list()?
+        .iter()
+        .filter_map(|n| generation(n, "snapshot-"))
+        .filter(|&g| g <= up_to)
+        .max();
+    let links = match newest {
+        Some(g) => chain(dir, g)?,
+        None => Vec::new(),
+    };
+    let from = newest.unwrap_or(0);
+    let mut copied = Copied {
+        generation: up_to,
+        files: 0,
+        bytes: 0,
+    };
+
+    // The log to go on with, as it was started. Every later file is needed to
+    // reach it, so until the last is there, the copy does not open.
+    let mut log = dir.open(&log_name(up_to))?;
+    let len = log.len()?.next_multiple_of(BLOCK as u64);
+    let mut header = vec![0; BLOCK];
+    log.read_at(0, &mut header)?;
+    let mut file = to.create(BACKUP_TMP)?;
+    file.write_at(0, &header)?;
+    // Unwritten space reads as zeros.
+    if len > BLOCK as u64 {
+        file.write_at(len - BLOCK as u64, &[0; BLOCK])?;
+    }
+    finish(to, file, &log_name(up_to), faults)?;
+    copied.files += 1;
+    copied.bytes += len;
+
+    let mut names: Vec<String> = (from..up_to).map(log_name).collect();
+    if let Some(head) = links.last().map(|l| l.head).filter(|h| h.window != 0) {
+        names.extend((head.ids_from..from).map(ids_name));
+    }
+    // The whole one first, and the newest last.
+    names.extend(links.iter().map(|l| snapshot_name(l.generation)));
+    for name in names {
+        copied.bytes += copy_file(dir, to, &name, faults)?;
+        copied.files += 1;
+    }
+    if !faults.backup_no_sync {
+        to.sync()?;
+    }
+    Ok(copied)
+}
+
+/// Copies one file of `dir` to `to`, and says how long it is.
+fn copy_file<D: Dir, B: Dir>(
+    dir: &D,
+    to: &B,
+    name: &str,
+    faults: Faults,
+) -> Result<u64, OpenError> {
+    let mut from = dir.open(name)?;
+    let len = from.len()?;
+    let mut file = to.create(BACKUP_TMP)?;
+    let mut chunk = vec![0; (1 << 20).min(len as usize)];
+    let mut at = 0;
+    while at < len {
+        let n = (len - at).min(chunk.len() as u64) as usize;
+        from.read_at(at, &mut chunk[..n])?;
+        file.write_at(at, &chunk[..n])?;
+        at += n as u64;
+    }
+    finish(to, file, name, faults)?;
+    Ok(len)
+}
+
+/// Gives a copied file its name, once it is sure to last, and makes sure the
+/// name lasts before anything else is copied.
+fn finish<B: Dir>(to: &B, mut file: B::File, name: &str, faults: Faults) -> io::Result<()> {
+    file.flush()?;
+    to.rename(BACKUP_TMP, name)?;
+    if !faults.backup_no_sync {
+        to.sync()?;
+    }
+    Ok(())
 }
 
 /// Removes what the newest snapshot up to `up_to` makes unnecessary. Only call
@@ -1557,4 +2068,58 @@ fn remove_unneeded<D: Dir>(
         }
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The simulator's databases are too small to fill a batch or start
+    /// threads, so this does.
+    #[test]
+    fn filing_ids_together_keeps_what_one_at_a_time_would() {
+        // More than a batch, then enough again to be worth threads.
+        const COUNT: u64 = (LOAD_BATCH + 3 * LOAD_ALONE) as u64;
+        // The last IDs repeat the first, which the later must replace.
+        const KEYS: u64 = COUNT - 1000;
+        let id = |n: u64| {
+            let key = n % KEYS;
+            u128::from(1000 + key / 50_000 * 10) << 80 | u128::from(key)
+        };
+        let recorded = |n: u64| Recorded {
+            command_hash: id(n),
+            seq: n,
+            reply: n,
+        };
+        // Without a window, and with one whose horizon is past some of them.
+        for window in [None, Some(320)] {
+            let mut one: Ids<u64> = Ids::new(window);
+            one.forget_before(1055);
+            for n in 0..COUNT {
+                one.insert(id(n), recorded(n));
+            }
+            for threads in [1, 3, 8] {
+                let mut many: Ids<u64> = Ids::new(window);
+                many.forget_before(1055);
+                many.insert_many(threads, |insert| {
+                    for n in 0..COUNT {
+                        insert(id(n), recorded(n));
+                    }
+                });
+                for n in 0..KEYS {
+                    assert_eq!(
+                        many.get(id(n)).map(|r| r.seq),
+                        one.get(id(n)).map(|r| r.seq),
+                        "ID {n}, {threads} threads, window {window:?}"
+                    );
+                }
+                assert_eq!(many.iter().count(), one.iter().count());
+            }
+            let kept = one.iter().count() as u64;
+            match window {
+                None => assert_eq!(kept, KEYS),
+                Some(_) => assert!(0 < kept && kept < KEYS, "{kept}"),
+            }
+        }
+    }
 }

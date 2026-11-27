@@ -91,7 +91,8 @@ impl FileDir {
     }
 }
 
-fn sync_parent(path: &Path) -> io::Result<()> {
+/// Makes sure that a creation, rename or removal of `path` lasts.
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => File::open(p)?.sync_all(),
         Some(_) => File::open(".")?.sync_all(),

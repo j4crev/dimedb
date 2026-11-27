@@ -5,7 +5,11 @@
 //! flush was running (group commit). Readers share the published state. The
 //! housekeeper thread keeps a spare log ready, makes a snapshot whenever a log
 //! is closed (usually of what changed), removes the files no longer needed, and
-//! refuses new changes when the files reach their limit.
+//! refuses new changes when the files reach their limit. When more closed logs
+//! than [`Options::max_pending_logs`] wait for a snapshot, the flusher waits for
+//! the housekeeper to catch up. On [`Engine::close`], the flusher starts an
+//! empty log, and the housekeeper's last job is a snapshot of the whole state
+//! before it.
 
 use std::future::Future;
 use std::io;
@@ -22,7 +26,7 @@ use crate::core::{self, Faults, Limits, Outcome, Publisher, Writer, key_time};
 use crate::disk::{Dir, FileDir};
 use crate::log::OpenError;
 use crate::program::Program;
-use crate::store::{self, SnapshotPolicy, Store, Times};
+use crate::store::{self, Copied, OpenTimes, SnapshotPolicy, Store, Times};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -34,6 +38,11 @@ pub struct Options {
     /// many bytes. Checked whenever a log is closed, and every second while
     /// full.
     pub disk_limit: Option<u64>,
+    /// Closed logs that may wait for a snapshot. When a log is closed with more
+    /// waiting, the flusher waits until the snapshot catches up, which holds up
+    /// every writer and lookup but not reads. `None` never waits, and logs can
+    /// pile up.
+    pub max_pending_logs: Option<u64>,
     /// When a snapshot holds the whole state, and when only what changed.
     pub snapshots: SnapshotPolicy,
 }
@@ -44,6 +53,7 @@ impl Default for Options {
             log_size: 64 << 20,
             limits: Limits::default(),
             disk_limit: None,
+            max_pending_logs: Some(4),
             snapshots: SnapshotPolicy::default(),
         }
     }
@@ -123,6 +133,13 @@ pub struct Stats {
     pub disk_bytes: u64,
     /// New changes are being refused, for the disk limit.
     pub full: bool,
+    /// Times the flusher waited for a snapshot to catch up, counted when the
+    /// wait starts.
+    pub stalls: u64,
+    /// Time spent so, counted when each wait ends.
+    pub stalled_ms: u64,
+    /// Where the time went in opening.
+    pub open: OpenTimes,
 }
 
 /// Where outcomes go. `send` may be followed by more; `wake` says that the
@@ -290,6 +307,11 @@ struct Front<P: Program> {
     /// The flusher is waiting for `work`.
     idle: bool,
     shutdown: bool,
+    /// The database is being closed: start an empty log before stopping.
+    close: bool,
+    /// New logs asked for, for backups, and those started.
+    new_logs_asked: u64,
+    new_logs_done: u64,
 }
 
 struct Shared<P: Program> {
@@ -303,6 +325,10 @@ struct Shared<P: Program> {
     house: Mutex<House>,
     /// There is a new log, or it is time to stop.
     chores: Condvar,
+    /// A snapshot was made, or no more will be.
+    caught_up: Condvar,
+    stalls: AtomicU64,
+    stalled_ms: AtomicU64,
     batches: AtomicU64,
     changes: AtomicU64,
     rotations: AtomicU64,
@@ -317,6 +343,7 @@ struct Shared<P: Program> {
     full: AtomicBool,
     /// What became of a request ID made since this is on record.
     kept_from: AtomicU64,
+    open: OpenTimes,
     /// Searches the files for a request ID.
     find: Find<P>,
 }
@@ -328,7 +355,54 @@ type Find<P> =
 struct House {
     /// The generation of the log being written.
     generation: u64,
+    /// The newest generation known to have its snapshot: every log before it is
+    /// in one.
+    snapshotted: u64,
     shutdown: bool,
+    /// Before stopping, write the whole state to the snapshot of `generation`.
+    whole: bool,
+    /// Backups to make, before anything else.
+    backups: Vec<BackupJob>,
+    /// The housekeeper has stopped, and makes no more.
+    gone: bool,
+}
+
+/// A backup for the housekeeper to make.
+struct BackupJob {
+    to: FileDir,
+    answer: Sender<Result<Copied, OpenError>>,
+}
+
+/// Why a backup was not made.
+#[derive(Debug)]
+pub enum BackupError {
+    Stopped,
+    /// The files could not be read or written, or the place for the copy is
+    /// taken.
+    Files(OpenError),
+}
+
+impl std::fmt::Display for BackupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BackupError::Stopped => Stopped.fmt(f),
+            BackupError::Files(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for BackupError {}
+
+impl From<Stopped> for BackupError {
+    fn from(_: Stopped) -> Self {
+        BackupError::Stopped
+    }
+}
+
+impl From<io::Error> for BackupError {
+    fn from(e: io::Error) -> Self {
+        BackupError::Files(e.into())
+    }
 }
 
 pub struct Engine<P: Program> {
@@ -363,6 +437,9 @@ impl<P: Program> Engine<P> {
                 writer,
                 idle: false,
                 shutdown: false,
+                close: false,
+                new_logs_asked: 0,
+                new_logs_done: 0,
             }),
             work: Condvar::new(),
             room: Condvar::new(),
@@ -370,9 +447,16 @@ impl<P: Program> Engine<P> {
             stopped: AtomicBool::new(false),
             house: Mutex::new(House {
                 generation: store.generation(),
+                snapshotted: 0,
                 shutdown: false,
+                whole: false,
+                backups: Vec::new(),
+                gone: false,
             }),
             chores: Condvar::new(),
+            caught_up: Condvar::new(),
+            stalls: AtomicU64::new(0),
+            stalled_ms: AtomicU64::new(0),
             batches: AtomicU64::new(0),
             changes: AtomicU64::new(0),
             rotations: AtomicU64::new(0),
@@ -386,6 +470,7 @@ impl<P: Program> Engine<P> {
             disk_bytes: AtomicU64::new(0),
             full: AtomicBool::new(false),
             kept_from: AtomicU64::new(store.kept_from()),
+            open: store.open_times(),
             find: {
                 let dir = dir.clone();
                 Box::new(move |id| store::find::<P, D>(&dir, id, Faults::default()))
@@ -401,7 +486,7 @@ impl<P: Program> Engine<P> {
             let shared = shared.clone();
             thread::Builder::new()
                 .name("dimedb-flush".into())
-                .spawn(move || flush_loop(store, shared))?
+                .spawn(move || flush_loop(store, shared, options.max_pending_logs))?
         };
         Ok(Engine {
             shared,
@@ -413,7 +498,8 @@ impl<P: Program> Engine<P> {
     /// Judges a command and queues its changes. Exactly one outcome arrives on
     /// `to`, labelled `tag`, unless this returns an error, in which case none
     /// does. One thread can have any number of commands outstanding; this
-    /// blocks only when a batch is full, until the flusher takes it.
+    /// blocks only when a batch is full, until the flusher takes it, which can
+    /// include a wait for a snapshot ([`Options::max_pending_logs`]).
     pub fn submit(
         &self,
         request_id: u128,
@@ -498,7 +584,8 @@ impl<P: Program> Engine<P> {
     /// The command is submitted before this returns: dropping the future does
     /// not withdraw it, and awaiting several submits nothing new. Like
     /// [`Engine::submit`], this can block the calling thread while a batch is
-    /// full, until the flusher takes it, which is as long as a flush takes.
+    /// full, until the flusher takes it: as long as a flush takes, or longer
+    /// while it waits for a snapshot ([`Options::max_pending_logs`]).
     pub fn call_async(&self, request_id: u128, command: P::Command) -> Pending<P::Reply> {
         let slot = Slot::new();
         if let Err(stopped) = self.submit(request_id, command, 0, slot.clone()) {
@@ -526,6 +613,148 @@ impl<P: Program> Engine<P> {
         Lookups(self.shared.clone())
     }
 
+    /// Copies the database, while it runs, to the directory `to`, which must not
+    /// exist. The copy holds everything acknowledged before this was called,
+    /// and perhaps some of what came after: open it as a database of its own.
+    ///
+    /// It is made in `<to>.partial` and renamed to `to` once it is sure to last.
+    /// A copy cut short by a crash is left there, and stops the next backup
+    /// until it is removed. Any other failure removes it.
+    ///
+    /// Starts a new log first. While the copy is made no snapshot is, which
+    /// can hold up writers ([`Options::max_pending_logs`]). The copy is about
+    /// as large as the database's files, with one log, the last, written as
+    /// holes.
+    pub fn backup(&self, to: &Path) -> Result<Copied, BackupError> {
+        if self.is_stopped() {
+            return Err(BackupError::Stopped);
+        }
+        let taken = |path: &Path, why: &str| {
+            let why = format!("{} {why}", path.display());
+            Err(BackupError::Files(
+                io::Error::new(io::ErrorKind::AlreadyExists, why).into(),
+            ))
+        };
+        let Some(name) = to.file_name() else {
+            return taken(to, "cannot be made into a backup");
+        };
+        let mut partial = name.to_os_string();
+        partial.push(".partial");
+        let partial = to.with_file_name(partial);
+        if to.exists() {
+            return taken(to, "exists already");
+        }
+        if partial.exists() {
+            return taken(
+                &partial,
+                "exists: a backup was cut short there, so remove it",
+            );
+        }
+        let dest = FileDir::open(&partial)?;
+        let copied = match self.new_log() {
+            Ok(()) => self.copy_to(dest),
+            Err(stopped) => Err(stopped.into()),
+        };
+        let finished = copied.and_then(|copied| -> Result<Copied, BackupError> {
+            std::fs::rename(&partial, to)?;
+            crate::disk::sync_parent(to)?;
+            Ok(copied)
+        });
+        if finished.is_err() && partial.exists() {
+            let _ = std::fs::remove_dir_all(&partial);
+        }
+        finished
+    }
+
+    /// Has the flusher start a new log, after everything accepted so far.
+    fn new_log(&self) -> Result<(), Stopped> {
+        let shared = &*self.shared;
+        let mut front = shared.front.lock().map_err(|_| Stopped)?;
+        front.new_logs_asked += 1;
+        let asked = front.new_logs_asked;
+        if front.idle {
+            front.idle = false;
+            shared.work.notify_one();
+        }
+        while front.new_logs_done < asked && !self.is_stopped() {
+            front = shared.room.wait(front).map_err(|_| Stopped)?;
+        }
+        if self.is_stopped() {
+            return Err(Stopped);
+        }
+        Ok(())
+    }
+
+    /// Has the housekeeper copy the files to `to`, up to the log being written.
+    fn copy_to(&self, to: FileDir) -> Result<Copied, BackupError> {
+        let (answer, answered) = mpsc::channel();
+        {
+            let mut house = self.shared.house.lock().map_err(|_| Stopped)?;
+            if house.gone {
+                return Err(BackupError::Stopped);
+            }
+            house.backups.push(BackupJob { to, answer });
+        }
+        self.shared.chores.notify_one();
+        match answered.recv() {
+            Ok(copied) => copied.map_err(BackupError::Files),
+            Err(_) => Err(BackupError::Stopped),
+        }
+    }
+
+    /// Stores everything accepted, then writes the whole state to a snapshot and
+    /// starts an empty log after it. The next open loads that snapshot (and,
+    /// with a retry window, the ID files still needed) and replays nothing, and
+    /// a later version of the program can open it. Waits for a snapshot in
+    /// progress. `Err` if the disk failed, now or earlier: what was
+    /// acknowledged is kept, but the database may not be ready for a later
+    /// version. Open it with this one and close it again.
+    ///
+    /// Dropping the engine stops it too, without any of that.
+    pub fn close(mut self) -> Result<(), Stopped> {
+        self.stop(true);
+        if self.is_stopped() {
+            Err(Stopped)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Stores everything already accepted and stops the threads, which a second
+    /// call finds done.
+    fn stop(&mut self, close: bool) {
+        if let Some(flusher) = self.flusher.take() {
+            {
+                let mut front = self
+                    .shared
+                    .front
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                front.shutdown = true;
+                front.close = close;
+            }
+            self.shared.work.notify_one();
+            if flusher.join().is_err() {
+                self.shared.stopped.store(true, Ordering::Release);
+            }
+        }
+        if let Some(housekeeper) = self.housekeeper.take() {
+            {
+                let mut house = self
+                    .shared
+                    .house
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                house.shutdown = true;
+                house.whole = close && !self.is_stopped();
+            }
+            self.shared.chores.notify_one();
+            if housekeeper.join().is_err() {
+                self.shared.stopped.store(true, Ordering::Release);
+            }
+        }
+    }
+
     /// Reads the state as it is on disk. Keep `f` short: it delays publishing.
     pub fn read<R>(&self, f: impl FnOnce(&P::State) -> R) -> R {
         let published = self.shared.published.read().expect("publish panicked");
@@ -546,6 +775,9 @@ impl<P: Program> Engine<P> {
             snapshot_room: self.shared.snapshot_room.load(Ordering::Relaxed),
             disk_bytes: self.shared.disk_bytes.load(Ordering::Relaxed),
             full: self.shared.full.load(Ordering::Relaxed),
+            stalls: self.shared.stalls.load(Ordering::Relaxed),
+            stalled_ms: self.shared.stalled_ms.load(Ordering::Relaxed),
+            open: self.shared.open,
         }
     }
 }
@@ -681,24 +913,10 @@ fn conclude<P: Program>(
 
 impl<P: Program> Drop for Engine<P> {
     /// Stores everything already accepted, then stops. A snapshot being made
-    /// is finished first.
+    /// is finished first. See [`Engine::close`] for what a new version of the
+    /// program needs.
     fn drop(&mut self) {
-        match self.shared.front.lock() {
-            Ok(mut front) => front.shutdown = true,
-            Err(poisoned) => poisoned.into_inner().shutdown = true,
-        }
-        self.shared.work.notify_one();
-        if let Some(flusher) = self.flusher.take() {
-            let _ = flusher.join();
-        }
-        match self.shared.house.lock() {
-            Ok(mut house) => house.shutdown = true,
-            Err(poisoned) => poisoned.into_inner().shutdown = true,
-        }
-        self.shared.chores.notify_one();
-        if let Some(housekeeper) = self.housekeeper.take() {
-            let _ = housekeeper.join();
-        }
+        self.stop(false);
     }
 }
 
@@ -708,21 +926,58 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Lets go of a flusher that is waiting for snapshots when no more will be
+/// made, however the housekeeper ends.
+struct Leaving<'a, P: Program>(&'a Shared<P>);
+
+impl<P: Program> Drop for Leaving<'_, P> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.stopped.store(true, Ordering::Release);
+        }
+        // Held so that the flusher cannot be between looking and waiting.
+        let mut house = self.0.house.lock().unwrap_or_else(PoisonError::into_inner);
+        // Dropped, they answer that the database has stopped.
+        house.backups.clear();
+        house.gone = true;
+        self.0.caught_up.notify_all();
+    }
+}
+
 /// Keeps a spare log ready, snapshots closed logs and removes what that makes
 /// unnecessary. Looks once at the start, then whenever there is a new log.
 fn house_loop<P: Program, D: Dir>(dir: D, shared: Arc<Shared<P>>, options: Options) {
+    let _leaving = Leaving(&shared);
     let mut handled = None;
     loop {
-        let (generation, refresh) = {
+        let (generation, refresh, closing) = {
             let Ok(mut house) = shared.house.lock() else {
                 return;
             };
             loop {
                 if house.shutdown {
-                    return;
+                    if !house.whole {
+                        return;
+                    }
+                    break (house.generation, false, true);
+                }
+                // Before the next snapshot: on a busy database there is always
+                // one due, and a backup would wait for ever.
+                if let Some(BackupJob { to, answer }) = house.backups.pop() {
+                    let generation = house.generation;
+                    drop(house);
+                    let copied = store::backup(&dir, &to, generation, Faults::default());
+                    // Unlocked before the caller renames it.
+                    drop(to);
+                    let _ = answer.send(copied);
+                    house = match shared.house.lock() {
+                        Ok(house) => house,
+                        Err(_) => return,
+                    };
+                    continue;
                 }
                 if handled != Some(house.generation) {
-                    break (house.generation, false);
+                    break (house.generation, false, false);
                 }
                 // While full, look again every second: as time passes, ID
                 // files expire.
@@ -740,17 +995,30 @@ fn house_loop<P: Program, D: Dir>(dir: D, shared: Arc<Shared<P>>, options: Optio
                 };
                 house = again;
                 if wait.timed_out() && !house.shutdown && handled == Some(house.generation) {
-                    break (house.generation, true);
+                    break (house.generation, true, false);
                 }
             }
         };
         handled = Some(generation);
-        if let Err(e) = chores::<P, D>(&dir, &shared, options, generation, refresh) {
+        let result = if closing {
+            closing_chores::<P, D>(&dir, &shared, options, generation)
+        } else {
+            chores::<P, D>(&dir, &shared, options, generation, refresh)
+        };
+        if let Err(e) = result {
             // As after any failed flush, nothing more is accepted.
             shared.stopped.store(true, Ordering::Release);
             eprintln!("dimedb: stopping after an error making a snapshot or log: {e}");
             return;
         }
+        if closing {
+            return;
+        }
+        let Ok(mut house) = shared.house.lock() else {
+            return;
+        };
+        house.snapshotted = house.snapshotted.max(generation);
+        shared.caught_up.notify_all();
     }
 }
 
@@ -761,17 +1029,9 @@ fn chores<P: Program, D: Dir>(
     generation: u64,
     refresh: bool,
 ) -> Result<(), OpenError> {
-    let judging = || OpenError::Io(io::Error::other("judging a command panicked"));
     // First, since the next batch may need it.
     store::ensure_spare(dir, options.log_size)?;
-    let times = {
-        let mut front = shared.front.lock().map_err(|_| judging())?;
-        front.writer.tick(now_ms());
-        Times {
-            now_ms: front.writer.now_ms(),
-            horizon: front.writer.horizon(),
-        }
-    };
+    let times = times(shared)?;
     let begin = Instant::now();
     let limits = &options.limits;
     let made = store::build_snapshot::<P, D>(
@@ -795,9 +1055,7 @@ fn chores<P: Program, D: Dir>(
         shared.snapshots.fetch_add(1, Ordering::Relaxed);
     }
     // Either just made, or found when the directory was synced on opening.
-    store::prune(dir, generation, Faults::default(), &mut |kept_from| {
-        shared.kept_from.fetch_max(kept_from, Ordering::SeqCst);
-    })?;
+    prune(dir, shared, generation)?;
 
     let used = store::disk_use(dir)?;
     shared.disk_bytes.store(used, Ordering::Relaxed);
@@ -816,11 +1074,98 @@ fn chores<P: Program, D: Dir>(
     Ok(())
 }
 
-fn flush_loop<P: Program, D: Dir>(mut store: Store<D>, shared: Arc<Shared<P>>) {
+/// The housekeeper's last job when the database is closed: the whole state as
+/// the snapshot of `generation`, the empty log just started.
+fn closing_chores<P: Program, D: Dir>(
+    dir: &D,
+    shared: &Shared<P>,
+    options: Options,
+    generation: u64,
+) -> Result<(), OpenError> {
+    let times = times(shared)?;
+    let limits = &options.limits;
+    store::build_whole::<P, D>(dir, generation, limits, times, Faults::default())?;
+    prune(dir, shared, generation)
+}
+
+fn judging() -> OpenError {
+    OpenError::Io(io::Error::other("judging a command panicked"))
+}
+
+/// The writer's time, brought up to now, and what it refuses.
+fn times<P: Program>(shared: &Shared<P>) -> Result<Times, OpenError> {
+    let mut front = shared.front.lock().map_err(|_| judging())?;
+    front.writer.tick(now_ms());
+    Ok(Times {
+        now_ms: front.writer.now_ms(),
+        horizon: front.writer.horizon(),
+    })
+}
+
+/// Removes what the snapshot of `generation` makes unnecessary.
+fn prune<P: Program, D: Dir>(
+    dir: &D,
+    shared: &Shared<P>,
+    generation: u64,
+) -> Result<(), OpenError> {
+    store::prune(dir, generation, Faults::default(), &mut |kept_from| {
+        shared.kept_from.fetch_max(kept_from, Ordering::SeqCst);
+    })
+}
+
+/// Holds the flusher, and so every writer, while more than `limit` closed logs
+/// wait for a snapshot.
+fn wait_for_snapshots<P: Program>(shared: &Shared<P>, limit: u64) {
+    let Ok(mut house) = shared.house.lock() else {
+        return;
+    };
+    let behind = |house: &House| {
+        house.generation.saturating_sub(house.snapshotted) > limit
+            && !house.shutdown
+            && !shared.stopped.load(Ordering::Acquire)
+    };
+    if !behind(&house) {
+        return;
+    }
+    shared.stalls.fetch_add(1, Ordering::Relaxed);
+    let begin = Instant::now();
+    while behind(&house) {
+        house = match shared.caught_up.wait(house) {
+            Ok(house) => house,
+            Err(_) => return,
+        };
+    }
+    shared
+        .stalled_ms
+        .fetch_add(begin.elapsed().as_millis() as u64, Ordering::Relaxed);
+}
+
+/// What closing asks of the flusher: an empty log, from change `next`, for the
+/// housekeeper to write the whole state before.
+fn start_empty_log<P: Program, D: Dir>(store: &mut Store<D>, shared: &Shared<P>, next: u64) {
+    match store.rotate(next) {
+        // The housekeeper is not woken: it is told to stop next.
+        Ok(()) => {
+            if let Ok(mut house) = shared.house.lock() {
+                house.generation = store.generation();
+            }
+        }
+        Err(e) => {
+            shared.stopped.store(true, Ordering::Release);
+            eprintln!("dimedb: stopping after a disk error: {e}");
+        }
+    }
+}
+
+fn flush_loop<P: Program, D: Dir>(
+    mut store: Store<D>,
+    shared: Arc<Shared<P>>,
+    max_pending_logs: Option<u64>,
+) {
     let mut reported = false;
     let mut wakes = Wakes(Vec::new());
     loop {
-        let batch = {
+        let (batch, new_log) = {
             let mut front = match shared.front.lock() {
                 Ok(front) => front,
                 // Judging panicked, so the state is in doubt. What was already
@@ -832,10 +1177,20 @@ fn flush_loop<P: Program, D: Dir>(mut store: Store<D>, shared: Arc<Shared<P>>) {
                     return;
                 }
             };
-            match front.writer.take_batch() {
-                Some(batch) => batch,
-                None if front.shutdown => return,
-                None => {
+            let batch = front.writer.take_batch();
+            // After the batch just taken, which ends at the last change.
+            let new_log = (front.new_logs_asked > front.new_logs_done)
+                .then(|| (front.new_logs_asked, front.writer.last_seq() + 1));
+            match (batch, new_log) {
+                (None, None) if front.shutdown => {
+                    let (close, next) = (front.close, front.writer.last_seq() + 1);
+                    drop(front);
+                    if close && !store.is_poisoned() {
+                        start_empty_log(&mut store, &shared, next);
+                    }
+                    return;
+                }
+                (None, None) => {
                     front.idle = true;
                     // If it is poisoned, the next lap finds out.
                     if let Ok(mut front) = shared.work.wait(front) {
@@ -843,39 +1198,16 @@ fn flush_loop<P: Program, D: Dir>(mut store: Store<D>, shared: Arc<Shared<P>>) {
                     }
                     continue;
                 }
+                found => found,
             }
         };
-        shared.room.notify_all();
-        let count = batch.len() as u64;
-        let result: io::Result<()> = core::commit(
-            &mut store,
-            batch,
-            Faults::default(),
-            &mut |changes, seq| {
-                // Counted before the replies go out, so a caller that has its
-                // reply finds it included.
-                shared.batches.fetch_add(1, Ordering::Relaxed);
-                shared.changes.fetch_add(count, Ordering::Relaxed);
-                shared
-                    .published
-                    .write()
-                    .expect("a reader panicked while publishing")
-                    .publish(changes, seq)
-            },
-            &mut |ticket: Ticket<P::Reply>, outcome| {
-                // Marked before the caller hears of it, so that whatever it
-                // submits next is refused.
-                if matches!(outcome, Outcome::Unknown) {
-                    shared.stopped.store(true, Ordering::Release);
-                }
-                if let Some(sink) = ticket.answer(outcome) {
-                    wakes.add(sink);
-                }
-            },
-        );
-        // Never retried: after a failed flush nothing is known. Later batches
-        // still come through here so that `commit` answers them.
-        if let Err(e) = result {
+        if let Some(batch) = batch {
+            commit(&mut store, &shared, batch, &mut wakes, &mut reported);
+        }
+        if let Some((_, next)) = new_log
+            && !store.is_poisoned()
+            && let Err(e) = store.rotate(next)
+        {
             shared.stopped.store(true, Ordering::Release);
             if !reported {
                 reported = true;
@@ -885,7 +1217,8 @@ fn flush_loop<P: Program, D: Dir>(mut store: Store<D>, shared: Arc<Shared<P>>) {
         shared
             .inline_logs
             .store(store.inline_logs(), Ordering::Relaxed);
-        if store.rotations() != shared.rotations.load(Ordering::Relaxed) {
+        let rotated = store.rotations() != shared.rotations.load(Ordering::Relaxed);
+        if rotated {
             shared.rotations.store(store.rotations(), Ordering::Relaxed);
             if let Ok(mut house) = shared.house.lock() {
                 house.generation = store.generation();
@@ -893,5 +1226,63 @@ fn flush_loop<P: Program, D: Dir>(mut store: Store<D>, shared: Arc<Shared<P>>) {
             shared.chores.notify_one();
         }
         wakes.wake();
+        // The housekeeper knows of the new log by now.
+        if let Some((asked, _)) = new_log {
+            let mut front = shared.front.lock().unwrap_or_else(PoisonError::into_inner);
+            front.new_logs_done = asked;
+            drop(front);
+            shared.room.notify_all();
+        }
+        // After the replies to what is already stored have gone out.
+        if rotated && let Some(limit) = max_pending_logs {
+            wait_for_snapshots(&shared, limit);
+        }
+    }
+}
+
+/// Stores a batch, publishes it and answers it.
+fn commit<P: Program, D: Dir>(
+    store: &mut Store<D>,
+    shared: &Shared<P>,
+    batch: core::Batch<P, Ticket<P::Reply>>,
+    wakes: &mut Wakes<P::Reply>,
+    reported: &mut bool,
+) {
+    shared.room.notify_all();
+    let count = batch.len() as u64;
+    let result: io::Result<()> = core::commit(
+        store,
+        batch,
+        Faults::default(),
+        &mut |changes, seq| {
+            // Counted before the replies go out, so a caller that has its
+            // reply finds it included.
+            shared.batches.fetch_add(1, Ordering::Relaxed);
+            shared.changes.fetch_add(count, Ordering::Relaxed);
+            shared
+                .published
+                .write()
+                .expect("a reader panicked while publishing")
+                .publish(changes, seq)
+        },
+        &mut |ticket: Ticket<P::Reply>, outcome| {
+            // Marked before the caller hears of it, so that whatever it
+            // submits next is refused.
+            if matches!(outcome, Outcome::Unknown) {
+                shared.stopped.store(true, Ordering::Release);
+            }
+            if let Some(sink) = ticket.answer(outcome) {
+                wakes.add(sink);
+            }
+        },
+    );
+    // Never retried: after a failed flush nothing is known. Later batches
+    // still come through here so that `commit` answers them.
+    if let Err(e) = result {
+        shared.stopped.store(true, Ordering::Release);
+        if !*reported {
+            *reported = true;
+            eprintln!("dimedb: stopping after a disk error: {e}");
+        }
     }
 }

@@ -1,5 +1,6 @@
 //! The database without threads, clocks or files, so that a test can drive
-//! every step in any order.
+//! every step in any order. (Opening a large one starts threads of its own,
+//! which end before it returns.)
 //!
 //! [`Writer`] holds the newest state and turns commands into a [`Batch`].
 //! [`commit`] puts the batch on disk, and only then shows its changes to the
@@ -36,6 +37,8 @@ pub struct Faults {
     pub keep_first_change: bool,
     pub drop_chain: bool,
     pub delta_no_ids: bool,
+    pub unstored_refusals: bool,
+    pub backup_no_sync: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -81,8 +84,7 @@ pub enum Outcome<R> {
     /// This request ID was already used for a different command.
     IdConflict,
     /// The request ID is older than the retry window. Nothing changed now.
-    /// Whether an earlier attempt with it did is no longer known: read the
-    /// state to find out.
+    /// [`crate::Engine::lookup`] says whether an earlier attempt with it did.
     KeyExpired,
     /// The request ID says it was made further in the future than allowed.
     /// Nothing changed.
@@ -105,6 +107,11 @@ pub struct Batch<P: Program, T> {
     payload: Vec<u8>,
     changes: Vec<P::Change>,
     waiters: Vec<(T, Outcome<P::Reply>)>,
+    /// The newest time anything in it was judged by.
+    time_ms: u64,
+    /// The newest time by which a request ID in it was refused as expired. It
+    /// must be on disk before the refusal goes out.
+    refused_ms: u64,
 }
 
 impl<P: Program, T> Batch<P, T> {
@@ -115,6 +122,8 @@ impl<P: Program, T> Batch<P, T> {
             payload: Vec::new(),
             changes: Vec::new(),
             waiters: Vec::new(),
+            time_ms: 0,
+            refused_ms: 0,
         }
     }
 
@@ -189,12 +198,15 @@ pub fn open<P: Program, T, D: Dir>(
     limits: Limits,
     faults: Faults,
 ) -> Result<Opened<P, T, D>, OpenError> {
-    let store::Recovered { store, image } =
+    let store::Recovered { mut store, image } =
         store::open::<P, D>(dir, log_size, limits.retry_window_ms, faults)?;
+    // Measured only, for the report of where opening took its time.
+    let copying = std::time::Instant::now();
     let publisher = Publisher {
         state: image.state.clone(),
         seq: image.seq,
     };
+    store.note_copy(copying.elapsed().as_micros() as u64);
     let writer = Writer {
         state: image.state,
         ids: image.ids,
@@ -279,7 +291,10 @@ impl<P: Program, T> Writer<P, T> {
         });
         let outcome = match self.ids.get(request_id) {
             Some(seen) => Outcome::Done(seen.reply.clone()),
-            None if expired => Outcome::KeyExpired,
+            None if expired => {
+                self.batch.refused_ms = self.batch.refused_ms.max(self.now_ms);
+                Outcome::KeyExpired
+            }
             None => return Ok(Some(token)),
         };
         self.batch.waiters.push((token, outcome));
@@ -322,6 +337,11 @@ impl<P: Program, T> Writer<P, T> {
                     None
                 };
                 if let Some(refusal) = refusal {
+                    // It rests on the time, which a restart with the clock
+                    // set back must not undo.
+                    if refusal == Outcome::KeyExpired {
+                        self.batch.refused_ms = self.batch.refused_ms.max(now_ms);
+                    }
                     self.batch.waiters.push((token, refusal));
                     return Ok(());
                 }
@@ -402,13 +422,15 @@ impl<P: Program, T> Writer<P, T> {
         if !self.has_batch() {
             return None;
         }
+        self.batch.time_ms = self.now_ms;
         Some(mem::replace(&mut self.batch, Batch::new(self.next_seq)))
     }
 }
 
 /// Stores a batch, then publishes its changes, then releases its replies. A
 /// batch without changes only releases replies: whatever they depend on was
-/// stored by an earlier batch.
+/// stored by an earlier batch. Unless one refuses a request ID as expired by a
+/// time not yet on disk: then that time is stored first, on its own.
 ///
 /// On a disk error every reply becomes [`Outcome::Unknown`], and the store
 /// accepts nothing more.
@@ -427,14 +449,16 @@ pub fn commit<P: Program, T, D: Dir>(
         }
         return Err(io::Error::other("an earlier write or flush failed"));
     }
-    if batch.is_empty() {
+    let unstored = batch.refused_ms > store.stored_ms() && !faults.unstored_refusals;
+    if batch.is_empty() && !unstored {
         for (token, outcome) in batch.waiters {
             release(token, outcome);
         }
         return Ok(());
     }
     let last_seq = batch.first_seq + u64::from(batch.count) - 1;
-    if faults.publish_before_flush {
+    let changed = !batch.is_empty();
+    if faults.publish_before_flush && changed {
         publish(&batch.changes, last_seq);
     }
     if faults.reply_before_flush {
@@ -442,13 +466,14 @@ pub fn commit<P: Program, T, D: Dir>(
             release(token, outcome);
         }
     }
-    if let Err(e) = store.append(batch.first_seq, batch.count, &batch.payload) {
+    let stored = store.append(batch.first_seq, batch.count, &batch.payload, batch.time_ms);
+    if let Err(e) = stored {
         for (token, _) in batch.waiters {
             release(token, Outcome::Unknown);
         }
         return Err(e);
     }
-    if !faults.publish_before_flush {
+    if !faults.publish_before_flush && changed {
         publish(&batch.changes, last_seq);
     }
     for (token, outcome) in batch.waiters {
