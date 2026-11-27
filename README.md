@@ -137,7 +137,7 @@ count and where opening starts.
 
 | Setting | Default | |
 |---|---:|---|
-| `pass_logs` | 2 | Closed logs over which every row is copied. Fewer make opening quicker and write more |
+| `pass_logs` | 4 | Closed logs over which every row is copied. Fewer make opening quicker and write more |
 | `chunk_rows` | 4096 | Rows copied at a time. Changes wait to be shown to readers meanwhile, under 0.3 ms for rows of 32 bytes ([raw](bench/results/2026-11-27-slice-cost-raw.txt)) |
 
 A step goes no further in a table than the last row it had when the step got
@@ -390,7 +390,7 @@ test in [`src/store.rs`](src/store.rs) covers that.
 
 Opening reads the manifest, loads the whole state and slices it lists, then
 replays the logs from where it says, making every write since the oldest slice
-began. With the default `pass_logs`, that is at most 5 logs once the housekeeper
+began. With the default `pass_logs`, that is at most 9 logs once the housekeeper
 has caught up, and usually fewer. Writes are made in the
 order of their rows, which is about twice as quick as the order they came in
 ([raw](bench/results/2026-11-27-slice-cost-raw.txt)). It reads the ID files of

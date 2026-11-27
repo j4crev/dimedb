@@ -387,7 +387,7 @@ pub struct SnapshotPolicy {
 impl Default for SnapshotPolicy {
     fn default() -> Self {
         SnapshotPolicy {
-            pass_logs: 2,
+            pass_logs: 4,
             chunk_rows: 4096,
         }
     }
