@@ -558,7 +558,8 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
 
 - **Request IDs are most of the memory**, even with a retry window. Without a
   window they grow for as long as it runs, in memory and as ID files, one for
-  each log, all of which opening reads.
+  each log, all of which opening reads. `Limits::max_request_ids` stops that
+  growth in memory by refusing new changes ([Capacity limits](#capacity-limits)).
 - **ID files grow with the lookup window**: about 19 GB for an hour at 110,000
   changes a second. Without `--disk-limit-mb` nothing caps it.
 - Looking up an expired key reads every log, and slows as ID files pile up.
@@ -579,6 +580,7 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
   logs can then pile up.
 - All data must fit in memory twice, plus the bytes of the slice being written.
   Opening and closing need a whole file's bytes as well, when there is one.
+  `Limits::max_rows` caps how many rows there are, not their size.
 - **State must be tables.** Anything else, such as a counter or a list, is a
   table too: a counter is a table with one row, and a list one keyed by
   position.
