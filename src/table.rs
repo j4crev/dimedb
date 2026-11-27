@@ -25,18 +25,20 @@
 //!
 //! A program's `check` says what to change as writes: a whole row put in place
 //! of whatever was there, or a row deleted. The database applies them itself.
-//! Since each write replaces its row, only the last write to a row matters, and
-//! a snapshot of what changed keeps just that one.
+//! Since each write replaces its row, the database can copy the rows a few at a
+//! time while writes go on, and put the copy right by making the writes since
+//! it began.
 //!
 //! The state is stored as its tables, each with its tag, and a write as its
 //! table's tag and the row. Adding a table changes nothing that is stored:
 //! older files hold none of its rows. Removing one, or changing its tag, key or
 //! rows, does: raise [`crate::Program::VERSION`].
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Debug};
 use std::marker::PhantomData;
-use std::ops;
+use std::ops::{self, Bound};
 
 use crate::wire::{self, Decode, Encode, Reader};
 
@@ -288,8 +290,36 @@ pub trait Rows {
 
     fn apply(&mut self, row: &Self::Row);
 
-    /// The key a row is written under, encoded.
-    fn key_of(row: &Self::Row) -> Vec<u8>;
+    /// The order of the keys two rows are written under.
+    fn order(a: &Self::Row, b: &Self::Row) -> Ordering;
+
+    fn row_count(&self) -> usize;
+
+    /// As [`Tables::last_key`].
+    fn last_key(&self) -> Option<Vec<u8>>;
+
+    /// As [`Tables::copy_rows`].
+    fn copy_rows(&self, after: Option<&[u8]>, max: usize, out: &mut Vec<u8>) -> Option<Chunk>;
+
+    /// As [`Tables::load_rows`].
+    fn load_rows(&mut self, count: u64, input: &mut Reader<'_>) -> Option<()>;
+
+    /// As [`Tables::key_cmp`].
+    fn key_cmp(a: &[u8], b: &[u8]) -> Option<Ordering>;
+}
+
+/// A key on its own, encoded.
+fn encoded(key: &impl Encode) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    key.encode(&mut bytes);
+    bytes
+}
+
+/// A key on its own, read back.
+fn decode_key<K: Decode>(bytes: &[u8]) -> Option<K> {
+    let mut input = Reader::new(bytes);
+    let key = K::decode(&mut input)?;
+    input.is_empty().then_some(key)
 }
 
 impl<K, V, I> Rows for Table<K, V, I>
@@ -304,18 +334,65 @@ where
         Table::apply(self, row);
     }
 
-    fn key_of(row: &Row<K, V>) -> Vec<u8> {
-        let mut key = Vec::new();
-        row.key().encode(&mut key);
-        key
+    fn order(a: &Row<K, V>, b: &Row<K, V>) -> Ordering {
+        a.key().cmp(b.key())
+    }
+
+    fn row_count(&self) -> usize {
+        self.len()
+    }
+
+    fn last_key(&self) -> Option<Vec<u8>> {
+        self.rows.last_key_value().map(|(key, _)| encoded(key))
+    }
+
+    fn copy_rows(&self, after: Option<&[u8]>, max: usize, out: &mut Vec<u8>) -> Option<Chunk> {
+        let after = match after {
+            Some(bytes) => Some(decode_key::<K>(bytes)?),
+            None => None,
+        };
+        let from = after.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
+        let mut following = self.rows.range((from, Bound::Unbounded));
+        let (mut rows, mut last) = (0, None);
+        for (key, value) in following.by_ref().take(max) {
+            key.encode(out);
+            value.encode(out);
+            rows += 1;
+            last = Some(key);
+        }
+        let last = last.map(encoded);
+        let end = following.next().is_none();
+        Some(Chunk { rows, last, end })
+    }
+
+    fn load_rows(&mut self, count: u64, input: &mut Reader<'_>) -> Option<()> {
+        let mut last: Option<K> = None;
+        for _ in 0..count {
+            let key = K::decode(input)?;
+            if last.as_ref().is_some_and(|last| *last >= key) {
+                return None;
+            }
+            let value = V::decode(input)?;
+            last = Some(key.clone());
+            self.put(key, value);
+        }
+        Some(())
+    }
+
+    fn key_cmp(a: &[u8], b: &[u8]) -> Option<Ordering> {
+        Some(decode_key::<K>(a)?.cmp(&decode_key::<K>(b)?))
     }
 }
 
-/// One row of one table, which a write replaces whole.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RowId {
-    pub table: u8,
-    pub key: Vec<u8>,
+/// Some rows of one table, copied in key order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chunk {
+    /// How many.
+    pub rows: usize,
+    /// The key of the last of them, encoded.
+    pub last: Option<Vec<u8>>,
+    /// No row follows them.
+    pub end: bool,
 }
 
 /// A state made of tables. Derive it: see the [module](self).
@@ -326,6 +403,35 @@ pub trait Tables: Default + Clone + Eq + Debug + Send + Sync + Encode + Decode +
     /// Makes a write. The writer, the readers and recovery all use this.
     fn apply(&mut self, write: &Self::Write);
 
-    /// The row a write replaces.
-    fn row(write: &Self::Write) -> RowId;
+    /// The order of the rows two writes replace: by table, then key. Equal
+    /// only for writes to one row.
+    fn order(a: &Self::Write, b: &Self::Write) -> Ordering;
+
+    /// The tags of the tables, lowest first.
+    const TAGS: &'static [u8];
+
+    /// How many rows the table with this tag holds.
+    fn rows_in(&self, table: u8) -> usize;
+
+    /// The last key of a table, encoded. `None` if it has no rows, or there is
+    /// no such table.
+    fn last_key(&self, table: u8) -> Option<Vec<u8>>;
+
+    /// Encodes up to `max` rows of a table, in key order, starting after the
+    /// key `after`, or at the first. `None` if there is no such table, or
+    /// `after` is not one of its keys.
+    fn copy_rows(
+        &self,
+        table: u8,
+        after: Option<&[u8]>,
+        max: usize,
+        out: &mut Vec<u8>,
+    ) -> Option<Chunk>;
+
+    /// Puts `count` rows, as [`Tables::copy_rows`] encoded them, in place of any
+    /// with their keys. `None` if the bytes do not hold them, in key order.
+    fn load_rows(&mut self, table: u8, count: u64, input: &mut Reader<'_>) -> Option<()>;
+
+    /// The order of two encoded keys of a table.
+    fn key_cmp(table: u8, a: &[u8], b: &[u8]) -> Option<Ordering>;
 }

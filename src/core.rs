@@ -35,9 +35,10 @@ pub struct Faults {
     pub drop_id_files: bool,
     pub skip_id_files: bool,
     pub id_file_no_flush: bool,
-    pub keep_first_change: bool,
-    pub drop_chain: bool,
-    pub delta_no_ids: bool,
+    pub slice_last_seq: bool,
+    pub replay_from_newest: bool,
+    pub drop_needed_slice: bool,
+    pub manifest_no_flush: bool,
     pub unstored_refusals: bool,
     pub backup_no_sync: bool,
 }

@@ -56,7 +56,7 @@ if [ -n "$TB_CACHE_ACCOUNTS" ]; then
     tb_flags+=(--experimental --cache-accounts="$TB_CACHE_ACCOUNTS")
 fi
 ACCOUNTS=${ACCOUNTS:-10000}
-# dimeDB's log size. A snapshot is made each time a log fills.
+# dimeDB's log size. A share of the state is saved each time a log fills.
 DIMEDB_LOG_MB=${DIMEDB_LOG_MB:-64}
 RETRY_WINDOW_S=${RETRY_WINDOW_S:-600}
 ADDRESS=127.0.0.1:18080

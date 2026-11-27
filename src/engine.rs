@@ -3,13 +3,13 @@
 //! Commands are judged one at a time, under a lock, by whichever thread submits
 //! them. The flusher thread stores whatever has accumulated while the previous
 //! flush was running (group commit). Readers share the published state. The
-//! housekeeper thread keeps a spare log ready, makes a snapshot whenever a log
-//! is closed (usually of what changed), removes the files no longer needed, and
-//! refuses new changes when the files reach their limit. When more closed logs
-//! than [`Options::max_pending_logs`] wait for a snapshot, the flusher waits for
-//! the housekeeper to catch up. On [`Engine::close`], the flusher starts an
-//! empty log, and the housekeeper's last job is a snapshot of the whole state
-//! before it.
+//! housekeeper thread keeps a spare log ready, saves a share of the state
+//! whenever a log is closed (copying it from what readers see, a chunk at a
+//! time), removes the files no longer needed, and refuses new changes when the
+//! files reach their limit. When more closed logs than
+//! [`Options::max_pending_logs`] wait for it, the flusher waits for the
+//! housekeeper to catch up. On [`Engine::close`], the flusher starts an empty
+//! log, and the housekeeper's last job is to write the whole state before it.
 
 use std::future::Future;
 use std::io;
@@ -26,24 +26,25 @@ use crate::core::{self, Faults, Limits, Outcome, Publisher, Writer, key_time};
 use crate::disk::{Dir, FileDir};
 use crate::log::OpenError;
 use crate::program::Program;
-use crate::store::{self, Copied, OpenTimes, SnapshotPolicy, Store, Times};
+use crate::store::{self, Copied, OpenTimes, Slicer, SnapshotPolicy, Store, Times};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
-    /// Size of each new log. A snapshot is made whenever one fills up.
+    /// Size of each new log. A share of the state is saved whenever one fills
+    /// up.
     pub log_size: u64,
     pub limits: Limits,
     /// New changes are refused ([`Outcome::DiskFull`]) while the files, plus
-    /// room for one more log and whole snapshot, would take more than this
-    /// many bytes. Checked whenever a log is closed, and every second while
-    /// full.
+    /// room for one more log and twice the last share of the state saved, would
+    /// take more than this many bytes. Checked whenever a log is closed, and
+    /// every second while full.
     pub disk_limit: Option<u64>,
-    /// Closed logs that may wait for a snapshot. When a log is closed with more
-    /// waiting, the flusher waits until the snapshot catches up, which holds up
-    /// every writer and lookup but not reads. `None` never waits, and logs can
-    /// pile up.
+    /// Closed logs that may wait for the housekeeper. When a log is closed with
+    /// more waiting, the flusher waits until it catches up, which holds up every
+    /// writer and lookup but not reads. `None` never waits, and logs can pile
+    /// up.
     pub max_pending_logs: Option<u64>,
-    /// When a snapshot holds the whole state, and when only what changed.
+    /// How much of the state is saved after each closed log.
     pub snapshots: SnapshotPolicy,
 }
 
@@ -117,24 +118,26 @@ pub struct Stats {
     pub rotations: u64,
     /// Logs a batch had to wait for, there being no spare.
     pub inline_logs: u64,
-    /// Snapshots made.
-    pub snapshots: u64,
-    /// Time taken by the last one.
-    pub snapshot_ms: u64,
-    /// Size of the last one.
-    pub snapshot_bytes: u64,
-    /// Those of them that held the whole state.
-    pub full_snapshots: u64,
+    /// Times a share of the state has been saved, after one or more closed
+    /// logs.
+    pub slices: u64,
     /// Time taken by the last of those.
-    pub full_snapshot_ms: u64,
-    /// Size of the whole snapshot the last one is, or builds on.
-    pub snapshot_room: u64,
+    pub slice_ms: u64,
+    /// The size of the file it wrote.
+    pub slice_bytes: u64,
+    /// Passes over all the rows finished since the database was made.
+    pub passes: u64,
+    /// The longest a chunk of rows took to copy, while changes waited to be
+    /// shown to readers.
+    pub max_chunk_us: u64,
+    /// Closed logs that opening would replay, as of the last share saved.
+    pub replay_logs: u64,
     /// Bytes in the database's files, when last looked.
     pub disk_bytes: u64,
     /// New changes are being refused, for the disk limit.
     pub full: bool,
-    /// Times the flusher waited for a snapshot to catch up, counted when the
-    /// wait starts.
+    /// Times the flusher waited for the housekeeper to catch up, counted when
+    /// the wait starts.
     pub stalls: u64,
     /// Time spent so, counted when each wait ends.
     pub stalled_ms: u64,
@@ -325,7 +328,7 @@ struct Shared<P: Program> {
     house: Mutex<House>,
     /// There is a new log, or it is time to stop.
     chores: Condvar,
-    /// A snapshot was made, or no more will be.
+    /// The housekeeper has dealt with a log, or will deal with no more.
     caught_up: Condvar,
     stalls: AtomicU64,
     stalled_ms: AtomicU64,
@@ -333,12 +336,12 @@ struct Shared<P: Program> {
     changes: AtomicU64,
     rotations: AtomicU64,
     inline_logs: AtomicU64,
-    snapshots: AtomicU64,
-    snapshot_ms: AtomicU64,
-    snapshot_bytes: AtomicU64,
-    full_snapshots: AtomicU64,
-    full_snapshot_ms: AtomicU64,
-    snapshot_room: AtomicU64,
+    slices: AtomicU64,
+    slice_ms: AtomicU64,
+    slice_bytes: AtomicU64,
+    passes: AtomicU64,
+    max_chunk_us: AtomicU64,
+    replay_logs: AtomicU64,
     disk_bytes: AtomicU64,
     full: AtomicBool,
     /// What became of a request ID made since this is on record.
@@ -355,11 +358,11 @@ type Find<P> =
 struct House {
     /// The generation of the log being written.
     generation: u64,
-    /// The newest generation known to have its snapshot: every log before it is
-    /// in one.
-    snapshotted: u64,
+    /// The newest generation the housekeeper has dealt with: every log before
+    /// it has its ID file, and its share of the state saved.
+    handled: u64,
     shutdown: bool,
-    /// Before stopping, write the whole state to the snapshot of `generation`.
+    /// Before stopping, write the whole state before the log `generation`.
     whole: bool,
     /// Backups to make, before anything else.
     backups: Vec<BackupJob>,
@@ -447,7 +450,7 @@ impl<P: Program> Engine<P> {
             stopped: AtomicBool::new(false),
             house: Mutex::new(House {
                 generation: store.generation(),
-                snapshotted: 0,
+                handled: 0,
                 shutdown: false,
                 whole: false,
                 backups: Vec::new(),
@@ -461,12 +464,12 @@ impl<P: Program> Engine<P> {
             changes: AtomicU64::new(0),
             rotations: AtomicU64::new(0),
             inline_logs: AtomicU64::new(store.inline_logs()),
-            snapshots: AtomicU64::new(0),
-            snapshot_ms: AtomicU64::new(0),
-            snapshot_bytes: AtomicU64::new(0),
-            full_snapshots: AtomicU64::new(0),
-            full_snapshot_ms: AtomicU64::new(0),
-            snapshot_room: AtomicU64::new(0),
+            slices: AtomicU64::new(0),
+            slice_ms: AtomicU64::new(0),
+            slice_bytes: AtomicU64::new(0),
+            passes: AtomicU64::new(0),
+            max_chunk_us: AtomicU64::new(0),
+            replay_logs: AtomicU64::new(0),
             disk_bytes: AtomicU64::new(0),
             full: AtomicBool::new(false),
             kept_from: AtomicU64::new(store.kept_from()),
@@ -499,7 +502,7 @@ impl<P: Program> Engine<P> {
     /// `to`, labelled `tag`, unless this returns an error, in which case none
     /// does. One thread can have any number of commands outstanding; this
     /// blocks only when a batch is full, until the flusher takes it, which can
-    /// include a wait for a snapshot ([`Options::max_pending_logs`]).
+    /// include a wait for the housekeeper ([`Options::max_pending_logs`]).
     pub fn submit(
         &self,
         request_id: u128,
@@ -585,7 +588,7 @@ impl<P: Program> Engine<P> {
     /// not withdraw it, and awaiting several submits nothing new. Like
     /// [`Engine::submit`], this can block the calling thread while a batch is
     /// full, until the flusher takes it: as long as a flush takes, or longer
-    /// while it waits for a snapshot ([`Options::max_pending_logs`]).
+    /// while it waits for the housekeeper ([`Options::max_pending_logs`]).
     pub fn call_async(&self, request_id: u128, command: P::Command) -> Pending<P::Reply> {
         let slot = Slot::new();
         if let Err(stopped) = self.submit(request_id, command, 0, slot.clone()) {
@@ -621,7 +624,7 @@ impl<P: Program> Engine<P> {
     /// A copy cut short by a crash is left there, and stops the next backup
     /// until it is removed. Any other failure removes it.
     ///
-    /// Starts a new log first. While the copy is made no snapshot is, which
+    /// Starts a new log first. While the copy is made no state is saved, which
     /// can hold up writers ([`Options::max_pending_logs`]). The copy is about
     /// as large as the database's files, with one log, the last, written as
     /// holes.
@@ -702,10 +705,10 @@ impl<P: Program> Engine<P> {
         }
     }
 
-    /// Stores everything accepted, then writes the whole state to a snapshot and
-    /// starts an empty log after it. The next open loads that snapshot (and,
+    /// Stores everything accepted, then starts an empty log and writes the whole
+    /// state before it to a file. The next open loads that file (and,
     /// with a retry window, the ID files still needed) and replays nothing, and
-    /// a later version of the program can open it. Waits for a snapshot in
+    /// a later version of the program can open it. Waits for a step in
     /// progress. `Err` if the disk failed, now or earlier: what was
     /// acknowledged is kept, but the database may not be ready for a later
     /// version. Open it with this one and close it again.
@@ -767,12 +770,12 @@ impl<P: Program> Engine<P> {
             changes: self.shared.changes.load(Ordering::Relaxed),
             rotations: self.shared.rotations.load(Ordering::Relaxed),
             inline_logs: self.shared.inline_logs.load(Ordering::Relaxed),
-            snapshots: self.shared.snapshots.load(Ordering::Relaxed),
-            snapshot_ms: self.shared.snapshot_ms.load(Ordering::Relaxed),
-            snapshot_bytes: self.shared.snapshot_bytes.load(Ordering::Relaxed),
-            full_snapshots: self.shared.full_snapshots.load(Ordering::Relaxed),
-            full_snapshot_ms: self.shared.full_snapshot_ms.load(Ordering::Relaxed),
-            snapshot_room: self.shared.snapshot_room.load(Ordering::Relaxed),
+            slices: self.shared.slices.load(Ordering::Relaxed),
+            slice_ms: self.shared.slice_ms.load(Ordering::Relaxed),
+            slice_bytes: self.shared.slice_bytes.load(Ordering::Relaxed),
+            passes: self.shared.passes.load(Ordering::Relaxed),
+            max_chunk_us: self.shared.max_chunk_us.load(Ordering::Relaxed),
+            replay_logs: self.shared.replay_logs.load(Ordering::Relaxed),
             disk_bytes: self.shared.disk_bytes.load(Ordering::Relaxed),
             full: self.shared.full.load(Ordering::Relaxed),
             stalls: self.shared.stalls.load(Ordering::Relaxed),
@@ -912,7 +915,7 @@ fn conclude<P: Program>(
 }
 
 impl<P: Program> Drop for Engine<P> {
-    /// Stores everything already accepted, then stops. A snapshot being made
+    /// Stores everything already accepted, then stops. A step being made
     /// is finished first. See [`Engine::close`] for what a new version of the
     /// program needs.
     fn drop(&mut self) {
@@ -926,8 +929,8 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Lets go of a flusher that is waiting for snapshots when no more will be
-/// made, however the housekeeper ends.
+/// Lets go of a flusher that is waiting for the housekeeper when it will do no
+/// more, however it ends.
 struct Leaving<'a, P: Program>(&'a Shared<P>);
 
 impl<P: Program> Drop for Leaving<'_, P> {
@@ -944,8 +947,9 @@ impl<P: Program> Drop for Leaving<'_, P> {
     }
 }
 
-/// Keeps a spare log ready, snapshots closed logs and removes what that makes
-/// unnecessary. Looks once at the start, then whenever there is a new log.
+/// Keeps a spare log ready, saves the state a share at a time and removes what
+/// that makes unnecessary. Looks once at the start, then whenever there is a new
+/// log.
 fn house_loop<P: Program, D: Dir>(dir: D, shared: Arc<Shared<P>>, options: Options) {
     let _leaving = Leaving(&shared);
     let mut handled = None;
@@ -961,7 +965,7 @@ fn house_loop<P: Program, D: Dir>(dir: D, shared: Arc<Shared<P>>, options: Optio
                     }
                     break (house.generation, false, true);
                 }
-                // Before the next snapshot: on a busy database there is always
+                // Before the next log: on a busy database there is always
                 // one due, and a backup would wait for ever.
                 if let Some(BackupJob { to, answer }) = house.backups.pop() {
                     let generation = house.generation;
@@ -1008,7 +1012,7 @@ fn house_loop<P: Program, D: Dir>(dir: D, shared: Arc<Shared<P>>, options: Optio
         if let Err(e) = result {
             // As after any failed flush, nothing more is accepted.
             shared.stopped.store(true, Ordering::Release);
-            eprintln!("dimedb: stopping after an error making a snapshot or log: {e}");
+            eprintln!("dimedb: stopping after an error saving the state or making a log: {e}");
             return;
         }
         if closing {
@@ -1017,7 +1021,7 @@ fn house_loop<P: Program, D: Dir>(dir: D, shared: Arc<Shared<P>>, options: Optio
         let Ok(mut house) = shared.house.lock() else {
             return;
         };
-        house.snapshotted = house.snapshotted.max(generation);
+        house.handled = house.handled.max(generation);
         shared.caught_up.notify_all();
     }
 }
@@ -1031,36 +1035,46 @@ fn chores<P: Program, D: Dir>(
 ) -> Result<(), OpenError> {
     // First, since the next batch may need it.
     store::ensure_spare(dir, options.log_size)?;
-    let times = times(shared)?;
     let begin = Instant::now();
-    let limits = &options.limits;
-    let made = store::build_snapshot::<P, D>(
+    let slicer = Slicer::<P>::start(
         dir,
         generation,
-        limits,
-        times,
-        Faults::default(),
-        refresh,
         options.snapshots,
+        refresh,
+        Faults::default(),
     )?;
-    if let Some(built) = made {
-        let ms = begin.elapsed().as_millis() as u64;
-        shared.snapshot_ms.store(ms, Ordering::Relaxed);
-        shared.snapshot_bytes.store(built.bytes, Ordering::Relaxed);
-        shared.snapshot_room.store(built.room, Ordering::Relaxed);
-        if built.full {
-            shared.full_snapshot_ms.store(ms, Ordering::Relaxed);
-            shared.full_snapshots.fetch_add(1, Ordering::Relaxed);
+    if let Some(mut slicer) = slicer {
+        loop {
+            // Held for one chunk, so that changes can be shown in between.
+            let published = shared.published.read().map_err(|_| publishing())?;
+            let at = Instant::now();
+            let done = slicer.step(published.state(), published.seq());
+            drop(published);
+            let us = at.elapsed().as_micros() as u64;
+            shared.max_chunk_us.fetch_max(us, Ordering::Relaxed);
+            if done {
+                break;
+            }
         }
-        shared.snapshots.fetch_add(1, Ordering::Relaxed);
+        let times = times(shared)?;
+        let built = slicer.finish(dir, &options.limits, times)?;
+        let ms = begin.elapsed().as_millis() as u64;
+        shared.slice_ms.store(ms, Ordering::Relaxed);
+        shared.slice_bytes.store(built.bytes, Ordering::Relaxed);
+        shared.passes.store(built.passes, Ordering::Relaxed);
+        shared
+            .replay_logs
+            .store(built.logs_behind, Ordering::Relaxed);
+        shared.slices.fetch_add(1, Ordering::Relaxed);
     }
     // Either just made, or found when the directory was synced on opening.
-    prune(dir, shared, generation)?;
+    prune(dir, shared)?;
 
     let used = store::disk_use(dir)?;
     shared.disk_bytes.store(used, Ordering::Relaxed);
     if let Some(limit) = options.disk_limit {
-        let next = options.log_size + shared.snapshot_room.load(Ordering::Relaxed);
+        let slice = shared.slice_bytes.load(Ordering::Relaxed);
+        let next = options.log_size.saturating_add(slice.saturating_mul(2));
         let full = used.saturating_add(next) > limit;
         if full != shared.full.load(Ordering::Relaxed) {
             let mut front = shared.front.lock().map_err(|_| judging())?;
@@ -1074,8 +1088,8 @@ fn chores<P: Program, D: Dir>(
     Ok(())
 }
 
-/// The housekeeper's last job when the database is closed: the whole state as
-/// the snapshot of `generation`, the empty log just started.
+/// The housekeeper's last job when the database is closed: the whole state
+/// before log `generation`, the empty one just started.
 fn closing_chores<P: Program, D: Dir>(
     dir: &D,
     shared: &Shared<P>,
@@ -1083,9 +1097,22 @@ fn closing_chores<P: Program, D: Dir>(
     generation: u64,
 ) -> Result<(), OpenError> {
     let times = times(shared)?;
-    let limits = &options.limits;
-    store::build_whole::<P, D>(dir, generation, limits, times, Faults::default())?;
-    prune(dir, shared, generation)
+    let published = shared.published.read().map_err(|_| publishing())?;
+    store::write_closed_whole::<P, D>(
+        dir,
+        generation,
+        published.state(),
+        published.seq(),
+        &options.limits,
+        times,
+        Faults::default(),
+    )?;
+    drop(published);
+    prune(dir, shared)
+}
+
+fn publishing() -> OpenError {
+    OpenError::Io(io::Error::other("publishing a change panicked"))
 }
 
 fn judging() -> OpenError {
@@ -1102,25 +1129,21 @@ fn times<P: Program>(shared: &Shared<P>) -> Result<Times, OpenError> {
     })
 }
 
-/// Removes what the snapshot of `generation` makes unnecessary.
-fn prune<P: Program, D: Dir>(
-    dir: &D,
-    shared: &Shared<P>,
-    generation: u64,
-) -> Result<(), OpenError> {
-    store::prune(dir, generation, Faults::default(), &mut |kept_from| {
+/// Removes what the manifest makes unnecessary.
+fn prune<P: Program, D: Dir>(dir: &D, shared: &Shared<P>) -> Result<(), OpenError> {
+    store::prune(dir, Faults::default(), &mut |kept_from| {
         shared.kept_from.fetch_max(kept_from, Ordering::SeqCst);
     })
 }
 
 /// Holds the flusher, and so every writer, while more than `limit` closed logs
-/// wait for a snapshot.
-fn wait_for_snapshots<P: Program>(shared: &Shared<P>, limit: u64) {
+/// wait for the housekeeper.
+fn wait_for_house<P: Program>(shared: &Shared<P>, limit: u64) {
     let Ok(mut house) = shared.house.lock() else {
         return;
     };
     let behind = |house: &House| {
-        house.generation.saturating_sub(house.snapshotted) > limit
+        house.generation.saturating_sub(house.handled) > limit
             && !house.shutdown
             && !shared.stopped.load(Ordering::Acquire)
     };
@@ -1235,7 +1258,7 @@ fn flush_loop<P: Program, D: Dir>(
         }
         // After the replies to what is already stored have gone out.
         if rotated && let Some(limit) = max_pending_logs {
-            wait_for_snapshots(&shared, limit);
+            wait_for_house(&shared, limit);
         }
     }
 }

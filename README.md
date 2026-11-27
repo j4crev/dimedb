@@ -71,8 +71,9 @@ Accept(vec![Write::Accounts(Row::Put(id, now))], Reply::Balance(now.balance))
 
 - A write is a whole row put in place of whatever was there, or a row deleted.
   The derive makes the `Write` type, a variant for each table.
-- Since a write replaces its row, only the last write to a row matters. Snapshots
-  of what changed rely on that, and nothing the application writes can break it.
+- Since a write replaces its row, the state can be saved a few rows at a time
+  while writes go on, and put right by making the writes since. Nothing the
+  application writes can break that.
 - A table can have an index, a second way to find its rows (seats by buyer). It
   is kept up to date with the rows and rebuilt when they are read back, never
   stored.
@@ -115,26 +116,36 @@ batch   → appended to the log → flushed
 - Changes that arrive during a flush share the next one (group commit).
 - The log stores results, not commands, so recovery never re-runs the rules.
 - There are two copies of the data. Readers only ever see flushed changes.
-- A full log is replaced by a new one. A background thread turns closed logs
-  into a snapshot, then removes the logs no longer needed.
+- A full log is replaced by a new one. A background thread then saves the next
+  share of the state, and removes the files no longer needed.
 
-## Snapshots
+## Saving the state
 
-Most snapshots hold only what changed since the one before: of all the writes
-to one row, the last. Making such a **delta** reads the closed logs
-(and, when merging, the earlier deltas) but none of the state. Its cost follows
-what has changed, not how much data there is. A delta names the snapshot it
-builds on, and so on back to a **whole** one, which holds all the state.
+So that opening does not replay every log, the state is saved as it goes, a
+**slice** at a time. Each time a log is closed, a background thread copies the
+next rows, in the order of tables and keys, from the copy readers see. It takes
+them a few thousand at a time, so changes keep being shown in between, and writes
+them to a file. A **pass** over every row takes `pass_logs` logs, so each log
+costs about the same, however much data there is.
 
-`Options::snapshots` says how far the deltas go:
+The rows in a slice are not all from one moment. Opening loads every slice still
+needed, then makes every write since the oldest of them began. A write replaces a
+whole row, so this gives the exact state. A **manifest** lists the slices that
+count and where opening starts.
+
+`Options::snapshots` says how:
 
 | Setting | Default | |
 |---|---:|---|
-| `max_deltas` | 16 | After this many in a row, the next takes them all in and builds on the whole snapshot. 0 writes the whole state every time |
-| `full_percent` | 100 | The whole state is written again once the deltas would take more than this much of the whole snapshot's size |
+| `pass_logs` | 2 | Closed logs over which every row is copied. Fewer make opening quicker and write more |
+| `chunk_rows` | 4096 | Rows copied at a time. Changes wait to be shown to readers meanwhile, under 0.3 ms for rows of 32 bytes ([raw](bench/results/2026-11-27-slice-cost-raw.txt)) |
 
-It is also written whole the first time, when the retry window or the program's
-version changes, and by `Engine::close`.
+A step goes no further in a table than the last row it had when the step got
+there, so rows added meanwhile do not keep it there. Every row is copied at once,
+and the earlier slices dropped, when the step is `pass_logs` logs behind, when a
+pass has taken longer than that, after a new program version and when tables are
+added. So the logs replayed stay within about twice `pass_logs`, whatever rows
+come and go. `Engine::close` writes the whole state to one file.
 
 ## What a reply promises
 
@@ -148,7 +159,7 @@ version changes, and by `Engine::close`.
 | `Unknown` | The disk failed. Reopen and retry the same request ID |
 
 A retried request ID is applied at most once. The same ID with a different
-command is refused. After a failed write or flush, or a failed snapshot, the
+command is refused. After a failed write or flush, or a failure saving the state, the
 engine accepts nothing more until it is reopened.
 
 These hold as far as the disk tells the truth about flushes.
@@ -208,7 +219,7 @@ ahead keeps one up to 5 minutes longer.
 
 With `Options::disk_limit` (the server's `--disk-limit-mb`; off by default), new
 changes are refused with `DiskFull` (HTTP 507) while the files, plus room for
-one more log and whole snapshot, would pass the limit. Retries, refusals, reads
+one more log and twice the last slice, would pass the limit. Retries, refusals, reads
 and lookups still work, and changes are taken again as ID files expire. It is
 checked when a log closes, so a burst can pass it by up to a log.
 
@@ -220,13 +231,15 @@ forgotten IDs refuses to open that way.
 | File | What it is |
 |---|---|
 | `log-<generation>` | Changes, in the order accepted. Preallocated |
-| `snapshot-<generation>` | The state after every earlier log: all of it, or what changed since an earlier snapshot. Without a retry window, the request IDs of what it holds too |
-| `ids-<generation>` | With a retry window: the request IDs and replies of that log, kept for the lookup window |
+| `ids-<generation>` | The request IDs and replies of that log. Kept for the lookup window, or for ever without a retry window |
+| `slice-<generation>` | Some rows of the state, copied after the earlier logs were closed |
+| `whole-<generation>` | The whole state after every earlier log, written by `Engine::close` |
+| `manifest` | The slices and whole state that count, and where opening starts |
 | `spare` | Zeros, ready to become the next log |
 | `LOCK` | Keeps a second process out |
 
-The log size is `Options::log_size`, or `--log-mb` (64). Logs, snapshots and ID
-files record the version of the program that wrote them
+The log size is `Options::log_size`, or `--log-mb` (64). Every file records the
+version of the program that wrote it
 ([Changing the program](#changing-the-program)). Directories made before the
 rename to dimeDB are refused, as are those made by earlier formats of dimeDB,
 which includes any made before files recorded a version. There is no conversion
@@ -250,7 +263,7 @@ are kept. Only one process can have a database open.
 `Engine::submit` queues a command and sends its outcome to a channel, so one
 thread can have many outstanding.
 
-`db.close()` stops the database tidily: it writes the whole state to a snapshot,
+`db.close()` stops the database tidily: it writes the whole state to one file,
 so that the next open replays nothing, and so that a
 [new version of the program](#changing-the-program) can open it. Dropping the
 engine is safe too, but does neither.
@@ -269,7 +282,7 @@ exist yet.
 - It is made in `<path>.partial`, and renamed to `path` once it is sure to last.
   A crash leaves `<path>.partial` behind, which must be removed before the next
   backup to that path.
-- It starts a new log. Reads and writes go on, but no snapshot is made during
+- It starts a new log. Reads and writes go on, but no state is saved during
   the copy, so a long one can hold up writers
   (`Options::max_pending_logs`).
 - To restore, stop the application, move the copy into place and open it as the
@@ -294,7 +307,8 @@ These work on any async runtime; the library depends on none.
   not withdraw it.
 - Submitting can still block the calling thread: it waits for the lock commands
   are judged under and, while a batch is full, for the flusher to take it. That
-  is as long as a flush takes, or longer while the flusher waits for a snapshot
+  is as long as a flush takes, or longer while the flusher waits for the
+  housekeeper
   (`Options::max_pending_logs`).
 - `lookup_async` searches the files for an expired key on a thread of its own.
   Nothing limits how many searches run at once.
@@ -345,19 +359,22 @@ DIMEDB_SEED=123 cargo test --release --test sim crashes  # replay one run
 [`tests/sim.rs`](tests/sim.rs) drives the core and its files against a fake
 directory that loses, tears and corrupts unflushed writes, loses unsynced file
 creations, renames and removals, fails operations, and crashes during recovery
-and snapshots too. In half its runs request IDs expire, and each run picks how
-long a chain of deltas may get, down to none. Now and then it closes the database
+and the saving of the state too. In half its runs request IDs expire, and each
+run picks its own mix of commands, and how quickly and in what chunks the state
+is saved, with writes going on between chunks. It checks that each step writes in
+proportion to the logs it takes in, and that old files stop being needed. Now and
+then it closes the database
 cleanly, and backs it up, sometimes cutting the copy short. The database's clock
 also runs ahead by more than the window and is later put right. It compares each recovery with its own record of what was accepted.
 After each recovery it looks up forgotten IDs and checks the answers. A request
 ID that was refused as expired, or looked up as never to be applied, must never
-be applied later. It is also run with twenty bugs planted on purpose, and must
-find each.
+be applied later. It is also run with twenty-one bugs planted on purpose, and
+must find each.
 
-On 2026-11-27, 100,000 runs (96 million operations, 1.45 million recoveries, 1.8
-million snapshots, 2.1 million lookups, 48,000 clean closes, 52,000 backups,
-95,000 clock jumps, 16 million answers that a request would never be applied)
-found no violation.
+On 2026-11-27, 100,000 runs (100 million operations, 1.45 million recoveries,
+1.27 million saves of a share of the state, 2.0 million lookups, 48,000 clean
+closes, 56,000 backups, 100,000 clock jumps, 16 million answers that a request
+would never be applied) found no violation.
 That shows nothing about faults the fake directory doesn't model, and the
 simulator does not change the program's version. The default 1,500 runs missed a
 bug that 100,000 found, so run the long pass after changing recovery.
@@ -371,12 +388,14 @@ test in [`src/store.rs`](src/store.rs) covers that.
 
 ## Recovery
 
-Opening loads the whole snapshot that the newest one builds on, applies each
-delta from there to the newest, and replays the logs after it. If the newest was
-made with a retry window, it first reads the ID files it names that hold IDs not
-yet expired. Request IDs from snapshots and ID files are put in their tables in
-batches, on one thread for each processor, up to 8. Those from logs are inserted
-one at a time.
+Opening reads the manifest, loads the whole state and slices it lists, then
+replays the logs from where it says, making every write since the oldest slice
+began. With the default `pass_logs`, that is at most 5 logs once the housekeeper
+has caught up, and usually fewer. Writes are made in the
+order of their rows, which is about twice as quick as the order they came in
+([raw](bench/results/2026-11-27-slice-cost-raw.txt)). It reads the ID files of
+earlier logs that hold IDs not yet expired. Request IDs are put in their tables
+in batches, on one thread for each processor, up to 8.
 
 The last batch of the newest log may exist only in the operating system's
 memory. Recovery appends a second copy of it, writes zeros over the rest of that
@@ -384,11 +403,11 @@ log, and flushes before anyone sees the batch. Rewriting the batch in place was
 the first plan, and the simulator shows that loses acknowledged changes when
 power fails during the rewrite.
 
-The database refuses to open if the newest snapshot, one it builds on or an ID
-file it names is missing or damaged, a log after it is missing, an older log
+The database refuses to open if the manifest, a file it lists or an ID file it
+names is missing or damaged, a log after it is missing, an older log
 does not reach the next, or an unreadable batch is followed by a later one. No
 crash explains any of these. It also refuses files written by a later version of
-the program, and changes or deltas written by an earlier one
+the program, and changes or slices written by an earlier one
 ([Changing the program](#changing-the-program)).
 
 ## Changing the program
@@ -414,7 +433,7 @@ The constraints:
   so `upgrade_reply` has to read every version whose files may remain.
 - Keep the encoding of commands the same. Otherwise a retry of a request made
   before the upgrade is refused as a reuse of its ID. It is not applied twice.
-- The first snapshot after an upgrade is whole, and is made straight away.
+- The first save after an upgrade copies every row, straight away.
 
 The HTTP server and the axum example do not call `close` yet.
 
@@ -483,7 +502,8 @@ Not part of the suite:
 ```sh
 bench/compare.sh          # in-process, with SQLite, Postgres and Redis; needs Docker; about 20 minutes
 bench/long-run.sh         # a minute of debits, then kill -9 and reopen
-cargo run --release --bin bench -- recover data/recover   # opening, snapshots
+cargo run --release --bin bench -- recover data/recover   # opening, saving the state
+cargo run --release --bin bench -- slice-cost 10000000    # copying and replaying in memory
 ```
 
 Results: [dimeDB against the others in one chart](bench/results/2026-11-26-dimedb-vs-rivals.html)
@@ -510,53 +530,35 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
 [The roadmap](docs/roadmap.md) says which of these we mean to fix.
 
 - **Request IDs are most of the memory**, even with a retry window. Without a
-  window they grow for as long as it runs, and every whole snapshot holds all of
-  them.
+  window they grow for as long as it runs, in memory and as ID files, one for
+  each log, all of which opening reads.
 - **ID files grow with the lookup window**: about 19 GB for an hour at 110,000
   changes a second. Without `--disk-limit-mb` nothing caps it.
 - Looking up an expired key reads every log, and slows as ID files pile up.
-- Every snapshot reads the header of each ID file still needed, so housekeeping
-  also slows as they pile up.
-- **Whole snapshots still cost more with more data.** With random debits of 10
-  million accounts, about one snapshot in a dozen was whole (305 MiB), and took
-  4.0 to 4.5 s under load. At a steady 10,000 requests a second over HTTP the
-  99th percentile was 1.1 ms for debits, in runs of 5 seconds that may not have
-  met a whole one. Full-load throughput was still lower than with 10,000
-  accounts (102,000 debits a second against 128,000, measured earlier). Nothing
-  past 10 million has been tested.
-- **Deltas make opening slower and the files larger**: 13.8 s against 10.1 s to
-  reopen after the in-process benchmark, with 482 to 504 MiB of snapshot files
-  against 305 MiB. The times are from before request IDs were loaded in batches.
-- **Reopening is still mostly loading request IDs.** With 10 million accounts
-  after 20 million changes, on 4 virtual CPUs, it took 3.5 to 4.5 s with 64 MiB
-  logs ([raw](bench/results/2026-11-27-open-times-10m-after-raw.txt);
-  `Stats::open` breaks it down), against 9 to 13 s before IDs were loaded in
-  batches, on several threads
-  ([raw](bench/results/2026-11-27-open-times-10m-before-raw.txt)). With a retry
-  window, ID files took about 2.6 s of it. Without one, the snapshots, state
-  included, took 3.7 to 4.1 s. With 1 GiB logs it took 10 s, 7 s of that on the
-  newest log, whose IDs are still inserted one at a time. The extra memory used
-  for batches of up to about a million IDs has not been measured.
+- With a retry window, each save reads the header of each ID file still needed,
+  so housekeeping also slows as they pile up.
+- **Saving the state writes more than a log's changes**: after each log, one part
+  in `pass_logs` of all the rows, whether or not they changed.
+- The figures in the table above were measured before the state was saved in
+  slices.
 - If the server's clock jumps ahead by more than the window, keys are refused as
   expired until real time catches up with the newest time the database has
   stored. Accepting a change stores its time, and so does refusing a key as
   expired, so that the refusal holds after a restart with the clock set back.
   A restart before either has happened forgets the jump.
-- With more than `Options::max_pending_logs` (4) closed logs not yet in a
-  snapshot, the flusher waits for the snapshot, which holds up every writer and
-  lookup, though not the library's reads. `None` turns that off, and logs can
-  then pile up.
-  How long writers wait under load has not been measured.
-- All data must fit in memory twice, and a third time while a whole snapshot is
-  made (with a retry window, without the request IDs), plus the snapshot's bytes.
+- With more than `Options::max_pending_logs` (4) closed logs that the
+  housekeeper has not dealt with, the flusher waits for it, which holds up every
+  writer and lookup, though not the library's reads. `None` turns that off, and
+  logs can then pile up.
+- All data must fit in memory twice, plus the bytes of the slice being written.
+  Opening and closing need a whole file's bytes as well, when there is one.
 - **State must be tables.** Anything else, such as a counter or a list, is a
   table too: a counter is a table with one row, and a list one keyed by
   position.
 - Changing the format of a row, its fields or their order, without raising
   `Program::VERSION` is not caught: old rows are read wrongly. Tables added,
   and tags moved around, are harmless.
-- **One copy of the data.** Only the newest snapshot and those it builds on are
-  kept: if the disk damages any of them, the database cannot be opened. If the
+- **One copy of the data.** Only the files the manifest needs are kept: if the disk damages any of them, the database cannot be opened. If the
   disk damages the last batch before a reopen has copied it, that batch is
   dropped. `Engine::backup` makes a second copy, which is only sure to hold what
   was acknowledged before it was called: losing the disk loses what came after,
@@ -565,9 +567,9 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
 - Every open appends a copy of the last batch, which uses space and can grow a
   log past its size. It also rewrites the unused part of that log, so large logs
   open slowly (about 1 s per GiB).
-- Closing waits for a snapshot in progress. `Engine::close` also writes the whole
+- Closing waits for a save in progress. `Engine::close` also writes the whole
   state, so it takes longer with more data.
 - Reads and publishing share one lock, so a slow read delays replies.
-- A full batch makes whoever submits wait for the disk, or for a snapshot. In
+- A full batch makes whoever submits wait for the disk, or the housekeeper. In
   the HTTP server that holds up reads too.
 - No authentication, TLS, HTTP/2, stored responses, replication or SQL.

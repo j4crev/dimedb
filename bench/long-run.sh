@@ -5,7 +5,7 @@
 #   bench/long-run.sh [log MiB] [seconds]
 #
 # RETRY_WINDOW_S is how long request IDs are kept (600; 0 for ever), and ACCOUNTS
-# how many accounts every snapshot has to hold (10000). One of them is debited.
+# how many accounts the state saved has to hold (10000). One of them is debited.
 # Writes RESULT lines and one SAMPLE line a second to OUT (or standard output).
 # The server has CPUs 0 and 1, the load generator CPUs 2 and 3.
 set -euo pipefail
@@ -57,8 +57,8 @@ import json, os, sys, time, urllib.request
 data, pid, log_mb, window, address, accounts = sys.argv[1:]
 begin = time.monotonic()
 while True:
-    sizes, logs, snapshot, snapshotted = 0, 0, 0, 0
-    snapshot_files, snapshots = 0, 0
+    sizes, logs, slice_size, sliced = 0, 0, 0, 0
+    state_files, state_bytes = 0, 0
     for entry in os.scandir(data):
         try:
             size = entry.stat().st_size
@@ -66,11 +66,11 @@ while True:
             continue
         sizes += size
         logs += entry.name.startswith("log-")
-        if entry.name.startswith("snapshot-"):
-            snapshot = max(snapshot, size)
-            snapshotted = max(snapshotted, int(entry.name[9:], 16))
-            snapshot_files += 1
-            snapshots += size
+        if entry.name.startswith(("slice-", "whole-")):
+            slice_size = max(slice_size, size)
+            sliced = max(sliced, int(entry.name[6:], 16))
+            state_files += 1
+            state_bytes += size
     newest = max((int(n[4:], 16) for n in os.listdir(data) if n.startswith("log-")), default=0)
     with open(f"/proc/{pid}/status") as status:
         rss = next(int(line.split()[1]) for line in status if line.startswith("VmRSS"))
@@ -80,8 +80,8 @@ while True:
     print(
         f"SAMPLE log_mb={log_mb} window_s={window} t={time.monotonic() - begin:.0f}"
         f" debits={debits} generation={newest} logs={logs}"
-        f" snapshot_generation={snapshotted} snapshot_mb={snapshot >> 20}"
-        f" snapshot_files={snapshot_files} snapshots_mb={snapshots >> 20}"
+        f" slice_generation={sliced} slice_mb={slice_size >> 20}"
+        f" state_files={state_files} state_mb={state_bytes >> 20}"
         f" disk_mb={sizes >> 20} rss_mb={rss >> 10} accounts={accounts}",
         flush=True,
     )

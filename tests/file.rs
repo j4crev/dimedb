@@ -228,30 +228,33 @@ fn count(names: &[String], prefix: &str) -> usize {
     names.iter().filter(|n| n.starts_with(prefix)).count()
 }
 
-/// The name of the newest snapshot.
-fn newest_snapshot(names: &[String]) -> &String {
-    let snapshots = names.iter().filter(|n| n.starts_with("snapshot-"));
-    snapshots.max().expect("a snapshot")
+/// The newest generation of the files named `prefix`.
+fn newest(names: &[String], prefix: &str) -> Option<u64> {
+    names
+        .iter()
+        .filter_map(|n| u64::from_str_radix(n.strip_prefix(prefix)?, 16).ok())
+        .max()
 }
 
-/// Waits until the housekeeper has nothing left to do.
-fn tidy(dir: &Path) -> Vec<String> {
+/// Waits until the housekeeper has dealt with the newest log and the files stop
+/// changing.
+fn settled(dir: &Path) -> Vec<String> {
+    let mut before = Vec::new();
     for attempt in 0.. {
         let names = files(dir);
-        // The newest snapshot, and any it builds on, up to the only log.
-        let snapshots = count(&names, "snapshot-");
-        if names.len() == 2 + snapshots
-            && count(&names, "log-") == 1
-            && snapshots >= 1
-            && newest_snapshot(&names)["snapshot-".len()..]
-                == *names.iter().find_map(|n| n.strip_prefix("log-")).unwrap()
+        let saved = newest(&names, "slice-").max(newest(&names, "whole-"));
+        if names == before
+            && saved.is_some()
+            && saved == newest(&names, "log-")
+            && count(&names, "manifest") == 1
             && count(&names, "spare") == 1
             && !names.iter().any(|n| n.ends_with(".tmp"))
         {
             return names;
         }
-        assert!(attempt < 5000, "never tidied: {names:?}");
-        std::thread::sleep(Duration::from_millis(2));
+        assert!(attempt < 500, "never settled: {names:?}");
+        before = names;
+        std::thread::sleep(Duration::from_millis(20));
     }
     unreachable!()
 }
@@ -271,9 +274,10 @@ fn logs_fill_up_and_are_replaced() {
         assert!(matches!(db.call(id, DEBIT), Ok(Outcome::Done(_))));
     }
     assert!(db.stats().rotations > 40, "{:?}", db.stats());
-    tidy(&dir);
+    let names = settled(&dir);
     let stats = db.stats();
-    assert!(stats.snapshots > 0, "{stats:?}");
+    assert!(stats.slices > 0 && stats.passes > 0, "{stats:?}");
+    assert!(count(&names, "log-") <= 4, "logs kept: {names:?}");
     drop(db);
     for _ in 0..3 {
         let db: Engine<App> = Engine::open(&dir, options).unwrap();
@@ -285,31 +289,30 @@ fn logs_fill_up_and_are_replaced() {
     }
 }
 
+/// After each closed log a share of the state is saved, and a share that is
+/// missing or damaged is noticed.
 #[test]
-fn snapshots_store_only_what_changed() {
+fn the_state_is_saved_a_share_at_a_time() {
     const ACCOUNTS: u64 = 2000;
-    const DEBITS: u64 = 300;
+    // A log takes 15 batches of a block each.
+    const ROUNDS: u64 = 10;
+    const DEBITS: u64 = ROUNDS * 15;
     let create = |account| Command::CreateAccount {
         account,
         balance: 1_000_000,
     };
-    for (name, retry_window_ms) in [("delta", None), ("delta-window", Some(600_000))] {
+    for (name, retry_window_ms) in [("share", None), ("share-window", Some(600_000))] {
         let dir = dir(name);
         let mut options = Options {
-            log_size: 16 * 1024,
+            log_size: 64 * 1024,
+            snapshots: SnapshotPolicy {
+                pass_logs: 4,
+                chunk_rows: 100,
+            },
             ..Options::default()
         };
         options.limits.retry_window_ms = retry_window_ms;
-        // Whole snapshots while the accounts are made, so that the last of
-        // them holds nearly all.
-        let whole = Options {
-            snapshots: SnapshotPolicy {
-                max_deltas: 0,
-                ..options.snapshots
-            },
-            ..options
-        };
-        let db: Engine<App> = Engine::open(&dir, whole).unwrap();
+        let db: Engine<App> = Engine::open(&dir, options).unwrap();
         let (to, from) = completions();
         let made: Vec<u128> = (0..ACCOUNTS).map(|n| id_made(0, u128::from(n))).collect();
         for (account, &id) in (0..).zip(&made) {
@@ -318,30 +321,37 @@ fn snapshots_store_only_what_changed() {
         for _ in &made {
             assert!(matches!(from.recv(), Ok((_, Outcome::Done(_)))));
         }
-        settled(&dir);
-        drop(db);
-
-        let db: Engine<App> = Engine::open(&dir, options).unwrap();
         let debit = id_made(0, 10_000);
         let first = db.call(debit, DEBIT).unwrap();
         assert_eq!(first, Outcome::Done(Reply::Balance(999_999)));
         for n in 1..DEBITS {
             db.call(id_made(0, 10_000 + u128::from(n)), DEBIT).unwrap();
+            // So that the housekeeper has one log at a time to deal with.
+            if n % 15 == 0 {
+                std::thread::sleep(Duration::from_millis(30));
+            }
         }
-        settled(&dir);
+        let names = settled(&dir);
+        let stats = db.stats();
+        assert!(stats.passes >= 2, "{stats:?}");
+        assert!(stats.replay_logs <= 6, "{stats:?}");
+        let mut whole = Vec::new();
+        db.read(|s| s.encode(&mut whole));
         drop(db);
 
-        let names = files(&dir);
         let size = |name: &String| fs::metadata(dir.join(name)).unwrap().len();
-        let snapshots: Vec<&String> = names
-            .iter()
-            .filter(|n| n.starts_with("snapshot-"))
-            .collect();
-        let largest = snapshots.iter().map(|n| size(n)).max().unwrap();
-        let newest = size(newest_snapshot(&names));
-        println!("{name}: newest {newest} bytes, largest {largest}: {snapshots:?}");
-        assert!(snapshots.len() >= 2, "no deltas: {names:?}");
-        assert!(newest * 4 < largest, "{newest} bytes, of {largest}");
+        let slices: Vec<&String> = names.iter().filter(|n| n.starts_with("slice-")).collect();
+        let last = size(slices.last().expect("a slice"));
+        println!(
+            "{name}: {} bytes in all, last {last}: {slices:?}",
+            whole.len()
+        );
+        assert!(slices.len() >= 2, "{names:?}");
+        assert!(
+            last * 2 < whole.len() as u64,
+            "{last} bytes of {}",
+            whole.len()
+        );
 
         let reopen = || {
             let db: Engine<App> = Engine::open(&dir, options).unwrap();
@@ -358,16 +368,28 @@ fn snapshots_store_only_what_changed() {
         };
         reopen();
 
-        // The oldest holds the whole state, which the others build on.
-        let base = dir.join(snapshots[0]);
-        let good = fs::read(&base).unwrap();
-        fs::remove_file(&base).unwrap();
-        match Engine::<App>::open(&dir, options) {
-            Err(OpenError::Corrupt(why)) => assert!(why.contains("missing"), "{why}"),
-            Err(e) => panic!("unexpected error: {e}"),
-            Ok(_) => panic!("opened without the whole snapshot"),
+        let names = files(&dir);
+        let oldest = dir.join(
+            names
+                .iter()
+                .find(|n| n.starts_with("slice-"))
+                .expect("a slice"),
+        );
+        let good = fs::read(&oldest).unwrap();
+        let mut bad = good.clone();
+        bad[100] ^= 1;
+        for (bytes, want) in [(None, "missing"), (Some(bad), "damaged")] {
+            match &bytes {
+                None => fs::remove_file(&oldest).unwrap(),
+                Some(bytes) => fs::write(&oldest, bytes).unwrap(),
+            }
+            match Engine::<App>::open(&dir, options) {
+                Err(OpenError::Corrupt(why)) => assert!(why.contains(want), "{why}"),
+                Err(e) => panic!("unexpected error: {e}"),
+                Ok(_) => panic!("opened with a share {want}"),
+            }
         }
-        fs::write(&base, &good).unwrap();
+        fs::write(&oldest, &good).unwrap();
         reopen();
     }
 }
@@ -393,8 +415,8 @@ fn a_database_made_before_the_rename_refuses_to_open() {
 }
 
 #[test]
-fn a_damaged_snapshot_refuses_to_open() {
-    let dir = dir("snapshot");
+fn a_damaged_manifest_refuses_to_open() {
+    let dir = dir("manifest");
     let options = Options {
         log_size: 16 * 1024,
         ..Options::default()
@@ -404,18 +426,18 @@ fn a_damaged_snapshot_refuses_to_open() {
     for id in 2..20 {
         db.call(id, DEBIT).unwrap();
     }
-    let names = tidy(&dir);
+    settled(&dir);
     drop(db);
-    let path = dir.join(newest_snapshot(&names));
+    let path = dir.join("manifest");
     let good = fs::read(&path).unwrap();
-    for at in [0, 20, 45, 100] {
+    for at in [0, 8, 20, 45] {
         let mut bad = good.clone();
         bad[at] ^= 1;
         fs::write(&path, &bad).unwrap();
         match Engine::<App>::open(&dir, options) {
             Err(OpenError::Corrupt(why)) => println!("{why}"),
             Err(e) => panic!("unexpected error: {e}"),
-            Ok(_) => panic!("opened a damaged snapshot"),
+            Ok(_) => panic!("opened with a damaged manifest"),
         }
     }
     // Without it there is nothing to start from.
@@ -427,6 +449,18 @@ fn a_damaged_snapshot_refuses_to_open() {
     fs::write(&path, &good).unwrap();
     let db: Engine<App> = Engine::open(&dir, options).unwrap();
     assert_eq!(balance(&db), 1_000_000 - 18);
+}
+
+#[test]
+fn a_database_with_snapshots_refuses_to_open() {
+    let dir = dir("snapshots");
+    drop(open(&dir));
+    fs::write(dir.join("snapshot-0000000000000001"), [0; 64]).unwrap();
+    match Engine::<App>::open(&dir, small()) {
+        Err(OpenError::Corrupt(why)) => assert!(why.contains("earlier version"), "{why}"),
+        Err(e) => panic!("unexpected error: {e}"),
+        Ok(_) => panic!("opened a database in the old format"),
+    }
 }
 
 /// A request ID made this many seconds ago (ahead of now, if negative).
@@ -447,34 +481,6 @@ fn window(seconds: u64) -> Options {
     options
 }
 
-/// Waits until the newest log has its snapshot and the files stop changing.
-/// For databases that keep logs for their request IDs.
-fn settled(dir: &Path) -> Vec<String> {
-    let newest = |names: &[String], prefix: &str| {
-        names
-            .iter()
-            .filter_map(|n| n.strip_prefix(prefix).map(String::from))
-            .max()
-    };
-    let mut before = Vec::new();
-    for attempt in 0.. {
-        let names = files(dir);
-        let snapshot = newest(&names, "snapshot-");
-        if names == before
-            && snapshot.is_some()
-            && snapshot == newest(&names, "log-")
-            && count(&names, "spare") == 1
-            && !names.iter().any(|n| n.ends_with(".tmp"))
-        {
-            return names;
-        }
-        assert!(attempt < 500, "never settled: {names:?}");
-        before = names;
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    unreachable!()
-}
-
 #[test]
 fn old_request_ids_are_refused_and_forgotten() {
     let dir = dir("window");
@@ -491,7 +497,7 @@ fn old_request_ids_are_refused_and_forgotten() {
     let names = files(&dir);
     let kept = count(&names, "ids-");
     assert!(kept > 20, "only {kept} ID files kept: {names:?}");
-    assert!(count(&names, "log-") < 3, "logs kept: {names:?}");
+    assert!(count(&names, "log-") <= 4, "logs kept: {names:?}");
 
     // Now a window of one minute.
     let db: Engine<App> = Engine::open(&dir, window(60)).unwrap();
@@ -501,7 +507,7 @@ fn old_request_ids_are_refused_and_forgotten() {
     let recent = id_made(0, 3);
     let first = db.call(recent, DEBIT).unwrap();
     assert_eq!(first, Outcome::Done(Reply::Balance(999_399)));
-    // Enough new logs for a snapshot whose horizon is past the old IDs.
+    // Enough new logs for a horizon past the old IDs.
     for n in 0..50 {
         db.call(id_made(0, 1000 + n), DEBIT).unwrap();
     }
@@ -509,11 +515,11 @@ fn old_request_ids_are_refused_and_forgotten() {
     drop(db);
     let names = files(&dir);
     assert!(count(&names, "ids-") < 8, "old ID files remain: {names:?}");
-    // The IDs are in ID files, not in the snapshot.
-    let len = fs::metadata(dir.join(newest_snapshot(&names)))
-        .unwrap()
-        .len();
-    assert!(len <= 8192, "a snapshot of {len} bytes");
+    // The IDs are in ID files, not with the state.
+    for name in names.iter().filter(|n| n.starts_with("slice-")) {
+        let len = fs::metadata(dir.join(name)).unwrap().len();
+        assert!(len <= 8192, "{name} is {len} bytes");
+    }
 
     // A longer window again does not bring the forgotten ones back.
     for seconds in [60, 3600] {
@@ -545,8 +551,8 @@ fn ids_carry_over_when_a_window_is_switched_on() {
     for n in 0..120 {
         db.call(id_made(0, 100 + n), DEBIT).unwrap();
     }
-    // The early ID is now only in a snapshot: its log is gone.
-    tidy(&dir);
+    // The early ID is now only in an ID file: its log is gone.
+    settled(&dir);
     drop(db);
 
     let db: Engine<App> = Engine::open(&dir, window(600)).unwrap();
@@ -607,37 +613,51 @@ async fn awaited() {
     assert_eq!(balance(&db), 1_000_000 - 1001);
 }
 
-/// IDs from before a window was switched on are only in a snapshot, which drops
-/// them once they expire. A lookup must not then say they were never applied.
+/// Without a window every ID is kept for ever. With one switched on, those
+/// older than the lookup window are let go, and a lookup must not then say they
+/// were never applied.
 #[test]
 fn lookups_from_before_a_window_are_unknown_not_never() {
     let dir = dir("switch-lookup");
     let mut forever = window(600);
     forever.limits.retry_window_ms = None;
     let db: Engine<App> = Engine::open(&dir, forever).unwrap();
-    db.call(id_made(900, 1), CREATE).unwrap();
-    let early = id_made(900, 2);
-    db.call(early, DEBIT).unwrap();
+    db.call(id_made(7200, 1), CREATE).unwrap();
+    let ancient = id_made(7200, 2);
+    db.call(ancient, DEBIT).unwrap();
+    // Enough to fill the first log with IDs as old.
+    for n in 0..40 {
+        db.call(id_made(7200, 10 + n), DEBIT).unwrap();
+    }
+    let early = id_made(900, 3);
+    let Ok(Outcome::Done(reply)) = db.call(early, DEBIT) else {
+        panic!("refused")
+    };
     for n in 0..120 {
         db.call(id_made(0, 100 + n), DEBIT).unwrap();
     }
-    tidy(&dir);
+    settled(&dir);
     drop(db);
 
     let mut options = window(600);
     options.limits.lookup_window_ms = Some(3_600_000);
     let db: Engine<App> = Engine::open(&dir, options).unwrap();
     assert_eq!(db.call(early, DEBIT), Ok(Outcome::KeyExpired));
-    assert_eq!(db.lookup(early).unwrap(), Lookup::Forgotten);
-    // New snapshots, made with the window.
+    assert_eq!(db.call(ancient, DEBIT), Ok(Outcome::KeyExpired));
+    // New logs, taken in with the window.
     for n in 0..120 {
         db.call(id_made(0, 1000 + n), DEBIT).unwrap();
     }
     settled(&dir);
+    let check = |db: &Engine<App>| {
+        assert_eq!(db.lookup(ancient).unwrap(), Lookup::Forgotten);
+        assert_eq!(db.lookup(early).unwrap(), Lookup::Done(reply));
+    };
+    check(&db);
     drop(db);
     let db: Engine<App> = Engine::open(&dir, options).unwrap();
-    assert_eq!(db.lookup(early).unwrap(), Lookup::Forgotten);
-    assert_eq!(balance(&db), 1_000_000 - 241);
+    check(&db);
+    assert_eq!(balance(&db), 1_000_000 - 282);
 }
 
 #[test]
@@ -655,11 +675,10 @@ fn a_missing_or_damaged_id_file_refuses_to_open() {
     settled(&dir);
     drop(db);
 
-    // The last ID file before the snapshot.
-    let names = files(&dir);
-    let snapshot = newest_snapshot(&names);
-    let from = u64::from_str_radix(&snapshot["snapshot-".len()..], 16).unwrap();
-    assert!(from >= 2, "{names:?}");
+    // The last ID file whose log is not replayed.
+    let saved = store::saved(&FileDir::open(&dir).unwrap()).unwrap();
+    let from = saved.logs_from;
+    assert!(from >= 2, "{saved:?}");
     let last = dir.join(format!("ids-{:016x}", from - 1));
     let good = fs::read(&last).unwrap();
     let mut flipped = good.clone();
@@ -728,7 +747,7 @@ fn lookups_say_what_became_of_a_request() {
     assert_eq!(db.lookup(recent).unwrap(), Lookup::NotYet);
     drop(db);
 
-    // Kept only for the retry window: once a new snapshot is made, they are
+    // Kept only for the retry window: once a new log is taken in, they are
     // gone.
     let db: Engine<App> = Engine::open(&dir, options(600, None)).unwrap();
     for n in 0..20 {
@@ -749,9 +768,9 @@ fn a_full_disk_refuses_changes_until_ids_expire() {
         ..window(600)
     };
     options.limits.retry_window_ms = Some(2000);
-    // A log and a spare in use, room for one more and a snapshot, and ten ID
-    // files of a block each.
-    options.disk_limit = Some((16 + 16 + 16 + 4 + 4 + 40) * 1024);
+    // Four logs that may be replayed and a spare, room for one more, a few
+    // blocks of state and a manifest, and ten ID files of a block each.
+    options.disk_limit = Some((64 + 16 + 16 + 20 + 40) * 1024);
     let db: Engine<App> = Engine::open(&dir, options).unwrap();
     db.call(id_made(0, 1), CREATE).unwrap();
     let mut accepted = None;
@@ -922,8 +941,7 @@ fn decoding_noise_never_panics() {
         let _ = State::decode(&mut Reader::new(&bytes));
         let _ = Command::decode(&mut Reader::new(&bytes));
     }
-    // A whole log of noise behind a good header, or in place of one, and
-    // sometimes a snapshot of noise too.
+    // A whole log of noise behind a good header, or in place of one.
     for seed in 0..300 {
         let mut rng = Rng(seed);
         let header = log::header(7, 0, 1, 64 * 1024, 16 * 1024, App::VERSION);
@@ -941,38 +959,97 @@ fn decoding_noise_never_panics() {
         }
         let disk = FakeDir::new(seed);
         disk.plant(FIRST_LOG, &noise);
-        if rng.chance(20) {
-            let len = rng.below(200) as usize;
-            let mut snapshot: Vec<u8> = (0..len)
-                .map(|_| {
-                    let b = rng.next() as u8;
-                    if rng.chance(70) { b % 3 } else { b }
-                })
-                .collect();
-            if len >= 16 && rng.chance(80) {
-                snapshot[..8].copy_from_slice(b"dimesna2");
-                snapshot[8..16].fill(0);
-            }
-            // Often with a right length and checksum, to get past them.
-            if len >= 100 && rng.chance(60) {
-                let end = len - 4;
-                // No ID files, and whole: it builds on nothing.
-                snapshot[48..80].fill(0);
-                // Mostly this version's, so that the body is decoded.
-                let version = if rng.chance(80) { App::VERSION } else { 0 };
-                snapshot[80..88].copy_from_slice(&u64::from(version).to_le_bytes());
-                snapshot[88..96].copy_from_slice(&((end - 96) as u64).to_le_bytes());
-                let crc = crc32c::crc32c(&snapshot[..end]);
-                snapshot[end..].copy_from_slice(&crc.to_le_bytes());
-            }
-            disk.plant("snapshot-0000000000000000", &snapshot);
-        }
         let limits = Limits {
             retry_window_ms: rng.chance(50).then(|| rng.below(10_000)),
             ..Limits::default()
         };
         let _ = core::open::<App, (), _>(disk, 64 * 1024, limits, Faults::default());
     }
+    // Noise in a saved database's manifest or in one of its slices, with right
+    // checksums more often than not, to get past them.
+    for seed in 0..3000 {
+        let mut rng = Rng(seed);
+        let disk = FakeDir::new(seed);
+        let limits = Limits {
+            retry_window_ms: rng.chance(50).then(|| 1000 + rng.below(10_000)),
+            ..Limits::default()
+        };
+        let mut db =
+            core::open::<App, (), _>(disk.clone(), 16 * 1024, limits, Faults::default()).unwrap();
+        commit_one(&mut db, 1, CREATE);
+        for id in 0..rng.below(6) {
+            commit_one(&mut db, 2 + u128::from(id), DEBIT);
+            save_by_hand(&mut db, &disk, &limits);
+        }
+        save_by_hand(&mut db, &disk, &limits);
+        drop(db);
+        let manifest = read_all(&disk, "manifest");
+        let files = store::saved(&disk).unwrap().files;
+        let name = match rng.below(2) {
+            0 => "manifest".to_string(),
+            _ => files[rng.below(files.len() as u64) as usize].clone(),
+        };
+        let mut bytes = read_all(&disk, &name);
+        let end = 16 + u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        let old = bytes[end..end + 4].to_vec();
+        for _ in 0..1 + rng.below(6) {
+            let at = rng.below(end as u64) as usize;
+            bytes[at] = match rng.chance(60) {
+                true => rng.below(12) as u8,
+                false => rng.next() as u8,
+            };
+        }
+        if rng.chance(90) {
+            let end = 16 + u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+            if let Some(end) = (end < bytes.len() - 4).then_some(end) {
+                let crc = crc32c::crc32c(&bytes[..end]).to_le_bytes();
+                bytes[end..end + 4].copy_from_slice(&crc);
+                // The manifest says what checksum a slice has.
+                let mut listed = manifest.clone();
+                let stop = 16 + u64::from_le_bytes(listed[8..16].try_into().unwrap()) as usize;
+                if let Some(at) = listed[..stop].windows(4).position(|w| w == old)
+                    && name != "manifest"
+                {
+                    listed[at..at + 4].copy_from_slice(&crc);
+                    let sum = crc32c::crc32c(&listed[..stop]).to_le_bytes();
+                    listed[stop..stop + 4].copy_from_slice(&sum);
+                    disk.plant("manifest", &listed);
+                }
+            }
+        }
+        disk.plant(&name, &bytes);
+        let _ = core::open::<App, (), _>(disk, 16 * 1024, limits, Faults::default());
+    }
+}
+
+/// All of a file.
+fn read_all(disk: &FakeDir, name: &str) -> Vec<u8> {
+    let mut file = Dir::open(disk, name).unwrap();
+    let len = dimedb::disk::Disk::len(&mut file).unwrap();
+    let mut bytes = vec![0; len as usize];
+    dimedb::disk::Disk::read_at(&mut file, 0, &mut bytes).unwrap();
+    bytes
+}
+
+/// What the housekeeper does once a log is closed: a share of the state saved,
+/// and what that makes unnecessary removed.
+fn save_by_hand<P: Program>(db: &mut Opened<P, (), FakeDir>, disk: &FakeDir, limits: &Limits) {
+    db.store.rotate(db.writer.last_seq() + 1).unwrap();
+    let generation = db.store.generation();
+    let policy = SnapshotPolicy {
+        pass_logs: 2,
+        chunk_rows: 1,
+    };
+    let mut slicer = store::Slicer::<P>::start(disk, generation, policy, false, Faults::default())
+        .unwrap()
+        .expect("a step");
+    while !slicer.step(db.publisher.state(), db.publisher.seq()) {}
+    let times = Times {
+        now_ms: db.writer.now_ms(),
+        horizon: db.writer.horizon(),
+    };
+    slicer.finish(disk, limits, times).unwrap();
+    store::prune(disk, Faults::default(), &mut |_| {}).unwrap();
 }
 
 /// A power cut can leave the last block of a file only partly there, with an
@@ -1017,8 +1094,9 @@ fn recovery_clears_a_partial_last_block() {
     assert!(tail.iter().all(|&b| b == 0), "the old frame is still there");
 }
 
-/// Of several writes to one row, a snapshot of what changed keeps the last.
-/// That comes to the same as making them all, whatever the rules wrote.
+/// Recovery makes writes in the order of their rows, and of those to one row
+/// the last is enough. Either comes to the same as making them as they were
+/// made, whatever the rules wrote.
 #[test]
 fn the_last_write_to_each_row_is_enough() {
     fn run(state: &mut State, command: Command, now_ms: u64, writes: &mut Vec<Write>) {
@@ -1030,14 +1108,15 @@ fn the_last_write_to_each_row_is_enough() {
         }
     }
 
-    /// Makes only the last write to each row, in order.
-    fn last_only(start: &State, writes: &[Write]) -> State {
-        let last: std::collections::HashMap<_, usize> = (writes.iter().enumerate())
-            .map(|(i, write)| (State::row(write), i))
-            .collect();
+    /// Makes the writes sorted by row, all of them or only the last to each.
+    fn by_row(start: &State, writes: &[Write], last_only: bool) -> State {
+        let mut sorted: Vec<&Write> = writes.iter().collect();
+        sorted.sort_by(|a, b| State::order(a, b));
         let mut state = start.clone();
-        for (i, write) in writes.iter().enumerate() {
-            if last[&State::row(write)] == i {
+        for (i, write) in sorted.iter().enumerate() {
+            let next = sorted.get(i + 1);
+            let last = next.is_none_or(|next| State::order(write, next).is_ne());
+            if last || !last_only {
                 state.apply(write);
             }
         }
@@ -1098,13 +1177,15 @@ fn the_last_write_to_each_row_is_enough() {
             run(&mut state, command, now_ms, &mut writes);
         }
 
-        assert_eq!(last_only(&start, &writes), state, "seed {seed}");
+        marks.push((start, 0));
         for (from, at) in marks {
-            assert_eq!(
-                last_only(&from, &writes[at..]),
-                state,
-                "seed {seed}, from write {at}"
-            );
+            for last_only in [false, true] {
+                assert_eq!(
+                    by_row(&from, &writes[at..], last_only),
+                    state,
+                    "seed {seed}, from write {at}, last only: {last_only}"
+                );
+            }
         }
         // Read back, the index of buyers is as it was.
         let read = State::decode(&mut Reader::new(&encoded(&state))).unwrap();
@@ -1331,6 +1412,81 @@ fn a_table_can_be_added_without_a_new_version() {
     assert_eq!(Before::decode(&mut Reader::new(&twice)), None);
 }
 
+fn random_write(rng: &mut Rng) -> Write {
+    let key = rng.below(24);
+    let seat = Seat::Held {
+        buyer: rng.below(4),
+        until_ms: rng.below(100),
+    };
+    let account = Account {
+        balance: rng.below(100),
+        credited: rng.below(100),
+        debited: rng.below(100),
+    };
+    match rng.below(7) {
+        0 => Write::SeatCount(Row::Put((), rng.below(100))),
+        1 | 2 => Write::Seats(Row::Put(key, seat)),
+        3 => Write::Seats(Row::Delete(key)),
+        4 | 5 => Write::Accounts(Row::Put(key, account)),
+        _ => Write::Accounts(Row::Delete(key)),
+    }
+}
+
+/// Rows copied a few at a time while writes go on are put right by making
+/// every write since the copy began again.
+#[test]
+fn a_copy_taken_while_writing_is_put_right_by_the_writes_since() {
+    for seed in 0..2000 {
+        let mut rng = Rng(seed);
+        let mut state = State::default();
+        for _ in 0..rng.below(80) {
+            state.apply(&random_write(&mut rng));
+        }
+        let mut copy = State::default();
+        let mut since = Vec::new();
+        for &table in State::TAGS {
+            let mut after: Option<Vec<u8>> = None;
+            loop {
+                let max = 1 + rng.below(4) as usize;
+                let mut bytes = Vec::new();
+                let chunk = state
+                    .copy_rows(table, after.as_deref(), max, &mut bytes)
+                    .unwrap();
+                assert!(chunk.rows <= max);
+                let mut input = Reader::new(&bytes);
+                copy.load_rows(table, chunk.rows as u64, &mut input)
+                    .unwrap();
+                assert!(input.is_empty());
+                if let (Some(after), Some(last)) = (&after, &chunk.last) {
+                    let order = State::key_cmp(table, after, last);
+                    assert_eq!(order, Some(std::cmp::Ordering::Less));
+                }
+                after = chunk.last.or(after);
+                for _ in 0..rng.below(4) {
+                    let write = random_write(&mut rng);
+                    state.apply(&write);
+                    since.push(write);
+                }
+                if chunk.end {
+                    break;
+                }
+            }
+        }
+        for write in &since {
+            copy.apply(write);
+        }
+        assert_eq!(copy, state, "seed {seed}");
+        for buyer in 0..4 {
+            let held = |s: &State| s.seats.find(&buyer).map(|(&k, _)| k).collect::<Vec<_>>();
+            assert_eq!(held(&copy), held(&state), "seed {seed}, buyer {buyer}");
+        }
+    }
+    assert_eq!(
+        State::default().copy_rows(9, None, 1, &mut Vec::new()),
+        None
+    );
+}
+
 /// Shapes the example application does not use.
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
 struct Everything<T> {
@@ -1396,12 +1552,12 @@ fn derived_encodings_read_back_and_refuse_nonsense() {
     assert_eq!(set, None);
 }
 
-/// A directory that holds back the making of snapshots while told to.
+/// A directory that holds back the saving of the state while told to.
 #[derive(Clone)]
 struct Held {
     inner: FileDir,
     hold: Arc<AtomicBool>,
-    /// Once let go, making a snapshot panics.
+    /// Once let go, saving it panics.
     panics: bool,
 }
 
@@ -1409,7 +1565,7 @@ impl Dir for Held {
     type File = FileDisk;
 
     fn create(&self, name: &str) -> std::io::Result<FileDisk> {
-        if name == "snapshot.tmp" {
+        if name == "slice.tmp" {
             while self.hold.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1443,8 +1599,8 @@ impl Dir for Held {
     }
 }
 
-/// A database with small logs, whose snapshots are held back, and which lets
-/// 2 closed logs wait for them.
+/// A database with small logs, whose housekeeper is held back, and which lets
+/// 2 closed logs wait for it.
 fn held(path: &Path, panics: bool) -> (Engine<App>, Arc<AtomicBool>) {
     let hold = Arc::new(AtomicBool::new(true));
     let dir = Held {
@@ -1470,7 +1626,7 @@ fn soon(done: impl Fn() -> bool) -> bool {
 }
 
 #[test]
-fn writers_wait_for_snapshots_that_fall_behind() {
+fn writers_wait_for_a_housekeeper_that_falls_behind() {
     let path = dir("behind");
     let (db, hold) = held(&path, false);
     db.call(1, CREATE).unwrap();
@@ -1499,7 +1655,7 @@ fn writers_wait_for_snapshots_that_fall_behind() {
 }
 
 #[test]
-fn a_panic_making_a_snapshot_releases_waiting_writers() {
+fn a_panic_saving_the_state_releases_waiting_writers() {
     let (db, hold) = held(&dir("panic"), true);
     let db = Arc::new(db);
     db.call(1, CREATE).unwrap();
@@ -1516,6 +1672,138 @@ fn a_panic_making_a_snapshot_releases_waiting_writers() {
     assert!(soon(|| writer.is_finished()), "the writer is still waiting");
     assert!(writer.join().unwrap(), "the writer was never refused");
     assert!(db.is_stopped());
+}
+
+/// Saving the state costs each log a share, so writers are not held up for long
+/// and what a recovery replays stays bounded.
+#[test]
+fn saving_the_state_keeps_up_with_writers() {
+    const ACCOUNTS: u64 = 20_000;
+    const DEBITS: u64 = 200_000;
+    let dir = dir("keeps-up");
+    let options = Options {
+        log_size: 1 << 20,
+        ..Options::default()
+    };
+    let db: Engine<App> = Engine::open(&dir, options).unwrap();
+    let (to, from) = completions();
+    for account in 0..ACCOUNTS {
+        let create = Command::CreateAccount {
+            account,
+            balance: 1_000_000,
+        };
+        db.submit(u128::from(account), create, account, to.clone())
+            .unwrap();
+    }
+    for n in 0..DEBITS {
+        let id = u128::from(ACCOUNTS + n);
+        db.submit(id, DEBIT, n, to.clone()).unwrap();
+    }
+    for _ in 0..ACCOUNTS + DEBITS {
+        assert!(matches!(from.recv(), Ok((_, Outcome::Done(_)))));
+    }
+    settled(&dir);
+    let stats = db.stats();
+    println!("{stats:?}");
+    assert!(stats.passes >= 1, "{stats:?}");
+    // A pass of two logs, the logs that may wait, and room to spare.
+    assert!(stats.replay_logs <= 8, "{stats:?}");
+    assert!(
+        stats.stalled_ms < 1000 * stats.stalls.max(1),
+        "a long wait: {stats:?}"
+    );
+    drop(db);
+    let db: Engine<App> = Engine::open(&dir, options).unwrap();
+    assert_eq!(balance(&db), 1_000_000 - DEBITS);
+}
+
+/// Rows that come and go in key order, as in a queue: each command adds one at
+/// the end and takes the oldest.
+struct Queue;
+
+/// Rows a queue holds.
+const QUEUED: u64 = 100;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Tables)]
+#[dimedb(writes = QueueWrite)]
+struct Items {
+    #[dimedb(table = 1)]
+    items: Table<u64, u64>,
+}
+
+impl Program for Queue {
+    type State = Items;
+    /// The number to add.
+    type Command = u64;
+    type Reply = ();
+
+    const VERSION: u32 = 1;
+
+    fn check(_: &Items, &n: &u64, _: u64) -> Verdict<QueueWrite, ()> {
+        let mut writes = vec![QueueWrite::Items(Row::Put(n, n))];
+        if let Some(oldest) = n.checked_sub(QUEUED) {
+            writes.push(QueueWrite::Items(Row::Delete(oldest)));
+        }
+        Verdict::Accept(writes, ())
+    }
+}
+
+/// Adds the next `count` numbers to the queue.
+fn push(db: &mut Opened<Queue, (), FakeDir>, next: &mut u64, count: u64) {
+    for _ in 0..count {
+        commit_one(db, u128::from(*next), *next);
+        *next += 1;
+    }
+}
+
+/// However fast rows are added ahead of where the saving has got to, a pass
+/// over them ends, and what a recovery replays stays bounded.
+#[test]
+fn saving_keeps_up_with_rows_that_come_and_go() {
+    const SIZE: u64 = 1 << 20;
+    for (pass_logs, chunk_rows) in [(2, 8), (4, 8), (4, 1)] {
+        let disk = FakeDir::new(pass_logs);
+        let limits = Limits::default();
+        let policy = SnapshotPolicy {
+            pass_logs,
+            chunk_rows,
+        };
+        let open = || core::open::<Queue, (), _>(disk.clone(), SIZE, limits, Faults::default());
+        let mut db = open().unwrap();
+        let mut next = 0;
+        for _ in 0..40 {
+            // Several times what is queued, between one log and the next.
+            push(&mut db, &mut next, 3 * QUEUED);
+            db.store.rotate(db.writer.last_seq() + 1).unwrap();
+            let generation = db.store.generation();
+            let faults = Faults::default();
+            let mut slicer =
+                store::Slicer::<Queue>::start(&disk, generation, policy, false, faults)
+                    .unwrap()
+                    .expect("a step");
+            let mut chunks = 0;
+            while !slicer.step(db.publisher.state(), db.publisher.seq()) {
+                // More arrives than a chunk holds.
+                push(&mut db, &mut next, chunk_rows as u64 + 1);
+                chunks += 1;
+                assert!(chunks < 2000, "the step never ends");
+            }
+            let times = Times {
+                now_ms: db.writer.now_ms(),
+                horizon: db.writer.horizon(),
+            };
+            slicer.finish(&disk, &limits, times).unwrap();
+            store::prune(&disk, faults, &mut |_| {}).unwrap();
+            let saved = store::saved(&disk).unwrap();
+            let replayed = saved.generation - saved.logs_from;
+            assert!(replayed <= 2 * pass_logs + 1, "{saved:?}");
+            assert!(saved.files.len() as u64 <= 2 * pass_logs + 2, "{saved:?}");
+        }
+        let state = db.publisher.state().clone();
+        drop(db);
+        disk.power_loss();
+        assert_eq!(*open().unwrap().publisher.state(), state);
+    }
 }
 
 /// The next version of the example application: the same encodings under a new
@@ -1547,7 +1835,7 @@ impl Program for AppV2 {
 }
 
 #[test]
-fn close_leaves_one_whole_snapshot() {
+fn close_leaves_one_whole_state() {
     let dir = dir("close");
     let db = open(&dir);
     db.call(1, CREATE).unwrap();
@@ -1558,7 +1846,9 @@ fn close_leaves_one_whole_snapshot() {
     assert!(db.stats().rotations >= 3, "{:?}", db.stats());
     assert_eq!(db.close(), Ok(()));
     let names = files(&dir);
-    assert_eq!(count(&names, "snapshot-"), 1, "{names:?}");
+    assert_eq!(count(&names, "whole-"), 1, "{names:?}");
+    assert_eq!(count(&names, "slice-"), 0, "{names:?}");
+    assert_eq!(count(&names, "manifest"), 1, "{names:?}");
     assert_eq!(count(&names, "log-"), 1, "{names:?}");
     let db = open(&dir);
     assert_eq!(balance(&db), 999_000);
@@ -1598,7 +1888,7 @@ fn a_new_version_opens_what_the_old_one_closed() {
         for n in 100..200 {
             db.call(id(n), DEBIT).unwrap();
         }
-        assert!(soon(|| db.stats().snapshots >= 2), "{:?}", db.stats());
+        assert!(soon(|| db.stats().slices >= 2), "{:?}", db.stats());
         drop(db);
 
         let db: Engine<AppV2> = Engine::open(&dir, options).unwrap();
@@ -1615,7 +1905,7 @@ fn a_new_version_opens_what_the_old_one_closed() {
 
 #[test]
 fn a_new_version_refuses_what_was_not_closed() {
-    // With logs closed since the last whole snapshot, and with none.
+    // With logs closed since it was opened, and with none.
     for (name, log_size) in [("unclosed-small", 16 * 1024), ("unclosed", 1 << 20)] {
         let dir = dir(name);
         let options = Options {
@@ -1664,7 +1954,10 @@ fn close_by_hand(db: &mut Opened<App, (), FakeDir>, disk: &FakeDir, limits: &Lim
         horizon: db.writer.horizon(),
     };
     let generation = db.store.generation();
-    store::build_whole::<App, _>(disk, generation, limits, times, Faults::default()).unwrap();
+    let (state, seq) = (db.publisher.state(), db.publisher.seq());
+    let faults = Faults::default();
+    store::write_closed_whole::<App, _>(disk, generation, state, seq, limits, times, faults)
+        .unwrap();
 }
 
 #[test]
@@ -1688,8 +1981,7 @@ fn an_upgrade_survives_crashes() {
             commit_one(&mut old, 2 + u128::from(id), DEBIT);
         }
         close_by_hand(&mut old, &disk, &limits);
-        let generation = old.store.generation();
-        store::prune(&disk, generation, Faults::default(), &mut |_| {}).unwrap();
+        store::prune(&disk, Faults::default(), &mut |_| {}).unwrap();
         let closed = old.publisher.state().clone();
         drop(old);
         crash(&mut rng);
@@ -1854,7 +2146,7 @@ fn a_backup_needs_a_place_of_its_own() {
     assert_eq!(balance(&open(&again)), 1_000_000);
 }
 
-/// Small enough that kills land while logs are started and snapshots made.
+/// Small enough that kills land while logs are started and the state saved.
 fn many_logs() -> Options {
     Options {
         log_size: 256 * 1024,

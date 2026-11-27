@@ -1,0 +1,23 @@
+# 2026-11-27T18:18:40+00:00 bench slice-cost, in memory, no files
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+RESULT system=dimedb scenario=slice-cost part=whole accounts=10000000 mb=305 encode_ms=422 decode_ms=1066
+RESULT system=dimedb scenario=slice-cost part=chunks accounts=10000000 chunk_rows=1024 chunks=9768 copy_p50_us=34 copy_p99_us=53 copy_max_us=165 pass_copy_ms=348 load_ms=1379
+RESULT system=dimedb scenario=slice-cost part=chunks accounts=10000000 chunk_rows=4096 chunks=2444 copy_p50_us=134 copy_p99_us=238 copy_max_us=290 pass_copy_ms=333 load_ms=1082
+RESULT system=dimedb scenario=slice-cost part=chunks accounts=10000000 chunk_rows=16384 chunks=613 copy_p50_us=486 copy_p99_us=653 copy_max_us=899 pass_copy_ms=248 load_ms=1635
+RESULT system=dimedb scenario=slice-cost part=chunks accounts=10000000 chunk_rows=65536 chunks=155 copy_p50_us=2091 copy_p99_us=4754 copy_max_us=4836 pass_copy_ms=312 load_ms=1555
+RESULT system=dimedb scenario=slice-cost part=replay accounts=10000000 sorted=false log_mb=64 entries=554619 replay_ms=866
+RESULT system=dimedb scenario=slice-cost part=replay accounts=10000000 sorted=true log_mb=64 entries=554619 replay_ms=382
+RESULT system=dimedb scenario=slice-cost part=whole accounts=10000000 mb=305 encode_ms=161 decode_ms=503
+RESULT system=dimedb scenario=slice-cost part=chunks accounts=10000000 chunk_rows=1024 chunks=9768 copy_p50_us=34 copy_p99_us=67 copy_max_us=251 pass_copy_ms=350 load_ms=1535
+RESULT system=dimedb scenario=slice-cost part=chunks accounts=10000000 chunk_rows=4096 chunks=2444 copy_p50_us=138 copy_p99_us=253 copy_max_us=336 pass_copy_ms=353 load_ms=1096
+RESULT system=dimedb scenario=slice-cost part=chunks accounts=10000000 chunk_rows=16384 chunks=613 copy_p50_us=495 copy_p99_us=1124 copy_max_us=1232 pass_copy_ms=266 load_ms=1664
+RESULT system=dimedb scenario=slice-cost part=chunks accounts=10000000 chunk_rows=65536 chunks=155 copy_p50_us=1997 copy_p99_us=2455 copy_max_us=4391 pass_copy_ms=252 load_ms=1220
+RESULT system=dimedb scenario=slice-cost part=replay accounts=10000000 sorted=false log_mb=64 entries=554619 replay_ms=788
+RESULT system=dimedb scenario=slice-cost part=replay accounts=10000000 sorted=true log_mb=64 entries=554619 replay_ms=378
+RESULT system=dimedb scenario=slice-cost part=whole accounts=10000000 mb=305 encode_ms=143 decode_ms=508
+RESULT system=dimedb scenario=slice-cost part=chunks accounts=10000000 chunk_rows=1024 chunks=9768 copy_p50_us=35 copy_p99_us=54 copy_max_us=237 pass_copy_ms=353 load_ms=1418
+RESULT system=dimedb scenario=slice-cost part=chunks accounts=10000000 chunk_rows=4096 chunks=2444 copy_p50_us=134 copy_p99_us=244 copy_max_us=285 pass_copy_ms=336 load_ms=1054
+RESULT system=dimedb scenario=slice-cost part=chunks accounts=10000000 chunk_rows=16384 chunks=613 copy_p50_us=498 copy_p99_us=1113 copy_max_us=1393 pass_copy_ms=261 load_ms=1610
+RESULT system=dimedb scenario=slice-cost part=chunks accounts=10000000 chunk_rows=65536 chunks=155 copy_p50_us=2099 copy_p99_us=4572 copy_max_us=4589 pass_copy_ms=345 load_ms=1641
+RESULT system=dimedb scenario=slice-cost part=replay accounts=10000000 sorted=false log_mb=64 entries=554619 replay_ms=890
+RESULT system=dimedb scenario=slice-cost part=replay accounts=10000000 sorted=true log_mb=64 entries=554619 replay_ms=386

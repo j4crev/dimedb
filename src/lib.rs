@@ -54,7 +54,7 @@ pub use crate::engine::{
 };
 pub use crate::program::{Program, Verdict, Write};
 pub use crate::store::{Copied, OpenTimes, SnapshotPolicy};
-pub use crate::table::{IndexBy, Row, Table, Tables};
+pub use crate::table::{Chunk, IndexBy, Row, Table, Tables};
 pub use crate::wire::{Decode, Encode};
 /// The derives, in the macro namespace beside the traits of the same names.
 pub use dimedb_derive::{Decode, Encode, Tables};

@@ -11,8 +11,8 @@ use common::{FakeDir, Rng};
 use dimedb::app::{App, Command, Reply, SEATS_PER_BUYER, Seat, State, Write};
 use dimedb::core::{self, Batch, Faults, Limits, Opened, Publisher, Writer};
 use dimedb::log::OpenError;
-use dimedb::store::{self, Store, Times};
-use dimedb::{Outcome, Program, SnapshotPolicy, Tables, Verdict, key_time};
+use dimedb::store::{self, Slicer, Store, Times};
+use dimedb::{Encode, Outcome, Program, SnapshotPolicy, Tables, Verdict, key_time};
 
 const BUYERS: u64 = 3;
 /// How often each kind of command is sent, in [`Sim::command`]'s order, when it
@@ -61,9 +61,11 @@ struct Totals {
     kills: u64,
     disk_failures: u64,
     rotations: u64,
-    snapshots: u64,
-    full_snapshots: u64,
-    delta_snapshots: u64,
+    slice_steps: u64,
+    chunks: u64,
+    passes: u64,
+    /// The most logs a recovery had to replay.
+    max_replay_logs: u64,
     closes: u64,
     backups: u64,
     backups_opened: u64,
@@ -88,9 +90,10 @@ impl Totals {
         self.kills += o.kills;
         self.disk_failures += o.disk_failures;
         self.rotations += o.rotations;
-        self.snapshots += o.snapshots;
-        self.full_snapshots += o.full_snapshots;
-        self.delta_snapshots += o.delta_snapshots;
+        self.slice_steps += o.slice_steps;
+        self.chunks += o.chunks;
+        self.passes += o.passes;
+        self.max_replay_logs = self.max_replay_logs.max(o.max_replay_logs);
         self.closes += o.closes;
         self.backups += o.backups;
         self.backups_opened += o.backups_opened;
@@ -320,8 +323,8 @@ struct Process {
     writer: Writer<App, usize>,
     publisher: Publisher<App>,
     store: Store<FakeDir>,
-    /// The newest snapshot this process knows will last.
-    snapshot: Option<u64>,
+    /// A share of the state being saved.
+    slicing: Option<Slicer<App>>,
     /// The housekeeper has failed, and does nothing more.
     house_failed: bool,
     queue: VecDeque<Batch<App, usize>>,
@@ -655,39 +658,10 @@ impl Sim {
         if p.house_failed {
             return Ok(false);
         }
-        let generation = p.store.generation();
         let result: Result<(), OpenError> = match self.rng.below(10) {
-            0..=3 => store::ensure_spare(&self.dir, self.log_size).map_err(Into::into),
-            4..=6 => {
-                let times = Times {
-                    now_ms: p.writer.now_ms(),
-                    horizon: p.writer.horizon(),
-                };
-                // Now and then made again, as time has passed.
-                let refresh = self.rng.chance(20);
-                let limits = &self.limits;
-                store::build_snapshot::<App, _>(
-                    &self.dir,
-                    generation,
-                    limits,
-                    times,
-                    self.faults,
-                    refresh,
-                    self.policy,
-                )
-                .map(|made| {
-                    self.totals.snapshots += u64::from(made.is_some());
-                    self.totals.full_snapshots += u64::from(made.is_some_and(|m| m.full));
-                    self.totals.delta_snapshots += u64::from(made.is_some_and(|m| m.delta));
-                    if generation > 0 {
-                        p.snapshot = Some(generation);
-                    }
-                })
-            }
-            _ => match p.snapshot {
-                Some(up_to) => store::prune(&self.dir, up_to, self.faults, &mut |_| {}),
-                None => Ok(()),
-            },
+            0..=2 => store::ensure_spare(&self.dir, self.log_size).map_err(Into::into),
+            3..=7 => self.slice(p)?,
+            _ => store::prune(&self.dir, self.faults, &mut |_| {}),
         };
         match result {
             Ok(()) => Ok(true),
@@ -699,12 +673,83 @@ impl Sim {
         }
     }
 
+    /// Goes on with saving a share of the state: starts one, copies a few of its
+    /// chunks, or finishes it. Whatever is committed in between is seen by the
+    /// chunks still to be copied.
+    fn slice(&mut self, p: &mut Process) -> Result<Result<(), OpenError>, String> {
+        let Some(mut slicer) = p.slicing.take() else {
+            // Now and then made again, as time has passed.
+            let refresh = self.rng.chance(20);
+            let generation = p.store.generation();
+            let started = Slicer::start(&self.dir, generation, self.policy, refresh, self.faults);
+            return Ok(started.map(|slicer| p.slicing = slicer));
+        };
+        let mut done = false;
+        for _ in 0..=self.rng.below(4) {
+            done = slicer.step(p.publisher.state(), p.publisher.seq());
+            if done {
+                break;
+            }
+        }
+        if !done || self.rng.chance(30) {
+            p.slicing = Some(slicer);
+            return Ok(Ok(()));
+        }
+        let times = Times {
+            now_ms: p.writer.now_ms(),
+            horizon: p.writer.horizon(),
+        };
+        let before = match store::saved(&self.dir) {
+            Ok(saved) => saved,
+            Err(e) => return Ok(Err(e)),
+        };
+        let written = self.dir.machine().written;
+        let built = match slicer.finish(&self.dir, &self.limits, times) {
+            Ok(built) => built,
+            Err(e) => return Ok(Err(e)),
+        };
+        let written = self.dir.machine().written - written;
+        let saved = match store::saved(&self.dir) {
+            Ok(saved) => saved,
+            Err(e) => return Ok(Err(e)),
+        };
+        self.totals.slice_steps += 1;
+        self.totals.chunks += built.chunks;
+        // Counted from the first, so the newest is the number in this run.
+        self.totals.passes = self.totals.passes.max(built.passes);
+        self.totals.max_replay_logs = self.totals.max_replay_logs.max(built.logs_behind);
+        // Work in proportion to the logs taken in: their request IDs, and their
+        // share of the state, with room for what is rounded up.
+        let logs = saved.generation - before.generation;
+        let state = self.oracle.state(self.oracle.last());
+        let mut encoded = Vec::new();
+        state.encode(&mut encoded);
+        let share = (encoded.len() as u64 * logs).div_ceil(self.policy.pass_logs);
+        let bound = 2 * self.log_size * logs + 2 * share + 64 * 1024;
+        check!(
+            written <= bound,
+            "saving the state after {logs} logs wrote {written} bytes, over {bound}"
+        );
+        // Replay is bounded: what was saved a few steps ago is of no more use.
+        let replayed = saved.generation - saved.logs_from;
+        if built.chunks > 0 {
+            check!(
+                replayed <= 2 * self.policy.pass_logs + 1,
+                "{replayed} logs would be replayed, with a pass every {}",
+                self.policy.pass_logs
+            );
+        }
+        Ok(Ok(()))
+    }
+
     /// What [`dimedb::Engine::close`] does to the files, once everything is
     /// committed.
     fn close(&mut self, p: &mut Process) -> Result<(), String> {
         if p.failed || p.house_failed {
             return Ok(());
         }
+        // The housekeeper finishes what it is at before it closes.
+        p.slicing = None;
         if p.store.rotate(p.writer.last_seq() + 1).is_err() {
             p.failed = true;
             return Ok(());
@@ -715,9 +760,16 @@ impl Sim {
             now_ms: p.writer.now_ms(),
             horizon: p.writer.horizon(),
         };
-        let result =
-            store::build_whole::<App, _>(&self.dir, generation, &self.limits, times, self.faults)
-                .and_then(|_| store::prune(&self.dir, generation, self.faults, &mut |_| {}));
+        let result = store::write_closed_whole::<App, _>(
+            &self.dir,
+            generation,
+            p.publisher.state(),
+            p.publisher.seq(),
+            &self.limits,
+            times,
+            self.faults,
+        )
+        .and_then(|_| store::prune(&self.dir, self.faults, &mut |_| {}));
         match result {
             Ok(()) => self.totals.closes += 1,
             Err(OpenError::Io(e)) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -815,7 +867,7 @@ impl Sim {
                         writer,
                         publisher,
                         store,
-                        snapshot: None,
+                        slicing: None,
                         house_failed: false,
                         queue: VecDeque::new(),
                         expect: Vec::new(),
@@ -1009,10 +1061,10 @@ fn run(seed: u64, faults: Faults) -> (Totals, Result<(), String>) {
             limits.lookup_window_ms = Some(window + rng.below(5000));
         }
     }
-    // Whole snapshots only, or chains of deltas, short and long.
+    // Passes over the state quick and slow, in chunks small and large.
     let policy = SnapshotPolicy {
-        max_deltas: [0, 1, 2, 4, 16][rng.below(5) as usize],
-        full_percent: [25, 100, 400][rng.below(3) as usize],
+        pass_logs: [1, 2, 4, 8][rng.below(4) as usize],
+        chunk_rows: [1, 2, 64][rng.below(3) as usize],
     };
     let fail_per_mille = [0, 5, 30, 100][rng.below(4) as usize];
     let workload = Workload::draw(&mut rng);
@@ -1290,33 +1342,44 @@ fn finds_id_files_that_were_not_flushed() {
 }
 
 #[test]
-fn finds_a_delta_that_keeps_an_earlier_change() {
+fn finds_a_slice_dated_by_its_last_chunk() {
     detects(
-        "earlier change kept",
+        "slice dated late",
         Faults {
-            keep_first_change: true,
+            slice_last_seq: true,
             ..Faults::default()
         },
     );
 }
 
 #[test]
-fn finds_snapshots_removed_that_others_build_on() {
+fn finds_a_replay_that_starts_at_the_newest_slice() {
     detects(
-        "broken chain",
+        "replay from the newest",
         Faults {
-            drop_chain: true,
+            replay_from_newest: true,
             ..Faults::default()
         },
     );
 }
 
 #[test]
-fn finds_deltas_without_their_request_ids() {
+fn finds_a_slice_dropped_while_still_needed() {
     detects(
-        "delta without IDs",
+        "needed slice dropped",
         Faults {
-            delta_no_ids: true,
+            drop_needed_slice: true,
+            ..Faults::default()
+        },
+    );
+}
+
+#[test]
+fn finds_a_manifest_that_was_not_flushed() {
+    detects(
+        "unflushed manifest",
+        Faults {
+            manifest_no_flush: true,
             ..Faults::default()
         },
     );

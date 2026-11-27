@@ -3,7 +3,9 @@
 //! ```text
 //! bench flush <dir>              time fdatasync on this disk
 //! bench run <dir> [seconds]      transfers on a hot pair, seat rush, and reads under transfer load
-//! bench recover <dir>            how long opening takes, and what snapshots cost
+//! bench recover <dir>            how long opening takes, and what saving the state costs
+//! bench slice-cost [accounts]    in memory: copying the state in chunks, loading
+//!                                it back, and replaying one log of transfers
 //! bench spread <dir> <accounts> [seconds]
 //!                                transfers between distinct random accounts
 //! bench run-debit / spread-debit single-account debits for comparisons with rivals
@@ -16,12 +18,14 @@
 //! `SAMPLE=1` prints what the database is doing four times a second.
 //!
 //! Each `spread` result also says what happened during that load, warm-up and
-//! drain included: logs started, whole snapshots finished, waits for a snapshot
+//! drain included: logs started, shares of the state saved, waits for the
+//! housekeeper
 //! and their time (counted when a wait ends), major page faults of this process,
 //! and pages the machine swapped in and out.
 //!
 //! Results are printed as `RESULT key=value ...` lines.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::os::unix::fs::FileExt;
@@ -30,9 +34,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use dimedb::app::{App, Command, Reply, Seat};
+use dimedb::app::{Account, App, Command, Reply, Seat, State, Write};
 use dimedb::engine::Stats;
-use dimedb::{Engine, Limits, Options, Outcome, completions};
+use dimedb::log::{self, Entry};
+use dimedb::wire::Reader;
+use dimedb::{Decode, Encode, Engine, Limits, Options, Outcome, Row, Tables, completions};
 
 const START: u64 = 1_000_000_000_000;
 const HOT: u64 = 1;
@@ -48,6 +54,8 @@ fn main() {
             run(Path::new(dir), duration(seconds), Workload::for_mode(mode));
         }
         ["recover", dir] => recover(Path::new(dir)),
+        ["slice-cost"] => slice_cost(10_000_000),
+        ["slice-cost", accounts] => slice_cost(accounts.parse().expect("accounts")),
         [
             mode @ ("spread" | "spread-debit"),
             dir,
@@ -65,7 +73,7 @@ fn main() {
         _ => {
             eprintln!(
                 "usage: bench flush <dir> | bench run|run-debit <dir> [seconds] \
-                 | bench recover <dir> | bench spread|spread-debit <dir> <accounts> [seconds] \
+                 | bench recover <dir> | bench slice-cost [accounts] | bench spread|spread-debit <dir> <accounts> [seconds] \
                  (spread reads OUTSTANDING and CONTENTION, see the top of bench.rs)"
             );
             std::process::exit(2);
@@ -577,12 +585,13 @@ fn sample(db: &Engine<App>, begin: Instant, sampling: &AtomicBool) {
     while sampling.load(Ordering::Relaxed) {
         let s = db.stats();
         println!(
-            "SAMPLE t_ms={} changes={} rotations={} snapshots={} full_snapshots={} stalls={} stalled_ms={} rss_mb={}",
+            "SAMPLE t_ms={} changes={} rotations={} slices={} passes={} replay_logs={} stalls={} stalled_ms={} rss_mb={}",
             begin.elapsed().as_millis(),
             s.changes,
             s.rotations,
-            s.snapshots,
-            s.full_snapshots,
+            s.slices,
+            s.passes,
+            s.replay_logs,
             s.stalls,
             s.stalled_ms,
             status_mb("VmRSS:"),
@@ -754,9 +763,9 @@ fn spread(dir: &Path, accounts: u64, seconds: u64, workload: Workload) {
     verify(&db);
     let rss = peak_rss_mb();
     drop(db);
-    let snapshots_mb = files(dir)
+    let state_mb = files(dir)
         .iter()
-        .filter(|(name, _)| name.starts_with("snapshot-"))
+        .filter(|(name, _)| name.starts_with("slice-") || name.starts_with("whole-"))
         .map(|(_, bytes)| bytes)
         .sum::<u64>()
         >> 20;
@@ -776,25 +785,167 @@ fn spread(dir: &Path, accounts: u64, seconds: u64, workload: Workload) {
             pressure,
         } = measured;
         println!(
-            "RESULT system=dimedb scenario=spread{} accounts={accounts} contention={contention} mode=group outstanding={outstanding} {}={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} peak_rss_mb={rss} snapshot_ms={} snapshot_mb={} snapshots={} full_snapshots={} full_snapshot_ms={} snapshots_total_mb={snapshots_mb} rotations={} whole_in_load={} stalls={} stalled_ms={} majflt={} pswpin={} pswpout={} verified=yes",
+            "RESULT system=dimedb scenario=spread{} accounts={accounts} contention={contention} mode=group outstanding={outstanding} {}={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} peak_rss_mb={rss} slice_ms={} slice_mb={} slices={} passes={} max_chunk_us={} replay_logs={} state_total_mb={state_mb} rotations={} slices_in_load={} stalls={} stalled_ms={} majflt={} pswpin={} pswpout={} verified=yes",
             workload.suffix(),
             workload.rate("ops_s"),
             load.per_second,
             load.p50_us,
             load.p99_us,
             load.mean_batch,
-            stats.snapshot_ms,
-            stats.snapshot_bytes >> 20,
-            stats.snapshots,
-            stats.full_snapshots,
-            stats.full_snapshot_ms,
+            stats.slice_ms,
+            stats.slice_bytes >> 20,
+            stats.slices,
+            stats.passes,
+            stats.max_chunk_us,
+            stats.replay_logs,
             stats.rotations - before.rotations,
-            stats.full_snapshots - before.full_snapshots,
+            stats.slices - before.slices,
             stats.stalls - before.stalls,
             stats.stalled_ms - before.stalled_ms,
             pressure.majflt,
             pressure.pswpin,
             pressure.pswpout,
+        );
+    }
+}
+
+/// What making and loading snapshots in slices costs, with no files: copying
+/// the state a chunk at a time, loading those chunks, loading the same state
+/// whole, and making the writes of one full log of random transfers again.
+fn slice_cost(accounts: u64) {
+    let mut state = State::default();
+    for account in 0..accounts {
+        let opened = Account {
+            balance: START,
+            credited: START,
+            debited: 0,
+        };
+        state.accounts.put(account, opened);
+    }
+    // Scattered over the heap, as a state that has been written to for a while.
+    let mut random = 0x9e3779b97f4a7c15u64;
+    let mut draw = move || {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random
+    };
+
+    let mut whole = Vec::new();
+    let at = Instant::now();
+    state.encode(&mut whole);
+    let encode_ms = at.elapsed().as_millis();
+    let at = Instant::now();
+    let read = State::decode(&mut Reader::new(&whole)).expect("the state");
+    let decode_ms = at.elapsed().as_millis();
+    drop(read);
+    println!(
+        "RESULT system=dimedb scenario=slice-cost part=whole accounts={accounts} mb={} encode_ms={encode_ms} decode_ms={decode_ms}",
+        whole.len() >> 20
+    );
+    drop(whole);
+
+    for chunk_rows in [1024, 4096, 16_384, 65_536] {
+        let mut copies_us = Vec::new();
+        let mut chunks = Vec::new();
+        for &table in State::TAGS {
+            let mut after: Option<Vec<u8>> = None;
+            loop {
+                let at = Instant::now();
+                let mut bytes = Vec::new();
+                let chunk = state
+                    .copy_rows(table, after.as_deref(), chunk_rows, &mut bytes)
+                    .expect("a table");
+                copies_us.push(at.elapsed().as_micros() as u64);
+                after = chunk.last.clone().or(after);
+                let end = chunk.end;
+                chunks.push((table, chunk.rows as u64, bytes));
+                if end {
+                    break;
+                }
+            }
+        }
+        let total_ms = copies_us.iter().sum::<u64>() / 1000;
+        let at = Instant::now();
+        let mut loaded = State::default();
+        for (table, rows, bytes) in &chunks {
+            loaded
+                .load_rows(*table, *rows, &mut Reader::new(bytes))
+                .expect("rows");
+        }
+        let load_ms = at.elapsed().as_millis();
+        assert!(loaded == state);
+        copies_us.sort_unstable();
+        println!(
+            "RESULT system=dimedb scenario=slice-cost part=chunks accounts={accounts} chunk_rows={chunk_rows} chunks={} copy_p50_us={} copy_p99_us={} copy_max_us={} pass_copy_ms={total_ms} load_ms={load_ms}",
+            copies_us.len(),
+            percentile(&copies_us, 50),
+            percentile(&copies_us, 99),
+            copies_us.last().expect("a chunk"),
+        );
+    }
+
+    // One 64 MiB log of transfers between random accounts.
+    let mut log = Vec::new();
+    let mut entries = 0u64;
+    let mut changed = state.clone();
+    while log.len() < 64 << 20 {
+        let from = draw() % accounts;
+        let to = (from + 1 + draw() % (accounts - 1)) % accounts;
+        entries += 1;
+        let writes = [(from, u64::MAX), (to, 1)].map(|(id, step)| {
+            let mut now = changed.accounts[&id];
+            now.balance = now.balance.wrapping_add(step);
+            Write::Accounts(Row::Put(id, now))
+        });
+        for write in &writes {
+            changed.apply(write);
+        }
+        let entry = Entry::<App> {
+            seq: entries,
+            now_ms: 0,
+            request_id: u128::from(draw()) << 64 | u128::from(entries),
+            command_hash: 0,
+            changes: writes.to_vec(),
+            reply: Reply::Ok,
+        };
+        log::encode_entry(&entry, &mut log);
+    }
+    for sorted in [false, true] {
+        let mut replayed = state.clone();
+        let mut ids: HashMap<u128, (u128, u64, Reply)> = HashMap::new();
+        let at = Instant::now();
+        let mut input = Reader::new(&log);
+        let mut held = Vec::new();
+        for _ in 0..entries {
+            let entry = log::decode_entry::<App>(&mut input).expect("an entry");
+            ids.insert(
+                entry.request_id,
+                (entry.command_hash, entry.seq, entry.reply),
+            );
+            if sorted {
+                held.extend(entry.changes);
+            } else {
+                for write in &entry.changes {
+                    replayed.apply(write);
+                }
+            }
+        }
+        if sorted {
+            // Only the last write to a row matters, so they can be made in the
+            // order of the rows, which is quicker on the memory.
+            held.sort_by_key(|write| match write {
+                Write::Accounts(row) => *row.key(),
+                _ => 0,
+            });
+            for write in &held {
+                replayed.apply(write);
+            }
+        }
+        let replay_ms = at.elapsed().as_millis();
+        assert!(replayed == changed);
+        println!(
+            "RESULT system=dimedb scenario=slice-cost part=replay accounts={accounts} sorted={sorted} log_mb=64 entries={entries} replay_ms={replay_ms}"
         );
     }
 }
@@ -815,8 +966,8 @@ fn files(dir: &Path) -> Vec<(String, u64)> {
 }
 
 /// Experiment D: a million accounts and a million debits, then how long it
-/// takes to open: with everything in one log, with snapshots, and with
-/// snapshots and request IDs that expire. The last two again, closed with
+/// takes to open: with everything in one log, with the state saved in slices,
+/// and so with request IDs that expire. The last two again, closed with
 /// [`Engine::close`] instead of dropped.
 fn recover(dir: &Path) {
     // `ACCOUNTS` sets how many, and as many debits are made.
@@ -825,7 +976,7 @@ fn recover(dir: &Path) {
     let debits = accounts;
     for (mode, log_size, retry_window_ms, close) in [
         ("one-log", 1u64 << 30, None, false),
-        ("snapshots", 64 << 20, None, false),
+        ("slices", 64 << 20, None, false),
         ("window", 64 << 20, Some(600_000), false),
         ("closed", 64 << 20, None, true),
         ("window-closed", 64 << 20, Some(600_000), true),
@@ -865,28 +1016,15 @@ fn recover(dir: &Path) {
         for _ in 0..1000 {
             from.recv().expect("a reply");
         }
-        // Wait for the housekeeper to catch up. Without a window, until one log
-        // is left. With one, logs are kept, so until the files stop changing.
-        if retry_window_ms.is_none() {
-            let logs = || {
-                files(dir)
-                    .iter()
-                    .filter(|(name, _)| name.starts_with("log-"))
-                    .count()
-            };
-            while logs() > 1 {
-                thread::sleep(Duration::from_millis(100));
-            }
-        } else {
-            let mut before = Vec::new();
-            let mut since = Instant::now();
-            while since.elapsed() < Duration::from_secs(3) {
-                thread::sleep(Duration::from_millis(100));
-                let now = files(dir);
-                if now != before || now.iter().any(|(name, _)| name.ends_with(".tmp")) {
-                    before = now;
-                    since = Instant::now();
-                }
+        // Wait for the housekeeper to catch up: until the files stop changing.
+        let mut before = Vec::new();
+        let mut since = Instant::now();
+        while since.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(100));
+            let now = files(dir);
+            if now != before || now.iter().any(|(name, _)| name.ends_with(".tmp")) {
+                before = now;
+                since = Instant::now();
             }
         }
         let stats = db.stats();
@@ -916,9 +1054,9 @@ fn recover(dir: &Path) {
         // Where the time went in the median one.
         let (open_ms, parts) = times[1];
         println!(
-            "RESULT system=dimedb scenario=recover accounts={accounts} mode={mode} open_ms={open_ms} files_ms={} snapshots_ms={} id_files_ms={} logs_ms={} newest_log_ms={} copy_ms={} stop_ms={stop_ms} disk_mb={} rotations={} inline_logs={} snapshots={} last_snapshot_ms={} last_snapshot_mb={} verified=yes",
+            "RESULT system=dimedb scenario=recover accounts={accounts} mode={mode} open_ms={open_ms} files_ms={} state_ms={} id_files_ms={} logs_ms={} newest_log_ms={} copy_ms={} stop_ms={stop_ms} disk_mb={} rotations={} inline_logs={} slices={} last_slice_ms={} last_slice_mb={} replay_logs={} verified=yes",
             parts.files_us / 1000,
-            parts.snapshots_us / 1000,
+            parts.state_us / 1000,
             parts.id_files_us / 1000,
             parts.logs_us / 1000,
             parts.newest_log_us / 1000,
@@ -926,9 +1064,10 @@ fn recover(dir: &Path) {
             bytes >> 20,
             stats.rotations,
             stats.inline_logs,
-            stats.snapshots,
-            stats.snapshot_ms,
-            stats.snapshot_bytes >> 20,
+            stats.slices,
+            stats.slice_ms,
+            stats.slice_bytes >> 20,
+            stats.replay_logs,
         );
         fs::remove_dir_all(dir).unwrap();
     }

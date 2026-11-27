@@ -385,16 +385,38 @@ fn tables(input: &DeriveInput) -> Result<Tokens> {
         let (variant, field, ty) = (&t.variant, t.field, t.ty);
         quote!(#writes::#variant(row) => <#ty as ::dimedb::table::Rows>::apply(&mut self.#field, row),)
     });
-    let row_arms = tables.iter().map(|t| {
-        let (variant, ty, tag) = (&t.variant, t.ty, t.tag);
-        quote! {
-            #writes::#variant(row) => ::dimedb::table::RowId {
-                table: #tag,
-                key: <#ty as ::dimedb::table::Rows>::key_of(row),
-            },
-        }
+    let tag_arms = tables.iter().map(|t| {
+        let (variant, tag) = (&t.variant, t.tag);
+        quote!(#writes::#variant(_) => #tag,)
+    });
+    let order_arms = tables.iter().map(|t| {
+        let (variant, ty) = (&t.variant, t.ty);
+        quote!((#writes::#variant(a), #writes::#variant(b)) =>
+            <#ty as ::dimedb::table::Rows>::order(a, b),)
     });
     let doc = format!("A write to one row of one table of [`{name}`].");
+    let mut tags: Vec<u8> = tables.iter().map(|t| t.tag).collect();
+    tags.sort_unstable();
+    let count_arms = tables.iter().map(|t| {
+        let (field, ty, tag) = (t.field, t.ty, t.tag);
+        quote!(#tag => <#ty as ::dimedb::table::Rows>::row_count(&self.#field),)
+    });
+    let last_arms = tables.iter().map(|t| {
+        let (field, ty, tag) = (t.field, t.ty, t.tag);
+        quote!(#tag => <#ty as ::dimedb::table::Rows>::last_key(&self.#field),)
+    });
+    let copy_arms = tables.iter().map(|t| {
+        let (field, ty, tag) = (t.field, t.ty, t.tag);
+        quote!(#tag => <#ty as ::dimedb::table::Rows>::copy_rows(&self.#field, after, max, out),)
+    });
+    let load_arms = tables.iter().map(|t| {
+        let (field, ty, tag) = (t.field, t.ty, t.tag);
+        quote!(#tag => <#ty as ::dimedb::table::Rows>::load_rows(&mut self.#field, count, input),)
+    });
+    let cmp_arms = tables.iter().map(|t| {
+        let (ty, tag) = (t.ty, t.tag);
+        quote!(#tag => <#ty as ::dimedb::table::Rows>::key_cmp(a, b),)
+    });
 
     Ok(quote! {
         #[doc = #doc]
@@ -465,9 +487,69 @@ fn tables(input: &DeriveInput) -> Result<Tokens> {
                 }
             }
 
-            fn row(write: &#writes) -> ::dimedb::table::RowId {
-                match write {
-                    #(#row_arms)*
+            fn order(a: &#writes, b: &#writes) -> ::std::cmp::Ordering {
+                fn table(write: &#writes) -> u8 {
+                    match write {
+                        #(#tag_arms)*
+                    }
+                }
+                // With one table, the last arm is never reached.
+                #[allow(unreachable_patterns)]
+                match (a, b) {
+                    #(#order_arms)*
+                    _ => table(a).cmp(&table(b)),
+                }
+            }
+
+            const TAGS: &'static [u8] = &[#(#tags),*];
+
+            fn rows_in(&self, table: u8) -> usize {
+                match table {
+                    #(#count_arms)*
+                    _ => 0,
+                }
+            }
+
+            fn last_key(&self, table: u8) -> ::std::option::Option<::std::vec::Vec<u8>> {
+                match table {
+                    #(#last_arms)*
+                    _ => ::std::option::Option::None,
+                }
+            }
+
+            fn copy_rows(
+                &self,
+                table: u8,
+                after: ::std::option::Option<&[u8]>,
+                max: usize,
+                out: &mut ::std::vec::Vec<u8>,
+            ) -> ::std::option::Option<::dimedb::table::Chunk> {
+                match table {
+                    #(#copy_arms)*
+                    _ => ::std::option::Option::None,
+                }
+            }
+
+            fn load_rows(
+                &mut self,
+                table: u8,
+                count: u64,
+                input: &mut ::dimedb::wire::Reader<'_>,
+            ) -> ::std::option::Option<()> {
+                match table {
+                    #(#load_arms)*
+                    _ => ::std::option::Option::None,
+                }
+            }
+
+            fn key_cmp(
+                table: u8,
+                a: &[u8],
+                b: &[u8],
+            ) -> ::std::option::Option<::std::cmp::Ordering> {
+                match table {
+                    #(#cmp_arms)*
+                    _ => ::std::option::Option::None,
                 }
             }
         }
