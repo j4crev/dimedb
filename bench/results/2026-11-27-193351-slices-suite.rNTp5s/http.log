@@ -1,0 +1,92 @@
+   Compiling rivals v0.0.0 (/home/dev/code/dimedb/bench/rivals)
+   Compiling dimedb-axum-example v0.0.0 (/home/dev/code/dimedb/examples/axum)
+   Compiling dimedb-derive v0.1.0 (/home/dev/code/dimedb/derive)
+    Finished `release` profile [optimized + debuginfo] target(s) in 8.40s
+# repetition 1, load before: 1.79 1.92 1.95
+dimedb: /home/dev/code/dimedb/data/http-773633/db on http://127.0.0.1:18080
+127.0.0.1:18080: keeps its promises
+RESULT system=dimedb accounts=10000 scenario=read connections=256 rate=0 ops_s=187349 p50_us=1381 p99_us=1816 p999_us=2102 max_us=2860 cpu_us=10.61 server_cores=1.99 load_cores=1.95 verified=yes
+RESULT system=dimedb accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=145344 transfers_s=14555 p50_us=1537 p99_us=5688 p999_us=8178 max_us=12135 cpu_us=13.76 server_cores=2.00 load_cores=1.84 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=1 rate=0 contention=0 transfers_s=3372 p50_us=290 p99_us=437 p999_us=866 max_us=4696 cpu_us=109.13 server_cores=0.37 load_cores=0.25 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=121001 p50_us=1954 p99_us=5682 p999_us=8130 max_us=14367 cpu_us=15.01 server_cores=1.82 load_cores=1.52 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=10 transfers_s=123176 p50_us=1946 p99_us=4957 p999_us=6689 max_us=9846 cpu_us=14.84 server_cores=1.83 load_cores=1.52 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=50 transfers_s=121616 p50_us=1953 p99_us=5203 p999_us=7615 max_us=9257 cpu_us=15.26 server_cores=1.86 load_cores=1.52 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=127821 p50_us=1828 p99_us=5250 p999_us=7254 max_us=10391 cpu_us=14.21 server_cores=1.82 load_cores=1.59 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=127606 p50_us=1885 p99_us=4897 p999_us=8041 max_us=12530 cpu_us=14.47 server_cores=1.85 load_cores=1.65 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=10000 contention=0 transfers_s=10000 p50_us=412 p99_us=1225 p999_us=7258 max_us=11337 cpu_us=64.00 server_cores=0.64 load_cores=2.00 checked_accounts=10000 verified=yes
+rival: tigerbeetle on http://127.0.0.1:18080
+127.0.0.1:18080: keeps its promises
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=91668 p50_us=2680 p99_us=4998 p999_us=6401 max_us=9132 cpu_us=17.24 server_cores=1.58 load_cores=1.15 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=75498 transfers_s=7582 p50_us=3189 p99_us=6916 p999_us=11972 max_us=19004 cpu_us=21.30 server_cores=1.61 load_cores=1.02 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=1 rate=0 contention=0 transfers_s=1797 p50_us=534 p99_us=966 p999_us=4195 max_us=7276 cpu_us=355.00 server_cores=0.64 load_cores=0.30 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=48223 p50_us=3711 p99_us=29924 p999_us=38698 max_us=40650 cpu_us=27.21 server_cores=1.31 load_cores=0.70 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=10 transfers_s=49798 p50_us=3719 p99_us=29409 p999_us=34563 max_us=36654 cpu_us=28.07 server_cores=1.40 load_cores=0.76 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=50 transfers_s=50926 p50_us=3550 p99_us=28977 p999_us=34125 max_us=43426 cpu_us=27.77 server_cores=1.41 load_cores=0.77 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=53566 p50_us=3247 p99_us=29077 p999_us=34301 max_us=39613 cpu_us=26.47 server_cores=1.42 load_cores=0.76 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=58259 p50_us=3060 p99_us=26150 p999_us=31216 max_us=34227 cpu_us=24.17 server_cores=1.41 load_cores=0.78 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=10000 contention=0 transfers_s=10000 p50_us=1036 p99_us=16446 p999_us=33935 max_us=38298 cpu_us=136.40 server_cores=1.36 load_cores=2.00 checked_accounts=10000 verified=yes
+# repetition 2, load before: 2.90 2.32 2.09
+dimedb: /home/dev/code/dimedb/data/http-773633/db on http://127.0.0.1:18080
+127.0.0.1:18080: keeps its promises
+RESULT system=dimedb accounts=10000 scenario=read connections=256 rate=0 ops_s=167709 p50_us=1508 p99_us=2005 p999_us=5681 max_us=9616 cpu_us=11.85 server_cores=1.99 load_cores=1.93 verified=yes
+RESULT system=dimedb accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=145684 transfers_s=14531 p50_us=1533 p99_us=5576 p999_us=8186 max_us=34556 cpu_us=13.66 server_cores=1.99 load_cores=1.86 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=1 rate=0 contention=0 transfers_s=3073 p50_us=315 p99_us=514 p999_us=1165 max_us=13218 cpu_us=135.36 server_cores=0.42 load_cores=0.25 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=124747 p50_us=1918 p99_us=4823 p999_us=6347 max_us=7812 cpu_us=14.75 server_cores=1.84 load_cores=1.59 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=10 transfers_s=113894 p50_us=2033 p99_us=5697 p999_us=8353 max_us=10080 cpu_us=15.75 server_cores=1.79 load_cores=1.51 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=50 transfers_s=119417 p50_us=1974 p99_us=5207 p999_us=7367 max_us=12337 cpu_us=15.42 server_cores=1.84 load_cores=1.55 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=126050 p50_us=1891 p99_us=5401 p999_us=6909 max_us=14267 cpu_us=14.60 server_cores=1.84 load_cores=1.57 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=127450 p50_us=1868 p99_us=5187 p999_us=7246 max_us=10844 cpu_us=14.45 server_cores=1.84 load_cores=1.59 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=10000 contention=0 transfers_s=10000 p50_us=403 p99_us=1441 p999_us=9295 max_us=12667 cpu_us=78.00 server_cores=0.78 load_cores=2.00 checked_accounts=10000 verified=yes
+rival: tigerbeetle on http://127.0.0.1:18080
+127.0.0.1:18080: keeps its promises
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=82284 p50_us=2996 p99_us=5620 p999_us=6922 max_us=8767 cpu_us=19.23 server_cores=1.58 load_cores=1.10 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=74770 transfers_s=7492 p50_us=3217 p99_us=7063 p999_us=12602 max_us=17505 cpu_us=21.96 server_cores=1.64 load_cores=1.09 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=1 rate=0 contention=0 transfers_s=1713 p50_us=558 p99_us=1048 p999_us=4305 max_us=11244 cpu_us=343.26 server_cores=0.59 load_cores=0.26 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=48054 p50_us=3772 p99_us=31768 p999_us=37706 max_us=41406 cpu_us=28.01 server_cores=1.35 load_cores=0.71 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=10 transfers_s=50588 p50_us=3437 p99_us=31165 p999_us=37403 max_us=41645 cpu_us=27.16 server_cores=1.37 load_cores=0.73 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=50 transfers_s=51680 p50_us=3345 p99_us=29243 p999_us=36367 max_us=41628 cpu_us=26.78 server_cores=1.38 load_cores=0.75 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=54837 p50_us=3159 p99_us=30112 p999_us=33934 max_us=39478 cpu_us=24.66 server_cores=1.35 load_cores=0.75 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=59946 p50_us=3079 p99_us=24421 p999_us=29095 max_us=32322 cpu_us=24.06 server_cores=1.44 load_cores=0.80 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=10000 contention=0 transfers_s=10000 p50_us=1061 p99_us=18592 p999_us=39133 max_us=43895 cpu_us=158.20 server_cores=1.58 load_cores=2.00 checked_accounts=10000 verified=yes
+# repetition 3, load before: 4.31 2.93 2.35
+dimedb: /home/dev/code/dimedb/data/http-773633/db on http://127.0.0.1:18080
+127.0.0.1:18080: keeps its promises
+RESULT system=dimedb accounts=10000 scenario=read connections=256 rate=0 ops_s=157567 p50_us=1614 p99_us=2238 p999_us=2653 max_us=5584 cpu_us=12.68 server_cores=2.00 load_cores=1.90 verified=yes
+RESULT system=dimedb accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=152454 transfers_s=15295 p50_us=1458 p99_us=5659 p999_us=8274 max_us=15561 cpu_us=13.05 server_cores=1.99 load_cores=1.89 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=1 rate=0 contention=0 transfers_s=3057 p50_us=318 p99_us=526 p999_us=1052 max_us=16860 cpu_us=147.18 server_cores=0.45 load_cores=0.24 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=113336 p50_us=2105 p99_us=5381 p999_us=7274 max_us=9111 cpu_us=16.11 server_cores=1.83 load_cores=1.48 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=10 transfers_s=119219 p50_us=1988 p99_us=5346 p999_us=8276 max_us=13436 cpu_us=15.38 server_cores=1.83 load_cores=1.54 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=50 transfers_s=114564 p50_us=2105 p99_us=4958 p999_us=8894 max_us=18812 cpu_us=16.06 server_cores=1.84 load_cores=1.54 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=122175 p50_us=1948 p99_us=4807 p999_us=6661 max_us=8703 cpu_us=15.03 server_cores=1.84 load_cores=1.52 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=125244 p50_us=1830 p99_us=5921 p999_us=10055 max_us=14684 cpu_us=14.72 server_cores=1.84 load_cores=1.53 checked_accounts=10000 verified=yes
+RESULT system=dimedb accounts=10000 scenario=spread-transfer connections=256 rate=10000 contention=0 transfers_s=10000 p50_us=438 p99_us=1214 p999_us=2251 max_us=3335 cpu_us=60.80 server_cores=0.61 load_cores=2.00 checked_accounts=10000 verified=yes
+rival: tigerbeetle on http://127.0.0.1:18080
+127.0.0.1:18080: keeps its promises
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=79544 p50_us=3098 p99_us=5710 p999_us=7073 max_us=8414 cpu_us=20.34 server_cores=1.62 load_cores=1.09 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=69328 transfers_s=6860 p50_us=3494 p99_us=7437 p999_us=12402 max_us=18884 cpu_us=23.25 server_cores=1.61 load_cores=1.03 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=1 rate=0 contention=0 transfers_s=1684 p50_us=567 p99_us=1018 p999_us=4518 max_us=6393 cpu_us=355.19 server_cores=0.60 load_cores=0.26 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=47642 p50_us=3778 p99_us=30615 p999_us=35240 max_us=36683 cpu_us=26.95 server_cores=1.28 load_cores=0.69 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=10 transfers_s=47116 p50_us=3978 p99_us=28455 p999_us=34597 max_us=37012 cpu_us=29.46 server_cores=1.39 load_cores=0.71 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=50 transfers_s=52802 p50_us=3361 p99_us=27664 p999_us=32523 max_us=36265 cpu_us=25.38 server_cores=1.34 load_cores=0.73 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=51504 p50_us=3413 p99_us=29320 p999_us=37132 max_us=48575 cpu_us=26.87 server_cores=1.38 load_cores=0.76 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=52432 p50_us=3502 p99_us=27639 p999_us=38342 max_us=40299 cpu_us=27.50 server_cores=1.44 load_cores=0.77 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=10000 contention=0 transfers_s=10000 p50_us=1081 p99_us=14053 p999_us=34341 max_us=42138 cpu_us=99.80 server_cores=1.00 load_cores=2.00 checked_accounts=10000 verified=yes
+dimedb read 10000 256 0 | ops_s=167,709 [157,567..187,349] p50_us=1,508 p99_us=2,005 p999_us=2,653 max_us=5,584 cpu_us=11.85 server_cores=1.99 load_cores=1.93 (n=3)
+dimedb mixed-transfer 10000 256 0 0 | ops_s=145,684 [145,344..152,454] transfers_s=14,555 [14,531..15,295] p50_us=1,533 p99_us=5,659 p999_us=8,186 max_us=15,561 cpu_us=13.66 server_cores=1.99 load_cores=1.86 checked_accounts=10,000 (n=3)
+dimedb spread-transfer 10000 1 0 0 | transfers_s=3,073 [3,057..3,372] p50_us=315 p99_us=514 p999_us=1,052 max_us=13,218 cpu_us=135 server_cores=0.42 load_cores=0.25 checked_accounts=10,000 (n=3)
+dimedb spread-transfer 10000 256 0 0 | transfers_s=121,001 [113,336..124,747] p50_us=1,954 p99_us=5,381 p999_us=7,274 max_us=9,111 cpu_us=15.01 server_cores=1.83 load_cores=1.52 checked_accounts=10,000 (n=3)
+dimedb spread-transfer 10000 256 0 10 | transfers_s=119,219 [113,894..123,176] p50_us=1,988 p99_us=5,346 p999_us=8,276 max_us=10,080 cpu_us=15.38 server_cores=1.83 load_cores=1.52 checked_accounts=10,000 (n=3)
+dimedb spread-transfer 10000 256 0 50 | transfers_s=119,417 [114,564..121,616] p50_us=1,974 p99_us=5,203 p999_us=7,615 max_us=12,337 cpu_us=15.42 server_cores=1.84 load_cores=1.54 checked_accounts=10,000 (n=3)
+dimedb spread-transfer 10000 256 0 90 | transfers_s=126,050 [122,175..127,821] p50_us=1,891 p99_us=5,250 p999_us=6,909 max_us=10,391 cpu_us=14.6 server_cores=1.84 load_cores=1.57 checked_accounts=10,000 (n=3)
+dimedb hot-transfer 10000 256 0 0 | transfers_s=127,450 [125,244..127,606] p50_us=1,868 p99_us=5,187 p999_us=8,041 max_us=12,530 cpu_us=14.47 server_cores=1.84 load_cores=1.59 checked_accounts=10,000 (n=3)
+dimedb spread-transfer 10000 256 10000 0 | transfers_s=10,000 [10,000..10,000] p50_us=412 p99_us=1,225 p999_us=7,258 max_us=11,337 cpu_us=64 server_cores=0.64 load_cores=2 checked_accounts=10,000 (n=3)
+tigerbeetle read 10000 256 0 | ops_s=82,284 [79,544..91,668] p50_us=2,996 p99_us=5,620 p999_us=6,922 max_us=8,767 cpu_us=19.23 server_cores=1.58 load_cores=1.1 (n=3)
+tigerbeetle mixed-transfer 10000 256 0 0 | ops_s=74,770 [69,328..75,498] transfers_s=7,492 [6,860..7,582] p50_us=3,217 p99_us=7,063 p999_us=12,402 max_us=18,884 cpu_us=21.96 server_cores=1.61 load_cores=1.03 checked_accounts=10,000 (n=3)
+tigerbeetle spread-transfer 10000 1 0 0 | transfers_s=1,713 [1,684..1,797] p50_us=558 p99_us=1,018 p999_us=4,305 max_us=7,276 cpu_us=355 server_cores=0.6 load_cores=0.26 checked_accounts=10,000 (n=3)
+tigerbeetle spread-transfer 10000 256 0 0 | transfers_s=48,054 [47,642..48,223] p50_us=3,772 p99_us=30,615 p999_us=37,706 max_us=40,650 cpu_us=27.21 server_cores=1.31 load_cores=0.7 checked_accounts=10,000 (n=3)
+tigerbeetle spread-transfer 10000 256 0 10 | transfers_s=49,798 [47,116..50,588] p50_us=3,719 p99_us=29,409 p999_us=34,597 max_us=37,012 cpu_us=28.07 server_cores=1.39 load_cores=0.73 checked_accounts=10,000 (n=3)
+tigerbeetle spread-transfer 10000 256 0 50 | transfers_s=51,680 [50,926..52,802] p50_us=3,361 p99_us=28,977 p999_us=34,125 max_us=41,628 cpu_us=26.78 server_cores=1.38 load_cores=0.75 checked_accounts=10,000 (n=3)
+tigerbeetle spread-transfer 10000 256 0 90 | transfers_s=53,566 [51,504..54,837] p50_us=3,247 p99_us=29,320 p999_us=34,301 max_us=39,613 cpu_us=26.47 server_cores=1.38 load_cores=0.76 checked_accounts=10,000 (n=3)
+tigerbeetle hot-transfer 10000 256 0 0 | transfers_s=58,259 [52,432..59,946] p50_us=3,079 p99_us=26,150 p999_us=31,216 max_us=34,227 cpu_us=24.17 server_cores=1.44 load_cores=0.78 checked_accounts=10,000 (n=3)
+tigerbeetle spread-transfer 10000 256 10000 0 | transfers_s=10,000 [10,000..10,000] p50_us=1,061 p99_us=16,446 p999_us=34,341 max_us=42,138 cpu_us=136 server_cores=1.36 load_cores=2 checked_accounts=10,000 (n=3)
+raw results: /home/dev/code/dimedb/bench/results/2026-11-27-193351-slices-suite.rNTp5s/http.txt
