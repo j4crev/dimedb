@@ -1,11 +1,13 @@
 //! An example application: seats that can be held and sold, and accounts that
-//! cannot be overspent.
+//! cannot be overspent. Its state is three tables, and its rules say which rows
+//! to write.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::program::{Program, Verdict};
+use crate::table::{IndexBy, Row, Table};
 use crate::wire::Reader;
-use crate::{Decode, Encode};
+use crate::{Decode, Encode, Tables};
 
 /// Seats one buyer may hold or own at once.
 pub const SEATS_PER_BUYER: usize = 4;
@@ -25,16 +27,42 @@ pub fn fee(balance: u64, per_million: u64) -> u64 {
 
 pub struct App;
 
+/// A seat that is held or sold. A seat without a row is free.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 pub enum Seat {
-    #[dimedb(tag = 0)]
-    Free,
     /// Held until the time given, in milliseconds. Expired holds stay in place
     /// until somebody else takes the seat.
     #[dimedb(tag = 1)]
     Held { buyer: u64, until_ms: u64 },
     #[dimedb(tag = 2)]
     Sold { buyer: u64 },
+}
+
+impl Seat {
+    pub fn buyer(&self) -> u64 {
+        match *self {
+            Seat::Held { buyer, .. } | Seat::Sold { buyer } => buyer,
+        }
+    }
+
+    /// Sold, or held past `now_ms`.
+    pub fn is_live(&self, now_ms: u64) -> bool {
+        match *self {
+            Seat::Held { until_ms, .. } => until_ms > now_ms,
+            Seat::Sold { .. } => true,
+        }
+    }
+}
+
+/// Seats by the buyer who holds or owns them.
+pub struct ByBuyer;
+
+impl IndexBy<Seat> for ByBuyer {
+    type Key = u64;
+
+    fn key(seat: &Seat) -> Option<u64> {
+        Some(seat.buyer())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
@@ -45,52 +73,35 @@ pub struct Account {
     pub debited: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Tables)]
+#[dimedb(writes = Write)]
 pub struct State {
-    pub seats: Vec<Seat>,
-    /// Seats whose current holder or owner is this buyer.
-    pub by_buyer: BTreeMap<u64, BTreeSet<u64>>,
-    pub accounts: BTreeMap<u64, Account>,
+    /// How many seats there are, in its one row.
+    #[dimedb(table = 1)]
+    pub seat_count: Table<(), u64>,
+    /// Seats that are held or sold, by number, and by buyer.
+    #[dimedb(table = 2)]
+    pub seats: Table<u64, Seat, ByBuyer>,
+    #[dimedb(table = 3)]
+    pub accounts: Table<u64, Account>,
 }
 
 impl State {
-    pub fn seat(&self, seat: u64) -> Option<Seat> {
-        self.seats.get(usize::try_from(seat).ok()?).copied()
+    /// How many seats there are: they are numbered from 0.
+    pub fn seat_total(&self) -> u64 {
+        self.seat_count.get(&()).copied().unwrap_or(0)
+    }
+
+    pub fn seat_exists(&self, seat: u64) -> bool {
+        seat < self.seat_total()
     }
 
     /// Seats a buyer owns or holds, not counting expired holds.
     pub fn live_seats(&self, buyer: u64, now_ms: u64) -> usize {
-        self.by_buyer.get(&buyer).map_or(0, |seats| {
-            seats
-                .iter()
-                .filter(|&&s| match self.seat(s) {
-                    Some(Seat::Sold { .. }) => true,
-                    Some(Seat::Held { until_ms, .. }) => until_ms > now_ms,
-                    _ => false,
-                })
-                .count()
-        })
-    }
-
-    fn set_seat(&mut self, seat: u64, to: Seat) {
-        let Some(slot) = usize::try_from(seat)
-            .ok()
-            .and_then(|i| self.seats.get_mut(i))
-        else {
-            return;
-        };
-        if let Seat::Held { buyer, .. } | Seat::Sold { buyer } = *slot
-            && let Some(seats) = self.by_buyer.get_mut(&buyer)
-        {
-            seats.remove(&seat);
-            if seats.is_empty() {
-                self.by_buyer.remove(&buyer);
-            }
-        }
-        *slot = to;
-        if let Seat::Held { buyer, .. } | Seat::Sold { buyer } = to {
-            self.by_buyer.entry(buyer).or_default().insert(seat);
-        }
+        self.seats
+            .find(&buyer)
+            .filter(|(_, seat)| seat.is_live(now_ms))
+            .count()
     }
 }
 
@@ -113,32 +124,6 @@ pub enum Command {
     /// Takes a share of whatever the balance is ([`fee`]).
     #[dimedb(tag = 8)]
     Fee { account: u64, per_million: u64 },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
-pub enum Change {
-    #[dimedb(tag = 1)]
-    AddSeats { count: u64 },
-    /// A hold was cancelled, or had expired and is being replaced.
-    #[dimedb(tag = 2)]
-    Release { seat: u64 },
-    #[dimedb(tag = 3)]
-    Hold {
-        seat: u64,
-        buyer: u64,
-        until_ms: u64,
-    },
-    #[dimedb(tag = 4)]
-    Sell { seat: u64, buyer: u64 },
-    #[dimedb(tag = 5)]
-    Account { account: u64, now: Account },
-}
-
-/// What one change replaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Part {
-    Seat(u64),
-    Account(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
@@ -170,24 +155,27 @@ pub enum Reply {
 impl Program for App {
     type State = State;
     type Command = Command;
-    type Change = Change;
     type Reply = Reply;
-    type Part = Part;
 
-    const VERSION: u32 = 1;
+    /// 1 stored every seat, free ones too, and its own kind of change.
+    const VERSION: u32 = 2;
 
-    fn check(state: &State, command: &Command, now_ms: u64) -> Verdict<Change, Reply> {
+    fn check(state: &State, command: &Command, now_ms: u64) -> Verdict<Write, Reply> {
         use Verdict::{Accept, Reject};
+        let account = |account, now| Write::Accounts(Row::Put(account, now));
         match *command {
             Command::CreateSeats { count } => {
-                let total = (state.seats.len() as u64).saturating_add(count);
+                let total = state.seat_total().saturating_add(count);
                 if count == 0 || count > SEATS_PER_COMMAND || total > MAX_SEATS {
                     return Reject(Reply::Invalid);
                 }
-                Accept(vec![Change::AddSeats { count }], Reply::Ok)
+                Accept(vec![Write::SeatCount(Row::Put((), total))], Reply::Ok)
             }
-            Command::CreateAccount { account, balance } => {
-                if state.accounts.contains_key(&account) {
+            Command::CreateAccount {
+                account: id,
+                balance,
+            } => {
+                if state.accounts.contains_key(&id) {
                     return Reject(Reply::Exists);
                 }
                 let now = Account {
@@ -195,54 +183,52 @@ impl Program for App {
                     credited: balance,
                     debited: 0,
                 };
-                Accept(vec![Change::Account { account, now }], Reply::Ok)
+                Accept(vec![account(id, now)], Reply::Ok)
             }
             Command::Reserve {
                 seat,
                 buyer,
                 hold_ms,
             } => {
-                let Some(current) = state.seat(seat) else {
+                if !state.seat_exists(seat) {
                     return Reject(Reply::NoSuchSeat);
-                };
+                }
                 let Some(until_ms) = now_ms.checked_add(hold_ms).filter(|_| hold_ms > 0) else {
                     return Reject(Reply::Invalid);
                 };
-                let expired = match current {
-                    Seat::Free => false,
-                    Seat::Held { until_ms, .. } if until_ms <= now_ms => true,
-                    _ => return Reject(Reply::Taken),
-                };
+                // Free, or held by a hold that has run out.
+                if state.seats.get(&seat).is_some_and(|s| s.is_live(now_ms)) {
+                    return Reject(Reply::Taken);
+                }
                 if state.live_seats(buyer, now_ms) >= SEATS_PER_BUYER {
                     return Reject(Reply::TooManySeats);
                 }
-                let mut changes = Vec::with_capacity(2);
-                if expired {
-                    changes.push(Change::Release { seat });
-                }
-                changes.push(Change::Hold {
-                    seat,
-                    buyer,
-                    until_ms,
-                });
-                Accept(changes, Reply::Held { until_ms })
+                let held = Seat::Held { buyer, until_ms };
+                Accept(
+                    vec![Write::Seats(Row::Put(seat, held))],
+                    Reply::Held { until_ms },
+                )
             }
-            Command::Confirm { seat, buyer } => match state.seat(seat) {
-                None => Reject(Reply::NoSuchSeat),
-                Some(Seat::Held { buyer: b, until_ms }) if b == buyer && until_ms > now_ms => {
-                    Accept(vec![Change::Sell { seat, buyer }], Reply::Ok)
+            Command::Confirm { seat, buyer } | Command::Cancel { seat, buyer } => {
+                if !state.seat_exists(seat) {
+                    return Reject(Reply::NoSuchSeat);
                 }
-                Some(_) => Reject(Reply::NotHolder),
-            },
-            Command::Cancel { seat, buyer } => match state.seat(seat) {
-                None => Reject(Reply::NoSuchSeat),
-                Some(Seat::Held { buyer: b, until_ms }) if b == buyer && until_ms > now_ms => {
-                    Accept(vec![Change::Release { seat }], Reply::Ok)
+                match state.seats.get(&seat) {
+                    Some(&Seat::Held { buyer: b, until_ms }) if b == buyer && until_ms > now_ms => {
+                        let row = match command {
+                            Command::Confirm { .. } => Row::Put(seat, Seat::Sold { buyer }),
+                            _ => Row::Delete(seat),
+                        };
+                        Accept(vec![Write::Seats(row)], Reply::Ok)
+                    }
+                    _ => Reject(Reply::NotHolder),
                 }
-                Some(_) => Reject(Reply::NotHolder),
-            },
-            Command::Debit { account, amount } => {
-                let Some(&old) = state.accounts.get(&account) else {
+            }
+            Command::Debit {
+                account: id,
+                amount,
+            } => {
+                let Some(&old) = state.accounts.get(&id) else {
                     return Reject(Reply::NoSuchAccount);
                 };
                 let Some(balance) = old.balance.checked_sub(amount) else {
@@ -258,19 +244,16 @@ impl Program for App {
                     debited,
                     ..old
                 };
-                Accept(
-                    vec![Change::Account { account, now }],
-                    Reply::Balance(balance),
-                )
+                Accept(vec![account(id, now)], Reply::Balance(balance))
             }
             Command::Fee {
-                account,
+                account: id,
                 per_million,
             } => {
                 if per_million == 0 || per_million > PER_MILLION {
                     return Reject(Reply::Invalid);
                 }
-                let Some(&old) = state.accounts.get(&account) else {
+                let Some(&old) = state.accounts.get(&id) else {
                     return Reject(Reply::NoSuchAccount);
                 };
                 if old.balance == 0 {
@@ -286,13 +269,13 @@ impl Program for App {
                     debited,
                     ..old
                 };
-                Accept(
-                    vec![Change::Account { account, now }],
-                    Reply::Balance(balance),
-                )
+                Accept(vec![account(id, now)], Reply::Balance(balance))
             }
-            Command::Credit { account, amount } => {
-                let Some(&old) = state.accounts.get(&account) else {
+            Command::Credit {
+                account: id,
+                amount,
+            } => {
+                let Some(&old) = state.accounts.get(&id) else {
                     return Reject(Reply::NoSuchAccount);
                 };
                 let (Some(balance), Some(credited)) = (
@@ -306,70 +289,47 @@ impl Program for App {
                     credited,
                     ..old
                 };
-                Accept(
-                    vec![Change::Account { account, now }],
-                    Reply::Balance(balance),
-                )
+                Accept(vec![account(id, now)], Reply::Balance(balance))
             }
         }
     }
 
-    fn apply(state: &mut State, change: &Change) {
-        match *change {
-            Change::AddSeats { count } => {
-                let total = (state.seats.len() as u64)
-                    .saturating_add(count)
-                    .min(MAX_SEATS);
-                state.seats.resize(total as usize, Seat::Free);
-            }
-            Change::Release { seat } => state.set_seat(seat, Seat::Free),
-            Change::Hold {
-                seat,
-                buyer,
-                until_ms,
-            } => state.set_seat(seat, Seat::Held { buyer, until_ms }),
-            Change::Sell { seat, buyer } => state.set_seat(seat, Seat::Sold { buyer }),
-            Change::Account { account, now } => {
-                state.accounts.insert(account, now);
-            }
+    /// Version 1 stored every seat, a tag each (0 free, 1 held, 2 sold) and
+    /// its fields, then the accounts.
+    fn upgrade_state(from: u32, input: &mut Reader<'_>) -> Option<State> {
+        if from != 1 {
+            return None;
         }
-    }
-
-    fn part(change: &Change) -> Option<Part> {
-        match *change {
-            // Adds to what there is.
-            Change::AddSeats { .. } => None,
-            Change::Release { seat } | Change::Hold { seat, .. } | Change::Sell { seat, .. } => {
-                Some(Part::Seat(seat))
-            }
-            Change::Account { account, .. } => Some(Part::Account(account)),
-        }
-    }
-}
-
-/// Stored as the seats, then the accounts. `by_buyer` follows from the seats,
-/// so it is not stored.
-impl Encode for State {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.seats.encode(out);
-        self.accounts.encode(out);
-    }
-}
-
-impl Decode for State {
-    fn decode(input: &mut Reader<'_>) -> Option<State> {
         let mut state = State::default();
-        // The same as a `Vec<Seat>`, read straight into place.
         let seats = input.u64()?;
         if seats > MAX_SEATS {
             return None;
         }
-        for i in 0..seats {
-            let seat = Seat::decode(input)?;
-            state.seats.push(Seat::Free);
-            state.set_seat(i, seat);
+        for number in 0..seats {
+            let seat = match input.u8()? {
+                0 => continue,
+                1 => Seat::Held {
+                    buyer: input.u64()?,
+                    until_ms: input.u64()?,
+                },
+                2 => Seat::Sold {
+                    buyer: input.u64()?,
+                },
+                _ => return None,
+            };
+            state.seats.put(number, seat);
         }
-        state.accounts = BTreeMap::decode(input)?;
+        if seats > 0 {
+            state.seat_count.put((), seats);
+        }
+        for (id, account) in BTreeMap::<u64, Account>::decode(input)? {
+            state.accounts.put(id, account);
+        }
         Some(state)
+    }
+
+    /// The replies have not changed since version 1.
+    fn upgrade_reply(from: u32, input: &mut Reader<'_>) -> Option<Reply> {
+        (from == 1).then(|| Reply::decode(input)).flatten()
     }
 }

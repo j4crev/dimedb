@@ -1,8 +1,9 @@
 //! dimeDB: a small database that is compiled together with its application.
 //!
 //! The application implements [`Program`]: `check` judges a command and says
-//! what to change, `apply` makes the change. Its types' encodings are derived
-//! with [`Encode`] and [`Decode`] (see [`wire`]). One writer judges commands in
+//! which rows of its [`table`]s to write. The database makes the writes. The
+//! types' encodings are derived with [`Encode`] and [`Decode`] (see [`wire`]),
+//! and the state's with [`Tables`]. One writer judges commands in
 //! order, changes are appended to a log, and readers see a second copy of the
 //! state that only ever holds changes already flushed.
 //!
@@ -43,6 +44,7 @@ pub mod engine;
 pub mod log;
 pub mod program;
 pub mod store;
+pub mod table;
 pub mod wire;
 
 pub use crate::core::{Limits, Outcome, key_time};
@@ -50,8 +52,9 @@ pub use crate::engine::{
     BackupError, Completion, Engine, Lookup, LookupError, Lookups, Options, Pending, Sink, Stopped,
     Submission, completions,
 };
-pub use crate::program::{PartMismatch, Program, Verdict, check_parts};
+pub use crate::program::{Program, Verdict, Write};
 pub use crate::store::{Copied, OpenTimes, SnapshotPolicy};
+pub use crate::table::{IndexBy, Row, Table, Tables};
 pub use crate::wire::{Decode, Encode};
 /// The derives, in the macro namespace beside the traits of the same names.
-pub use dimedb_derive::{Decode, Encode};
+pub use dimedb_derive::{Decode, Encode, Tables};

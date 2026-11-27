@@ -205,7 +205,7 @@ impl<T: Decode> Decode for Box<T> {
 
 /// How many items a collection holds, if the bytes left could hold that many.
 /// Every item takes at least one byte, so no more can be there.
-fn count(input: &mut Reader<'_>) -> Option<usize> {
+pub(crate) fn count(input: &mut Reader<'_>) -> Option<usize> {
     let count = usize::try_from(input.u64()?).ok()?;
     (count <= input.remaining()).then_some(count)
 }
@@ -321,6 +321,17 @@ macro_rules! tuples {
 }
 
 tuples!((A 0, B 1), (A 0, B 1, C 2), (A 0, B 1, C 2, D 3));
+
+/// Nothing: the key of a table with one row.
+impl Encode for () {
+    fn encode(&self, _out: &mut Vec<u8>) {}
+}
+
+impl Decode for () {
+    fn decode(_input: &mut Reader<'_>) -> Option<Self> {
+        Some(())
+    }
+}
 
 /// FNV-1a, 128 bits. Used to tell whether a retried request ID carries the same
 /// command. It is stable across builds; it is not resistant to a client who

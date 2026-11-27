@@ -11,6 +11,9 @@
 //! or changing a tag, does change the format: raise `Program::VERSION` when
 //! that happens to anything that is stored.
 //!
+//! `#[derive(Tables)]` makes a struct of tables a program's state: see
+//! `dimedb::table`.
+//!
 //! The generated code names `::dimedb`, which must be a dependency.
 
 use proc_macro::TokenStream;
@@ -33,6 +36,14 @@ pub fn derive_encode(input: TokenStream) -> TokenStream {
 pub fn derive_decode(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     decode(&input)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+#[proc_macro_derive(Tables, attributes(dimedb))]
+pub fn derive_tables(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    tables(&input)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }
@@ -224,6 +235,240 @@ fn decode(input: &DeriveInput) -> Result<Tokens> {
                 __dimedb_input: &mut ::dimedb::wire::Reader<'_>,
             ) -> ::std::option::Option<Self> {
                 #body
+            }
+        }
+    })
+}
+
+/// The one setting in `#[dimedb(..)]` attributes, which must be `name`, and
+/// what follows its `=`, parsed as `T`.
+fn setting<T: syn::parse::Parse>(attrs: &[Attribute], name: &str) -> Result<Option<T>> {
+    let mut found = None;
+    for attr in attrs.iter().filter(|a| a.path().is_ident("dimedb")) {
+        attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident(name) {
+                return Err(meta.error(format!("the only setting here is `{name}`")));
+            }
+            if found.is_some() {
+                return Err(meta.error(format!("`{name}` is given once")));
+            }
+            found = Some(meta.value()?.parse()?);
+            Ok(())
+        })?;
+    }
+    Ok(found)
+}
+
+/// `seat_count` as `SeatCount`.
+fn camel(ident: &Ident) -> Ident {
+    let name = ident.to_string();
+    let name = name.trim_start_matches("r#");
+    let mut out = String::new();
+    for word in name.split('_').filter(|w| !w.is_empty()) {
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    Ident::new(&out, ident.span())
+}
+
+/// A table of the state: its field, its tag, its type and its variant of the
+/// writes.
+struct TableField<'a> {
+    field: &'a Ident,
+    tag: u8,
+    ty: &'a syn::Type,
+    variant: Ident,
+}
+
+fn tables(input: &DeriveInput) -> Result<Tokens> {
+    let name = &input.ident;
+    let fields = match &input.data {
+        Data::Struct(data) => match &data.fields {
+            Fields::Named(fields) => &fields.named,
+            other => {
+                return Err(Error::new_spanned(
+                    other,
+                    "a state's tables need names: use a struct with named fields",
+                ));
+            }
+        },
+        _ => {
+            return Err(Error::new_spanned(
+                name,
+                "a state is a struct whose fields are tables",
+            ));
+        }
+    };
+    if !input.generics.params.is_empty() {
+        return Err(Error::new_spanned(
+            &input.generics,
+            "a state of tables cannot be generic",
+        ));
+    }
+    let writes: Ident = setting(&input.attrs, "writes")?.ok_or_else(|| {
+        Error::new_spanned(
+            name,
+            "name the type of a write to the state, such as #[dimedb(writes = Write)]",
+        )
+    })?;
+
+    let mut tables: Vec<TableField<'_>> = Vec::new();
+    for field in fields {
+        let ident = field.ident.as_ref().expect("named fields have names");
+        let lit: LitInt = setting(&field.attrs, "table")?.ok_or_else(|| {
+            Error::new_spanned(
+                ident,
+                "every field is a table with a tag, such as #[dimedb(table = 1)], \
+                 so that its rows do not depend on where it is declared",
+            )
+        })?;
+        let tag = lit
+            .base10_parse::<u8>()
+            .map_err(|_| Error::new_spanned(&lit, "a tag is a number from 0 to 255"))?;
+        if let Some(other) = tables.iter().find(|t| t.tag == tag) {
+            return Err(Error::new_spanned(
+                ident,
+                format!("table {tag} is already `{}`", other.field),
+            ));
+        }
+        tables.push(TableField {
+            field: ident,
+            tag,
+            ty: &field.ty,
+            variant: camel(ident),
+        });
+    }
+    if tables.len() > 255 {
+        return Err(Error::new_spanned(name, "a state has at most 255 tables"));
+    }
+
+    let vis = &input.vis;
+    let count = tables.len() as u8;
+    let variants = tables.iter().map(|t| {
+        let (variant, ty, field, tag) = (&t.variant, t.ty, t.field, t.tag);
+        let doc = format!("A write to `{field}`, table {tag}.");
+        quote! {
+            #[doc = #doc]
+            #variant(<#ty as ::dimedb::table::Rows>::Row)
+        }
+    });
+    let encode_arms = tables.iter().map(|t| {
+        let (variant, tag) = (&t.variant, t.tag);
+        quote! {
+            Self::#variant(row) => {
+                ::dimedb::wire::Encode::encode(&#tag, out);
+                ::dimedb::wire::Encode::encode(row, out);
+            }
+        }
+    });
+    let decode_arms = tables.iter().map(|t| {
+        let (variant, tag) = (&t.variant, t.tag);
+        quote!(#tag => ::std::option::Option::Some(
+            Self::#variant(::dimedb::wire::Decode::decode(input)?)
+        ),)
+    });
+    let encode_tables = tables.iter().map(|t| {
+        let (field, tag) = (t.field, t.tag);
+        quote! {
+            ::dimedb::wire::Encode::encode(&#tag, out);
+            ::dimedb::wire::Encode::encode(&self.#field, out);
+        }
+    });
+    let decode_tables = tables.iter().map(|t| {
+        let (field, tag) = (t.field, t.tag);
+        quote!(#tag => state.#field = ::dimedb::wire::Decode::decode(input)?,)
+    });
+    let apply_arms = tables.iter().map(|t| {
+        let (variant, field, ty) = (&t.variant, t.field, t.ty);
+        quote!(#writes::#variant(row) => <#ty as ::dimedb::table::Rows>::apply(&mut self.#field, row),)
+    });
+    let row_arms = tables.iter().map(|t| {
+        let (variant, ty, tag) = (&t.variant, t.ty, t.tag);
+        quote! {
+            #writes::#variant(row) => ::dimedb::table::RowId {
+                table: #tag,
+                key: <#ty as ::dimedb::table::Rows>::key_of(row),
+            },
+        }
+    });
+    let doc = format!("A write to one row of one table of [`{name}`].");
+
+    Ok(quote! {
+        #[doc = #doc]
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        #vis enum #writes {
+            #(#variants,)*
+        }
+
+        /// The table's tag, then the row.
+        #[automatically_derived]
+        impl ::dimedb::wire::Encode for #writes {
+            fn encode(&self, out: &mut ::std::vec::Vec<u8>) {
+                match self {
+                    #(#encode_arms)*
+                }
+            }
+        }
+
+        #[automatically_derived]
+        impl ::dimedb::wire::Decode for #writes {
+            fn decode(input: &mut ::dimedb::wire::Reader<'_>) -> ::std::option::Option<Self> {
+                let tag: u8 = ::dimedb::wire::Decode::decode(input)?;
+                match tag {
+                    #(#decode_arms)*
+                    _ => ::std::option::Option::None,
+                }
+            }
+        }
+
+        /// How many tables, then each with its tag.
+        #[automatically_derived]
+        impl ::dimedb::wire::Encode for #name {
+            fn encode(&self, out: &mut ::std::vec::Vec<u8>) {
+                ::dimedb::wire::Encode::encode(&#count, out);
+                #(#encode_tables)*
+            }
+        }
+
+        /// A table missing from what was stored, as one added since, is empty.
+        /// One that is not known, or comes twice, is refused.
+        #[automatically_derived]
+        impl ::dimedb::wire::Decode for #name {
+            fn decode(input: &mut ::dimedb::wire::Reader<'_>) -> ::std::option::Option<Self> {
+                let mut state = <Self as ::std::default::Default>::default();
+                let mut seen = [false; 256];
+                let count: u8 = ::dimedb::wire::Decode::decode(input)?;
+                for _ in 0..count {
+                    let tag: u8 = ::dimedb::wire::Decode::decode(input)?;
+                    if ::std::mem::replace(&mut seen[usize::from(tag)], true) {
+                        return ::std::option::Option::None;
+                    }
+                    match tag {
+                        #(#decode_tables)*
+                        _ => return ::std::option::Option::None,
+                    }
+                }
+                ::std::option::Option::Some(state)
+            }
+        }
+
+        #[automatically_derived]
+        impl ::dimedb::table::Tables for #name {
+            type Write = #writes;
+
+            fn apply(&mut self, write: &#writes) {
+                match write {
+                    #(#apply_arms)*
+                }
+            }
+
+            fn row(write: &#writes) -> ::dimedb::table::RowId {
+                match write {
+                    #(#row_arms)*
+                }
             }
         }
     })

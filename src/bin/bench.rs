@@ -262,11 +262,16 @@ fn rush(dir: &Path, outstanding: usize) {
     latencies.sort_unstable();
     let held = |db: &Engine<App>| {
         db.read(|s| {
-            assert!(s.by_buyer.values().all(|seats| seats.len() == 1));
-            s.seats
-                .iter()
+            let held = s
+                .seats
+                .values()
                 .filter(|seat| matches!(seat, Seat::Held { .. }))
-                .count()
+                .count();
+            // One seat each.
+            let buyers: std::collections::BTreeSet<u64> =
+                s.seats.values().map(Seat::buyer).collect();
+            assert_eq!(buyers.len(), held);
+            held
         })
     };
     assert!(winners <= SEATS as usize);

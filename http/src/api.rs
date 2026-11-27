@@ -254,13 +254,14 @@ pub fn account(balance: Option<u64>) -> Response {
     }
 }
 
-fn seat(seat: Option<Seat>, now_ms: u64) -> Response {
+/// `None` if there is no such seat, `Some(None)` if it is free.
+fn seat(seat: Option<Option<Seat>>, now_ms: u64) -> Response {
     match seat {
         None => Response::error(404, "no_such_seat"),
-        Some(Seat::Sold { buyer }) => {
+        Some(Some(Seat::Sold { buyer })) => {
             Response::new(200, format!("{{\"state\":\"sold\",\"buyer\":{buyer}}}"))
         }
-        Some(Seat::Held { buyer, until_ms }) if until_ms > now_ms => Response::new(
+        Some(Some(Seat::Held { buyer, until_ms })) if until_ms > now_ms => Response::new(
             200,
             format!("{{\"state\":\"held\",\"buyer\":{buyer},\"until_ms\":{until_ms}}}"),
         ),
@@ -390,7 +391,10 @@ impl Service for Api {
                 let now_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis() as u64);
-                Some(seat(self.db.read(|s| s.seat(id)), now_ms))
+                let found = self
+                    .db
+                    .read(|s| s.seat_exists(id).then(|| s.seats.get(&id).copied()));
+                Some(seat(found, now_ms))
             }
             Ok(Call::Lookup(key)) => self.lookup(key, later),
             Ok(Call::Write(..)) if self.db.is_stopped() => Some(Response::error(503, "stopped")),

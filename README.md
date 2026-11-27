@@ -46,22 +46,50 @@ The constraints are the point. dimeDB will not get:
 
 ![dimeDB's architecture](docs/architecture.svg)
 
-An application implements [`Program`](src/program.rs): `check` judges a command
-and says what to change, `apply` makes the change.
+The state is tables of rows ([`src/table.rs`](src/table.rs)), and an
+application implements [`Program`](src/program.rs): `check` judges a command and
+says which rows to write. dimeDB makes the writes.
 [`src/app.rs`](src/app.rs) is an example (seats that can be held and sold,
-balances that cannot be overspent, fees that take a share of a balance).
+balances that cannot be overspent, fees that take a share of a balance):
 
-How its state, commands, changes and replies are stored is derived, not
-written by hand ([`src/wire.rs`](src/wire.rs)):
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Tables)]
+#[dimedb(writes = Write)]
+pub struct State {
+    #[dimedb(table = 1)]
+    pub seat_count: Table<(), u64>,
+    /// Held or sold seats, by number, and by buyer.
+    #[dimedb(table = 2)]
+    pub seats: Table<u64, Seat, ByBuyer>,
+    #[dimedb(table = 3)]
+    pub accounts: Table<u64, Account>,
+}
+
+// In `check`, a debit:
+Accept(vec![Write::Accounts(Row::Put(id, now))], Reply::Balance(now.balance))
+```
+
+- A write is a whole row put in place of whatever was there, or a row deleted.
+  The derive makes the `Write` type, a variant for each table.
+- Since a write replaces its row, only the last write to a row matters. Snapshots
+  of what changed rely on that, and nothing the application writes can break it.
+- A table can have an index, a second way to find its rows (seats by buyer). It
+  is kept up to date with the rows and rebuilt when they are read back, never
+  stored.
+- Every field of the state is a table with a tag. A table can be added without a
+  new `Program::VERSION`: older files have none of its rows. Removing one is a
+  new version.
+
+How rows, commands and replies are stored is derived, not written by hand
+([`src/wire.rs`](src/wire.rs)):
 
 ```rust
 #[derive(Encode, Decode)]
-pub enum Change {
+pub enum Seat {
     #[dimedb(tag = 1)]
-    AddSeats { count: u64 },
+    Held { buyer: u64, until_ms: u64 },
     #[dimedb(tag = 2)]
-    Release { seat: u64 },
-    // ...
+    Sold { buyer: u64 },
 }
 ```
 
@@ -72,8 +100,8 @@ or retyping fields, or changing a tag, does change the format: raise
 `Program::VERSION` when it does ([Changing the program](#changing-the-program)).
 Numbers, `bool`, `String`, `Option`, `Box`, `Vec`, `BTreeMap`, `BTreeSet` and
 small tuples are supported. A type can implement `Encode` and `Decode` by hand
-instead, as the example's `State` does. Nothing checks that the format stayed the
-same: a test that pins the bytes, as
+instead. Nothing checks that the format of a row stayed the same: a test that
+pins the bytes, as
 [`tests/file.rs`](tests/file.rs) does for the example, is the way to find out.
 
 ```
@@ -92,15 +120,13 @@ batch   → appended to the log → flushed
 
 ## Snapshots
 
-Most snapshots hold only what changed since the one before: of all the changes
-to one account or seat, the last. Making such a **delta** reads the closed logs
+Most snapshots hold only what changed since the one before: of all the writes
+to one row, the last. Making such a **delta** reads the closed logs
 (and, when merging, the earlier deltas) but none of the state. Its cost follows
 what has changed, not how much data there is. A delta names the snapshot it
 builds on, and so on back to a **whole** one, which holds all the state.
 
-The application says which changes replace each other
-([`Program::part`](src/program.rs)). `Options::snapshots` says how far the
-deltas go:
+`Options::snapshots` says how far the deltas go:
 
 | Setting | Default | |
 |---|---:|---|
@@ -467,9 +493,12 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
   How long writers wait under load has not been measured.
 - All data must fit in memory twice, and a third time while a whole snapshot is
   made (with a retry window, without the request IDs), plus the snapshot's bytes.
-- `dimedb::check_parts` checks `Program::part` against a list of changes, for
-  tests. Nothing checks it while running: if it is wrong, recovery gets the
-  wrong state.
+- **State must be tables.** Anything else, such as a counter or a list, is a
+  table too: a counter is a table with one row, and a list one keyed by
+  position.
+- Changing the format of a row, its fields or their order, without raising
+  `Program::VERSION` is not caught: old rows are read wrongly. Tables added,
+  and tags moved around, are harmless.
 - **One copy of the data.** Only the newest snapshot and those it builds on are
   kept: if the disk damages any of them, the database cannot be opened. If the
   disk damages the last batch before a reopen has copied it, that batch is

@@ -1,69 +1,59 @@
-//! The application: its rules, and the types they work on. The types' encodings
-//! are usually derived ([`crate::wire`]).
+//! The application: its rules, and the types they work on. The state is tables
+//! ([`crate::table`]), and the types' encodings are usually derived
+//! ([`crate::wire`]).
 
-use std::collections::HashMap;
 use std::fmt::Debug;
-use std::hash::Hash;
 
+use crate::table::Tables;
 use crate::wire::{Decode, Encode, Reader};
 
 /// What `check` decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict<C, R> {
-    /// Make these changes and send this reply.
+    /// Make these writes and send this reply.
     Accept(Vec<C>, R),
     /// Change nothing.
     Reject(R),
 }
 
+/// A write to a program's state: a result to store, not an instruction to
+/// re-run.
+pub type Write<P> = <<P as Program>::State as Tables>::Write;
+
 pub trait Program: 'static {
-    /// Encoded whole in a snapshot.
-    type State: Default + Clone + Eq + Debug + Send + Sync + Encode + Decode + 'static;
+    /// Tables, which `#[derive(Tables)]` makes into a state: it says how they
+    /// are written, stored and read back.
+    type State: Tables;
     /// Encoded only to be hashed, to recognise a retried command. Keep its
     /// encoding the same across versions: a retry of a request made before an
     /// upgrade would otherwise be refused as a reuse of its ID (never applied
     /// twice).
     type Command: Send + Encode + 'static;
-    /// A result to store, not an instruction to re-run. Each must encode to at
-    /// least one byte, as an enum's tag does.
-    type Change: Clone + Debug + Send + Encode + Decode + 'static;
     /// Stored with its request ID, to answer a retry.
     type Reply: Clone + Eq + Debug + Send + Encode + Decode + 'static;
-    /// Names a part of the state that a change can replace.
-    type Part: Eq + Hash + Clone + Send + 'static;
 
-    /// The version of the types' encodings. Raise it whenever the encoding of
-    /// the state, the changes or the replies changes: every file records the
-    /// version that wrote it. A database written by a later version does not
-    /// open. One written by an earlier version opens only if it was closed
-    /// with [`crate::Engine::close`], through [`Program::upgrade_state`] and
-    /// [`Program::upgrade_reply`].
+    /// The version of the encodings of the state, its writes and the replies.
+    /// Raise it whenever one changes: every file records the version that
+    /// wrote it. Adding a table is not a change. A database written by a later
+    /// version does not open. One written by an earlier version opens only if
+    /// it was closed with [`crate::Engine::close`], through
+    /// [`Program::upgrade_state`] and [`Program::upgrade_reply`].
     const VERSION: u32;
 
-    /// Reads anything, writes nothing. Time only enters here, through `now_ms`,
-    /// so that anything time-dependent is already settled in the changes.
+    /// Reads anything, writes nothing: it says which rows to write. Time only
+    /// enters here, through `now_ms`, so that anything time-dependent is
+    /// already settled in the writes.
     fn check(
         state: &Self::State,
         command: &Self::Command,
         now_ms: u64,
-    ) -> Verdict<Self::Change, Self::Reply>;
-
-    /// Must not fail. The writer, the readers and recovery all use this.
-    fn apply(state: &mut Self::State, change: &Self::Change);
-
-    /// The part of the state that `change` replaces, if it replaces one whole.
-    /// A snapshot of what changed keeps only the last change to each part, so
-    /// changes with the same part must replace each other: the later one,
-    /// applied without the earlier, gives what both would, and no change made
-    /// between them reads that part. `None` is always safe: the change is
-    /// kept. Test it with [`check_parts`].
-    fn part(change: &Self::Change) -> Option<Self::Part>;
+    ) -> Verdict<Write<Self>, Self::Reply>;
 
     /// A whole state as the earlier version `from` encoded it. `None`, the
     /// default, refuses to open. The rules of [`Decode`] apply.
     ///
     /// Only whole states and stored replies are read from an earlier version.
-    /// Its changes never are.
+    /// Its writes never are.
     fn upgrade_state(from: u32, input: &mut Reader<'_>) -> Option<Self::State> {
         let _ = (from, input);
         None
@@ -76,48 +66,5 @@ pub trait Program: 'static {
     fn upgrade_reply(from: u32, input: &mut Reader<'_>) -> Option<Self::Reply> {
         let _ = (from, input);
         None
-    }
-}
-
-/// What a snapshot of what changed gives, set against every change: the two
-/// states, when they differ.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PartMismatch<S> {
-    /// With every change applied.
-    pub all: S,
-    /// With only those such a snapshot keeps.
-    pub kept: S,
-}
-
-/// Checks [`Program::part`] on changes the program made, starting from `state`:
-/// applies every change, then only those a snapshot of what changed keeps (the
-/// last to each part, and every change without one, in order), and compares.
-/// For tests. Nothing checks `part` while the database runs, and a wrong one
-/// gives recovery the wrong state.
-///
-/// Only the states at the end of the list are compared, so a mistake that a
-/// later change covers up is not seen: try shorter lists too.
-pub fn check_parts<P: Program>(
-    state: &P::State,
-    changes: &[P::Change],
-) -> Result<(), PartMismatch<P::State>> {
-    let mut all = state.clone();
-    let mut latest = HashMap::new();
-    for (i, change) in changes.iter().enumerate() {
-        P::apply(&mut all, change);
-        if let Some(part) = P::part(change) {
-            latest.insert(part, i);
-        }
-    }
-    let mut kept = state.clone();
-    for (i, change) in changes.iter().enumerate() {
-        if P::part(change).is_none_or(|part| latest.get(&part) == Some(&i)) {
-            P::apply(&mut kept, change);
-        }
-    }
-    if all == kept {
-        Ok(())
-    } else {
-        Err(PartMismatch { all, kept })
     }
 }

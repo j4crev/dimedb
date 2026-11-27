@@ -41,7 +41,7 @@ use std::io;
 
 use crate::core::Faults;
 use crate::disk::Disk;
-use crate::program::Program;
+use crate::program::{Program, Write};
 use crate::wire::{Decode, Encode, Reader, put_u32, put_u64, put_u128};
 
 /// Frames start on this boundary, so appending never rewrites a block that
@@ -160,7 +160,7 @@ pub struct Entry<P: Program> {
     pub now_ms: u64,
     pub request_id: u128,
     pub command_hash: u128,
-    pub changes: Vec<P::Change>,
+    pub changes: Vec<Write<P>>,
     pub reply: P::Reply,
 }
 
@@ -184,7 +184,7 @@ pub fn decode_entry<P: Program>(input: &mut Reader<'_>) -> Option<Entry<P>> {
     let count = input.u32()?;
     let mut changes = Vec::new();
     for _ in 0..count {
-        changes.push(P::Change::decode(input)?);
+        changes.push(Write::<P>::decode(input)?);
     }
     let reply = P::Reply::decode(input)?;
     Some(Entry {

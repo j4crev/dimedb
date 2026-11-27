@@ -8,11 +8,11 @@ mod common;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use common::{FakeDir, Rng};
-use dimedb::app::{App, Change, Command, Reply, SEATS_PER_BUYER, Seat, State};
+use dimedb::app::{App, Command, Reply, SEATS_PER_BUYER, Seat, State, Write};
 use dimedb::core::{self, Batch, Faults, Limits, Opened, Publisher, Writer};
 use dimedb::log::OpenError;
 use dimedb::store::{self, Store, Times};
-use dimedb::{Outcome, Program, SnapshotPolicy, Verdict, key_time};
+use dimedb::{Outcome, Program, SnapshotPolicy, Tables, Verdict, key_time};
 
 const SEATS: u64 = 12;
 const BUYERS: u64 = 3;
@@ -145,7 +145,7 @@ impl Oracle {
         &mut self,
         id: u128,
         command: Command,
-        changes: &[Change],
+        changes: &[Write],
         reply: Reply,
     ) -> Result<(), String> {
         check!(
@@ -159,7 +159,7 @@ impl Oracle {
         let before = self.state(self.last());
         let mut state = before.clone();
         for change in changes {
-            App::apply(&mut state, change);
+            state.apply(change);
         }
         invariants(&before, &state, &command, self.now_ms)?;
         self.ids.insert(id, self.log.len());
@@ -184,19 +184,35 @@ impl Oracle {
 
 /// The application's rules, checked from outside it.
 fn invariants(before: &State, after: &State, command: &Command, now_ms: u64) -> Result<(), String> {
-    for (i, seat) in before.seats.iter().enumerate() {
+    for (i, seat) in before.seats.iter() {
         if let Seat::Sold { .. } = seat {
             check!(after.seats.get(i) == Some(seat), "sold seat {i} changed");
         }
     }
+    check!(
+        after.seat_total() >= before.seat_total(),
+        "seats were taken away"
+    );
+    if let Some((&last, _)) = after.seats.iter().last() {
+        check!(
+            after.seat_exists(last),
+            "seat {last} is taken, but not there"
+        );
+    }
     for buyer in 0..BUYERS {
         let live = after.live_seats(buyer, now_ms);
         check!(live <= SEATS_PER_BUYER, "buyer {buyer} has {live} seats");
+        let indexed: Vec<&u64> = after.seats.find(&buyer).map(|(seat, _)| seat).collect();
+        let scanned: Vec<&u64> = (after.seats.iter())
+            .filter(|(_, seat)| seat.buyer() == buyer)
+            .map(|(seat, _)| seat)
+            .collect();
+        check!(
+            indexed == scanned,
+            "the index of buyer {buyer} disagrees with the seats"
+        );
     }
-    let indexed: usize = after.by_buyer.values().map(|s| s.len()).sum();
-    let taken = after.seats.iter().filter(|s| **s != Seat::Free).count();
-    check!(indexed == taken, "the buyer index disagrees with the seats");
-    for (id, account) in &after.accounts {
+    for (id, account) in after.accounts.iter() {
         let old = before.accounts.get(id);
         let mut want = match (old, command) {
             (None, Command::CreateAccount { balance, .. }) => *balance,
@@ -276,7 +292,7 @@ impl Sim {
         let account = rng.below(ACCOUNTS);
         match rng.below(100) {
             0..=1 => Command::CreateSeats {
-                count: if self.oracle.state(self.oracle.last()).seats.len() < SEATS as usize {
+                count: if self.oracle.state(self.oracle.last()).seat_total() < SEATS {
                     SEATS
                 } else {
                     0

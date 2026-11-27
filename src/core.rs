@@ -11,8 +11,9 @@ use std::mem;
 
 use crate::disk::Dir;
 use crate::log::{self, Entry, OpenError, frame_size};
-use crate::program::{Program, Verdict};
+use crate::program::{Program, Verdict, Write};
 use crate::store::{self, Ids, Recorded, Store};
+use crate::table::Tables;
 use crate::wire::{Encode, hash128};
 
 /// Deliberate bugs, so that the simulator can show it notices them.
@@ -105,7 +106,7 @@ pub struct Batch<P: Program, T> {
     first_seq: u64,
     count: u32,
     payload: Vec<u8>,
-    changes: Vec<P::Change>,
+    changes: Vec<Write<P>>,
     waiters: Vec<(T, Outcome<P::Reply>)>,
     /// The newest time anything in it was judged by.
     time_ms: u64,
@@ -176,9 +177,9 @@ impl<P: Program> Publisher<P> {
         self.seq
     }
 
-    pub fn publish(&mut self, changes: &[P::Change], last_seq: u64) {
+    pub fn publish(&mut self, changes: &[Write<P>], last_seq: u64) {
         for change in changes {
-            P::apply(&mut self.state, change);
+            self.state.apply(change);
         }
         self.seq = last_seq;
     }
@@ -398,7 +399,7 @@ impl<P: Program, T> Writer<P, T> {
         }
         self.now_ms = now_ms;
         for change in &entry.changes {
-            P::apply(&mut self.state, change);
+            self.state.apply(change);
         }
         self.ids.insert(
             request_id,
@@ -438,7 +439,7 @@ pub fn commit<P: Program, T, D: Dir>(
     store: &mut Store<D>,
     mut batch: Batch<P, T>,
     faults: Faults,
-    publish: &mut dyn FnMut(&[P::Change], u64),
+    publish: &mut dyn FnMut(&[Write<P>], u64),
     release: &mut dyn FnMut(T, Outcome<P::Reply>),
 ) -> io::Result<()> {
     // Even a batch with nothing to store may repeat the reply to a change that

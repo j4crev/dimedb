@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Write as _};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
@@ -12,15 +12,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{FakeDir, Rng};
-use dimedb::app::{App, Change, Command, Part, Reply, State};
+use dimedb::app::{Account, App, Command, Reply, Seat, State, Write};
 use dimedb::core::{self, Faults, Limits, Opened};
 use dimedb::disk::{Dir, FileDir, FileDisk};
 use dimedb::log::{self, BLOCK, OpenError};
 use dimedb::store::{self, Times};
 use dimedb::wire::{Reader, put_u8, put_u64};
 use dimedb::{
-    BackupError, Decode, Encode, Engine, Lookup, Options, Outcome, PartMismatch, Program,
-    SnapshotPolicy, Stopped, Verdict, check_parts, completions,
+    BackupError, Decode, Encode, Engine, Lookup, Options, Outcome, Program, Row, SnapshotPolicy,
+    Stopped, Table, Tables, Verdict, completions,
 };
 
 fn dir(name: &str) -> PathBuf {
@@ -831,7 +831,7 @@ fn decoding_noise_never_panics() {
             })
             .collect();
         let _ = log::decode_entry::<App>(&mut Reader::new(&bytes));
-        let _ = Change::decode(&mut Reader::new(&bytes));
+        let _ = Write::decode(&mut Reader::new(&bytes));
         let _ = Reply::decode(&mut Reader::new(&bytes));
         let _ = State::decode(&mut Reader::new(&bytes));
         let _ = Command::decode(&mut Reader::new(&bytes));
@@ -931,48 +931,59 @@ fn recovery_clears_a_partial_last_block() {
     assert!(tail.iter().all(|&b| b == 0), "the old frame is still there");
 }
 
+/// Of several writes to one row, a snapshot of what changed keeps the last.
+/// That comes to the same as making them all, whatever the rules wrote.
 #[test]
-fn app_parts_replace_each_other() {
-    fn run(
-        state: &mut State,
-        command: Command,
-        now_ms: u64,
-        changes: &mut Vec<<App as Program>::Change>,
-    ) {
+fn the_last_write_to_each_row_is_enough() {
+    fn run(state: &mut State, command: Command, now_ms: u64, writes: &mut Vec<Write>) {
         if let Verdict::Accept(made, _) = App::check(state, &command, now_ms) {
-            for change in &made {
-                App::apply(state, change);
+            for write in &made {
+                state.apply(write);
             }
-            changes.extend(made);
+            writes.extend(made);
         }
+    }
+
+    /// Makes only the last write to each row, in order.
+    fn last_only(start: &State, writes: &[Write]) -> State {
+        let last: std::collections::HashMap<_, usize> = (writes.iter().enumerate())
+            .map(|(i, write)| (State::row(write), i))
+            .collect();
+        let mut state = start.clone();
+        for (i, write) in writes.iter().enumerate() {
+            if last[&State::row(write)] == i {
+                state.apply(write);
+            }
+        }
+        state
     }
 
     for seed in 0..10 {
         let mut rng = Rng(seed);
         let mut state = State::default();
-        let mut changes = Vec::new();
+        let mut writes = Vec::new();
         run(
             &mut state,
             Command::CreateSeats { count: 20 },
             0,
-            &mut changes,
+            &mut writes,
         );
         for account in 0..8 {
             let create = Command::CreateAccount {
                 account,
                 balance: 1000,
             };
-            run(&mut state, create, 0, &mut changes);
+            run(&mut state, create, 0, &mut writes);
         }
 
         let start = state.clone();
-        changes.clear();
-        // The state before every 500th command, and the changes made by then.
+        writes.clear();
+        // The state before every 500th command, and the writes made by then.
         let mut marks = Vec::new();
         let mut now_ms = 0;
         for i in 0..5000 {
             if i % 500 == 0 {
-                marks.push((state.clone(), changes.len()));
+                marks.push((state.clone(), writes.len()));
             }
             now_ms += rng.below(21);
             let seat = rng.below(20);
@@ -998,45 +1009,28 @@ fn app_parts_replace_each_other() {
                     balance: amount,
                 },
             };
-            run(&mut state, command, now_ms, &mut changes);
+            run(&mut state, command, now_ms, &mut writes);
         }
 
-        assert_eq!(check_parts::<App>(&start, &changes), Ok(()), "seed {seed}");
+        assert_eq!(last_only(&start, &writes), state, "seed {seed}");
         for (from, at) in marks {
             assert_eq!(
-                check_parts::<App>(&from, &changes[at..]),
-                Ok(()),
-                "seed {seed}, from change {at}"
+                last_only(&from, &writes[at..]),
+                state,
+                "seed {seed}, from write {at}"
             );
         }
-    }
-}
-
-/// Adds up, but says that each addition replaces the one before.
-struct Counter;
-
-#[derive(Debug, Clone, Copy, Encode, Decode)]
-struct Add(u64);
-
-impl Program for Counter {
-    type State = u64;
-    type Command = Add;
-    type Change = Add;
-    type Reply = u64;
-    type Part = ();
-
-    const VERSION: u32 = 1;
-
-    fn check(state: &u64, command: &Add, _now_ms: u64) -> Verdict<Add, u64> {
-        Verdict::Accept(vec![*command], state + command.0)
-    }
-
-    fn apply(state: &mut u64, change: &Add) {
-        *state += change.0;
-    }
-
-    fn part(_: &Add) -> Option<()> {
-        Some(())
+        // Read back, the index of buyers is as it was.
+        let read = State::decode(&mut Reader::new(&encoded(&state))).unwrap();
+        for buyer in 0..5 {
+            let seats = |s: &State| {
+                s.seats
+                    .find(&buyer)
+                    .map(|(&n, &seat)| (n, seat))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(seats(&read), seats(&state), "seed {seed}, buyer {buyer}");
+        }
     }
 }
 
@@ -1046,21 +1040,27 @@ fn encoded(value: &impl Encode) -> Vec<u8> {
     out
 }
 
-/// A tag, then numbers: the format the example application wrote by hand
-/// before its encodings were derived.
-fn tagged(tag: u8, fields: &[u64]) -> Vec<u8> {
+/// Numbers, as stored.
+fn u64s(fields: &[u64]) -> Vec<u8> {
     let mut out = Vec::new();
-    put_u8(&mut out, tag);
     for &field in fields {
         put_u64(&mut out, field);
     }
     out
 }
 
-/// The derived encodings are the ones written by hand before, byte for byte, so
-/// the program's version did not change.
+/// A tag, then numbers.
+fn tagged(tag: u8, fields: &[u64]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_u8(&mut out, tag);
+    out.extend(u64s(fields));
+    out
+}
+
+/// The example application's format, byte for byte: a change to it shows up
+/// here before it reaches a database.
 #[test]
-fn derived_encodings_keep_the_format() {
+fn the_format_is_pinned() {
     let commands = [
         (Command::CreateSeats { count: 3 }, tagged(1, &[3])),
         (CREATE, tagged(2, &[1, 1_000_000])),
@@ -1093,31 +1093,43 @@ fn derived_encodings_keep_the_format() {
     for (command, bytes) in commands {
         assert_eq!(encoded(&command), bytes, "{command:?}");
     }
-    let now = dimedb::app::Account {
+    let now = Account {
         balance: 3,
         credited: 5,
         debited: 2,
     };
-    let changes = [
-        (Change::AddSeats { count: 3 }, tagged(1, &[3])),
-        (Change::Release { seat: 4 }, tagged(2, &[4])),
+    // The table's tag, then the row's: 1 to put it, 2 to delete it.
+    let writes = [
         (
-            Change::Hold {
-                seat: 4,
-                buyer: 5,
-                until_ms: 6,
-            },
-            tagged(3, &[4, 5, 6]),
+            Write::SeatCount(Row::Put((), 3)),
+            [vec![1], tagged(1, &[3])].concat(),
         ),
-        (Change::Sell { seat: 4, buyer: 5 }, tagged(4, &[4, 5])),
         (
-            Change::Account { account: 7, now },
-            tagged(5, &[7, 3, 5, 2]),
+            Write::Seats(Row::Put(
+                4,
+                Seat::Held {
+                    buyer: 5,
+                    until_ms: 6,
+                },
+            )),
+            [vec![2], tagged(1, &[4]), tagged(1, &[5, 6])].concat(),
+        ),
+        (
+            Write::Seats(Row::Put(4, Seat::Sold { buyer: 5 })),
+            [vec![2], tagged(1, &[4]), tagged(2, &[5])].concat(),
+        ),
+        (
+            Write::Seats(Row::Delete(4)),
+            [vec![2], tagged(2, &[4])].concat(),
+        ),
+        (
+            Write::Accounts(Row::Put(7, now)),
+            [vec![3], tagged(1, &[7, 3, 5, 2])].concat(),
         ),
     ];
-    for (change, bytes) in changes {
-        assert_eq!(encoded(&change), bytes, "{change:?}");
-        assert_eq!(Change::decode(&mut Reader::new(&bytes)), Some(change));
+    for (write, bytes) in writes {
+        assert_eq!(encoded(&write), bytes, "{write:?}");
+        assert_eq!(Write::decode(&mut Reader::new(&bytes)), Some(write));
     }
     let replies = [
         (Reply::Ok, tagged(1, &[])),
@@ -1138,30 +1150,99 @@ fn derived_encodings_keep_the_format() {
     }
 
     let mut state = State::default();
-    for change in [
-        Change::AddSeats { count: 3 },
-        Change::Hold {
-            seat: 0,
-            buyer: 5,
-            until_ms: 6,
-        },
-        Change::Sell { seat: 2, buyer: 4 },
-        Change::Account { account: 7, now },
+    for write in [
+        Write::SeatCount(Row::Put((), 3)),
+        Write::Seats(Row::Put(
+            0,
+            Seat::Held {
+                buyer: 5,
+                until_ms: 6,
+            },
+        )),
+        Write::Seats(Row::Put(2, Seat::Sold { buyer: 4 })),
+        Write::Accounts(Row::Put(7, now)),
     ] {
-        App::apply(&mut state, &change);
+        state.apply(&write);
     }
-    let mut bytes = Vec::new();
-    put_u64(&mut bytes, 3);
-    bytes.extend(tagged(1, &[5, 6]));
-    bytes.extend(tagged(0, &[]));
-    bytes.extend(tagged(2, &[4]));
-    put_u64(&mut bytes, 1);
-    for field in [7, 3, 5, 2] {
-        put_u64(&mut bytes, field);
-    }
+    // How many tables, then each: its tag, its count of rows, and the rows.
+    let bytes = [
+        vec![3],
+        vec![1],
+        u64s(&[1, 3]),
+        vec![2],
+        u64s(&[2, 0]),
+        tagged(1, &[5, 6]),
+        u64s(&[2]),
+        tagged(2, &[4]),
+        vec![3],
+        u64s(&[1, 7, 3, 5, 2]),
+    ]
+    .concat();
     assert_eq!(encoded(&state), bytes);
     // The index of buyers, which is not stored, comes back too.
-    assert_eq!(State::decode(&mut Reader::new(&bytes)), Some(state));
+    let read = State::decode(&mut Reader::new(&bytes)).unwrap();
+    assert_eq!(read, state);
+    assert_eq!(read.live_seats(5, 0), 1);
+    assert_eq!(read.live_seats(4, 0), 1);
+
+    // Version 1 stored every seat, free ones too, then the accounts.
+    let old = [
+        u64s(&[3]),
+        tagged(1, &[5, 6]),
+        tagged(0, &[]),
+        tagged(2, &[4]),
+        u64s(&[1, 7, 3, 5, 2]),
+    ]
+    .concat();
+    let upgraded = App::upgrade_state(1, &mut Reader::new(&old)).unwrap();
+    assert_eq!(upgraded, state);
+    assert_eq!(upgraded.live_seats(5, 0), 1);
+    assert_eq!(App::upgrade_state(3, &mut Reader::new(&old)), None);
+}
+
+/// One table, then another added, declared before it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Tables)]
+#[dimedb(writes = BeforeWrite)]
+struct Before {
+    #[dimedb(table = 1)]
+    names: Table<u64, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Tables)]
+#[dimedb(writes = AfterWrite)]
+struct After {
+    #[dimedb(table = 2)]
+    counts: Table<String, u64>,
+    #[dimedb(table = 1)]
+    names: Table<u64, String>,
+}
+
+#[test]
+fn a_table_can_be_added_without_a_new_version() {
+    let mut before = Before::default();
+    let write = BeforeWrite::Names(Row::Put(7, "seven".into()));
+    before.apply(&write);
+    let after = After::decode(&mut Reader::new(&encoded(&before))).unwrap();
+    assert_eq!(after.names, before.names);
+    assert!(after.counts.is_empty());
+    // An earlier version's writes read the same.
+    let read = AfterWrite::decode(&mut Reader::new(&encoded(&write)));
+    assert_eq!(read, Some(AfterWrite::Names(Row::Put(7, "seven".into()))));
+
+    // A table that is not known is refused, not dropped.
+    let mut after = after;
+    after.apply(&AfterWrite::Counts(Row::Put("seven".into(), 7)));
+    assert_eq!(Before::decode(&mut Reader::new(&encoded(&after))), None);
+    let write = encoded(&AfterWrite::Counts(Row::Delete("seven".into())));
+    assert_eq!(BeforeWrite::decode(&mut Reader::new(&write)), None);
+    // As is a table twice.
+    let twice = [
+        vec![2],
+        encoded(&before)[1..].to_vec(),
+        encoded(&before)[1..].to_vec(),
+    ]
+    .concat();
+    assert_eq!(Before::decode(&mut Reader::new(&twice)), None);
 }
 
 /// Shapes the example application does not use.
@@ -1227,14 +1308,6 @@ fn derived_encodings_read_back_and_refuse_nonsense() {
     put_u8(&mut twice, 1);
     let set = std::collections::BTreeSet::<u8>::decode(&mut Reader::new(&twice));
     assert_eq!(set, None);
-}
-
-#[test]
-fn check_parts_finds_a_wrong_part() {
-    assert_eq!(
-        check_parts::<Counter>(&0, &[Add(1), Add(2)]),
-        Err(PartMismatch { all: 3, kept: 2 })
-    );
 }
 
 /// A directory that holds back the making of snapshots while told to.
@@ -1366,22 +1439,12 @@ struct AppV2;
 impl Program for AppV2 {
     type State = State;
     type Command = Command;
-    type Change = Change;
     type Reply = Reply;
-    type Part = Part;
 
     const VERSION: u32 = App::VERSION + 1;
 
-    fn check(state: &State, command: &Command, now_ms: u64) -> Verdict<Change, Reply> {
+    fn check(state: &State, command: &Command, now_ms: u64) -> Verdict<Write, Reply> {
         App::check(state, command, now_ms)
-    }
-
-    fn apply(state: &mut State, change: &Change) {
-        App::apply(state, change);
-    }
-
-    fn part(change: &Change) -> Option<Part> {
-        App::part(change)
     }
 
     fn upgrade_state(from: u32, input: &mut Reader<'_>) -> Option<State> {

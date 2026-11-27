@@ -1,0 +1,331 @@
+//! The state as tables of rows.
+//!
+//! A program's state is a struct of [`Table`]s, which derives [`Tables`]:
+//!
+//! ```
+//! use dimedb::{Encode, Decode, Row, Table, Tables};
+//!
+//! #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+//! pub struct Account {
+//!     pub balance: u64,
+//! }
+//!
+//! #[derive(Debug, Clone, Default, PartialEq, Eq, Tables)]
+//! #[dimedb(writes = Write)]
+//! pub struct State {
+//!     #[dimedb(table = 1)]
+//!     pub accounts: Table<u64, Account>,
+//! }
+//!
+//! // The derive makes `Write`, with a variant for each table.
+//! let mut state = State::default();
+//! state.apply(&Write::Accounts(Row::Put(7, Account { balance: 30 })));
+//! assert_eq!(state.accounts[&7].balance, 30);
+//! ```
+//!
+//! A program's `check` says what to change as writes: a whole row put in place
+//! of whatever was there, or a row deleted. The database applies them itself.
+//! Since each write replaces its row, only the last write to a row matters, and
+//! a snapshot of what changed keeps just that one.
+//!
+//! The state is stored as its tables, each with its tag, and a write as its
+//! table's tag and the row. Adding a table changes nothing that is stored:
+//! older files hold none of its rows. Removing one, or changing its tag, key or
+//! rows, does: raise [`crate::Program::VERSION`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Debug};
+use std::marker::PhantomData;
+use std::ops;
+
+use crate::wire::{self, Decode, Encode, Reader};
+
+/// A write to one row: the whole new row, or its removal. Either replaces
+/// whatever was there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row<K, V> {
+    Put(K, V),
+    Delete(K),
+}
+
+impl<K, V> Row<K, V> {
+    /// The key of the row written.
+    pub fn key(&self) -> &K {
+        match self {
+            Row::Put(key, _) | Row::Delete(key) => key,
+        }
+    }
+}
+
+impl<K: Encode, V: Encode> Encode for Row<K, V> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Row::Put(key, value) => {
+                out.push(1);
+                key.encode(out);
+                value.encode(out);
+            }
+            Row::Delete(key) => {
+                out.push(2);
+                key.encode(out);
+            }
+        }
+    }
+}
+
+impl<K: Decode, V: Decode> Decode for Row<K, V> {
+    fn decode(input: &mut Reader<'_>) -> Option<Self> {
+        match input.u8()? {
+            1 => Some(Row::Put(K::decode(input)?, V::decode(input)?)),
+            2 => Some(Row::Delete(K::decode(input)?)),
+            _ => None,
+        }
+    }
+}
+
+/// A second way into a table: its rows by a key of their own, such as seats by
+/// buyer. Kept up to date with the rows, and rebuilt from them when the state
+/// is read back: it is never stored.
+pub trait IndexBy<V> {
+    type Key: Ord + Clone + Debug + Send + Sync + 'static;
+
+    /// The key a row is found under, if any.
+    fn key(row: &V) -> Option<Self::Key>;
+}
+
+/// No second way in.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoIndex;
+
+impl<V> IndexBy<V> for NoIndex {
+    type Key = ();
+
+    fn key(_: &V) -> Option<()> {
+        None
+    }
+}
+
+/// Rows of `V` by key `K`, in key order, and found by `I` too.
+pub struct Table<K, V, I: IndexBy<V> = NoIndex> {
+    rows: BTreeMap<K, V>,
+    index: BTreeMap<I::Key, BTreeSet<K>>,
+    by: PhantomData<fn() -> I>,
+}
+
+impl<K: Ord + Clone, V, I: IndexBy<V>> Table<K, V, I> {
+    pub fn new() -> Self {
+        Table {
+            rows: BTreeMap::new(),
+            index: BTreeMap::new(),
+            by: PhantomData,
+        }
+    }
+
+    pub fn get(&self, key: &K) -> Option<&V> {
+        self.rows.get(key)
+    }
+
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.rows.contains_key(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The rows, in key order.
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.rows.iter()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.rows.keys()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.rows.values()
+    }
+
+    /// The rows the index files under `key`, in key order.
+    pub fn find(&self, key: &I::Key) -> impl Iterator<Item = (&K, &V)> {
+        self.index
+            .get(key)
+            .into_iter()
+            .flatten()
+            .map(|k| (k, &self.rows[k]))
+    }
+
+    /// Puts a row in place of any with its key. A running database changes
+    /// its state only by writes: this is for building one, as an upgrade does.
+    pub fn put(&mut self, key: K, value: V) {
+        let filed = I::key(&value);
+        let copy = filed.as_ref().map(|_| key.clone());
+        if let Some(old) = self.rows.insert(key.clone(), value) {
+            self.unindex(&key, &old);
+        }
+        if let (Some(filed), Some(key)) = (filed, copy) {
+            self.index.entry(filed).or_default().insert(key);
+        }
+    }
+
+    /// Removes the row with this key, if there is one. As for [`Table::put`].
+    pub fn delete(&mut self, key: &K) {
+        if let Some(old) = self.rows.remove(key) {
+            self.unindex(key, &old);
+        }
+    }
+
+    /// Makes a write.
+    pub fn apply(&mut self, row: &Row<K, V>)
+    where
+        V: Clone,
+    {
+        match row {
+            Row::Put(key, value) => self.put(key.clone(), value.clone()),
+            Row::Delete(key) => self.delete(key),
+        }
+    }
+
+    fn unindex(&mut self, key: &K, old: &V) {
+        if let Some(filed) = I::key(old)
+            && let Some(keys) = self.index.get_mut(&filed)
+        {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.index.remove(&filed);
+            }
+        }
+    }
+}
+
+impl<K: Ord + Clone, V, I: IndexBy<V>> Default for Table<K, V, I> {
+    fn default() -> Self {
+        Table::new()
+    }
+}
+
+impl<K: Clone, V: Clone, I: IndexBy<V>> Clone for Table<K, V, I> {
+    fn clone(&self) -> Self {
+        Table {
+            rows: self.rows.clone(),
+            index: self.index.clone(),
+            by: PhantomData,
+        }
+    }
+}
+
+/// The rows: the index follows from them.
+impl<K: Debug, V: Debug, I: IndexBy<V>> Debug for Table<K, V, I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(&self.rows).finish()
+    }
+}
+
+impl<K: PartialEq, V: PartialEq, I: IndexBy<V>> PartialEq for Table<K, V, I> {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows
+    }
+}
+
+impl<K: Eq, V: Eq, I: IndexBy<V>> Eq for Table<K, V, I> {}
+
+/// `table[&key]`, which panics if there is no such row.
+impl<K: Ord + Clone, V, I: IndexBy<V>> ops::Index<&K> for Table<K, V, I> {
+    type Output = V;
+
+    fn index(&self, key: &K) -> &V {
+        self.rows.get(key).expect("no row with this key")
+    }
+}
+
+/// A count, then the keys and rows in key order.
+impl<K: Encode, V: Encode, I: IndexBy<V>> Encode for Table<K, V, I> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        (self.rows.len() as u64).encode(out);
+        for (key, value) in &self.rows {
+            key.encode(out);
+            value.encode(out);
+        }
+    }
+}
+
+/// Refuses keys out of order, or twice: encoding writes neither. Rebuilds the
+/// index.
+impl<K: Decode + Ord + Clone, V: Decode, I: IndexBy<V>> Decode for Table<K, V, I> {
+    fn decode(input: &mut Reader<'_>) -> Option<Self> {
+        let count = wire::count(input)?;
+        // Grown as rows arrive, not from the count.
+        let mut sorted: Vec<(K, V)> = Vec::new();
+        for _ in 0..count {
+            let key = K::decode(input)?;
+            if sorted.last().is_some_and(|(last, _)| *last >= key) {
+                return None;
+            }
+            sorted.push((key, V::decode(input)?));
+        }
+        // Rows in key order make the tree in one pass, not a search for each.
+        let mut table = Table {
+            rows: sorted.into_iter().collect(),
+            index: BTreeMap::new(),
+            by: PhantomData,
+        };
+        for (key, value) in &table.rows {
+            if let Some(filed) = I::key(value) {
+                table.index.entry(filed).or_default().insert(key.clone());
+            }
+        }
+        Some(table)
+    }
+}
+
+/// What `#[derive(Tables)]` needs of each table.
+pub trait Rows {
+    type Row: Clone + Debug + PartialEq + Eq + Send + Encode + Decode + 'static;
+
+    fn apply(&mut self, row: &Self::Row);
+
+    /// The key a row is written under, encoded.
+    fn key_of(row: &Self::Row) -> Vec<u8>;
+}
+
+impl<K, V, I> Rows for Table<K, V, I>
+where
+    K: Ord + Clone + Debug + Send + Encode + Decode + 'static,
+    V: Clone + Debug + Eq + Send + Encode + Decode + 'static,
+    I: IndexBy<V>,
+{
+    type Row = Row<K, V>;
+
+    fn apply(&mut self, row: &Row<K, V>) {
+        Table::apply(self, row);
+    }
+
+    fn key_of(row: &Row<K, V>) -> Vec<u8> {
+        let mut key = Vec::new();
+        row.key().encode(&mut key);
+        key
+    }
+}
+
+/// One row of one table, which a write replaces whole.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RowId {
+    pub table: u8,
+    pub key: Vec<u8>,
+}
+
+/// A state made of tables. Derive it: see the [module](self).
+pub trait Tables: Default + Clone + Eq + Debug + Send + Sync + Encode + Decode + 'static {
+    /// A write to one row of one table.
+    type Write: Clone + Debug + Send + Encode + Decode + 'static;
+
+    /// Makes a write. The writer, the readers and recovery all use this.
+    fn apply(&mut self, write: &Self::Write);
+
+    /// The row a write replaces.
+    fn row(write: &Self::Write) -> RowId;
+}

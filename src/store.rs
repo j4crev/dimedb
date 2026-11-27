@@ -18,8 +18,8 @@
 //! state in use, so making it holds up nothing. Old files are removed only once
 //! the snapshot is sure to last.
 //!
-//! Most snapshots are **deltas**: the changes since the snapshot before, with
-//! only the last change to each part of the state ([`Program::part`]). Making
+//! Most snapshots are **deltas**: the writes since the snapshot before, with
+//! only the last write to each row ([`Tables::row`]). Making
 //! one reads the closed logs and no state, so it costs what has changed, not
 //! what there is. A delta names the snapshot it builds on, and so on back to a
 //! **whole** one, which holds all the state. Opening loads that and applies each
@@ -66,7 +66,8 @@ use std::time::Instant;
 use crate::core::{Faults, Limits, key_time};
 use crate::disk::{Dir, Disk};
 use crate::log::{self, BLOCK, Entry, Log, MAX_BATCH, OpenError};
-use crate::program::Program;
+use crate::program::{Program, Write};
+use crate::table::{RowId, Tables};
 use crate::wire::{Decode, Encode, Reader, put_u32, put_u64, put_u128};
 
 /// The smallest log: a header, and one block to write batches in.
@@ -708,7 +709,7 @@ impl<P: Program> Image<P> {
     /// Applies an entry's changes, without its request ID.
     fn advance(&mut self, entry: &Entry<P>) {
         for change in &entry.changes {
-            P::apply(&mut self.state, change);
+            self.state.apply(change);
         }
         self.seq = entry.seq;
         self.now_ms = self.now_ms.max(entry.now_ms);
@@ -817,7 +818,7 @@ fn read_delta<P: Program, D: Dir>(
     generation: u64,
     after: u64,
     window: Option<u64>,
-    mut change: impl FnMut(P::Change),
+    mut change: impl FnMut(Write<P>),
     mut id: impl FnMut(u128, Recorded<P::Reply>),
 ) -> Result<Head, OpenError> {
     let damaged = || OpenError::Corrupt(format!("snapshot {generation} is damaged"));
@@ -834,7 +835,7 @@ fn read_delta<P: Program, D: Dir>(
     }
     let mut r = Reader::new(&bytes[SNAPSHOT_HEADER..end]);
     for _ in 0..r.u64().ok_or_else(damaged)? {
-        change(P::Change::decode(&mut r).ok_or_else(damaged)?);
+        change(Write::<P>::decode(&mut r).ok_or_else(damaged)?);
     }
     for _ in 0..r.u64().ok_or_else(damaged)? {
         let (request_id, recorded) = read_record::<P>(&mut r, head.version).ok_or_else(damaged)?;
@@ -948,7 +949,7 @@ fn load<P: Program, D: Dir>(
                 link.generation,
                 after,
                 window,
-                |change| P::apply(&mut image.state, &change),
+                |change| image.state.apply(&change),
                 |id, recorded| {
                     if !faults.forget_ids {
                         insert(id, recorded);
@@ -1462,12 +1463,12 @@ pub struct Built {
     pub kept_from: u64,
 }
 
-/// Changes, without those that a later one to the same part stands in for.
+/// Writes, without those that a later one to the same row stands in for.
 struct Compacted<P: Program> {
     /// In the order they were made, with `None` where one was left out.
-    changes: Vec<Option<P::Change>>,
-    /// Where the latest change to each part is.
-    latest: HashMap<P::Part, usize>,
+    changes: Vec<Option<Write<P>>>,
+    /// Where the latest write to each row is.
+    latest: HashMap<RowId, usize>,
 }
 
 impl<P: Program> Compacted<P> {
@@ -1478,19 +1479,17 @@ impl<P: Program> Compacted<P> {
         }
     }
 
-    fn push(&mut self, change: P::Change, faults: Faults) {
-        if let Some(part) = P::part(&change) {
-            let here = self.changes.len();
-            match self.latest.entry(part) {
-                Latest::Occupied(mut at) => {
-                    if faults.keep_first_change {
-                        return;
-                    }
-                    self.changes[at.insert(here)] = None;
+    fn push(&mut self, change: Write<P>, faults: Faults) {
+        let here = self.changes.len();
+        match self.latest.entry(P::State::row(&change)) {
+            Latest::Occupied(mut at) => {
+                if faults.keep_first_change {
+                    return;
                 }
-                Latest::Vacant(at) => {
-                    at.insert(here);
-                }
+                self.changes[at.insert(here)] = None;
+            }
+            Latest::Vacant(at) => {
+                at.insert(here);
             }
         }
         self.changes.push(Some(change));
