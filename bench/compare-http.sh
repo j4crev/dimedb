@@ -16,9 +16,10 @@
 # ("scenario:connections:rate[:contention] ..."), OUT where raw results go.
 # Contention is the share of spread-transfer transfers, in percent, between the
 # same two accounts.
-# PG_CONNECTIONS, PG_BATCHERS, REDIS_CONNECTIONS and TB_CLIENTS tune the
-# rivals. Their defaults come from sweeps (1 to 64, 1 to 4, 1 to 4 and 1 to 32);
-# none was best at every load. TB_CACHE_GRID is TigerBeetle's block cache (4GiB):
+# PG_CONNECTIONS, PG_BATCHERS, REDIS_CONNECTIONS, TB_CLIENTS and TB_WRITERS tune
+# the rivals. The first TB_WRITERS of the TB_CLIENTS TigerBeetle clients write,
+# in turn, and the others read; if all write, all read too. The defaults come
+# from sweeps (1 to 64, 1 to 4, 1 to 4 and 1 to 32); none was best at every load. TB_CACHE_GRID is TigerBeetle's block cache (4GiB):
 # it reads its file without the operating system's cache, which Postgres uses.
 # TB_CACHE_ACCOUNTS is its cache of accounts (2GiB, room for 16 million): by
 # default it holds about a million, while dimeDB holds every account in memory.
@@ -44,6 +45,7 @@ PG_CONNECTIONS=${PG_CONNECTIONS:-16}
 PG_BATCHERS=${PG_BATCHERS:-2}
 REDIS_CONNECTIONS=${REDIS_CONNECTIONS:-2}
 TB_CLIENTS=${TB_CLIENTS:-1}
+TB_WRITERS=${TB_WRITERS:-1}
 TB_CACHE_GRID=${TB_CACHE_GRID:-4GiB}
 TB_CACHE_ACCOUNTS=${TB_CACHE_ACCOUNTS-2GiB}
 tb_flags=(--cache-grid="$TB_CACHE_GRID")
@@ -101,7 +103,7 @@ BIN=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps |
     echo "# $(uname -sr), $(nproc) vCPUs, $(lscpu | sed -n 's/^Model name: *//p')"
     echo "# $(findmnt -no FSTYPE,OPTIONS -T "$DATA")"
     echo "# $(cargo --version)"
-    echo "# PG_CONNECTIONS=$PG_CONNECTIONS PG_BATCHERS=$PG_BATCHERS REDIS_CONNECTIONS=$REDIS_CONNECTIONS TB_CLIENTS=$TB_CLIENTS DIMEDB_LOG_MB=$DIMEDB_LOG_MB RETRY_WINDOW_S=$RETRY_WINDOW_S"
+    echo "# PG_CONNECTIONS=$PG_CONNECTIONS PG_BATCHERS=$PG_BATCHERS REDIS_CONNECTIONS=$REDIS_CONNECTIONS TB_CLIENTS=$TB_CLIENTS TB_WRITERS=$TB_WRITERS DIMEDB_LOG_MB=$DIMEDB_LOG_MB RETRY_WINDOW_S=$RETRY_WINDOW_S"
 } >"$OUT"
 
 start_postgres() {
@@ -203,7 +205,7 @@ measure() { # measure <system>
     tigerbeetle)
         start_tigerbeetle
         store=$TB_ADDRESS
-        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 tigerbeetle "$store" "$TB_CLIENTS" &
+        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 tigerbeetle "$store" "$TB_CLIENTS" "$TB_WRITERS" &
         ;;
     *)
         echo "unknown system: $system" >&2

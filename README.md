@@ -458,6 +458,8 @@ later ones find more transfers already stored.
 | `CONTENTION` | `compare-scale.sh` | `0 10 50 90` |
 | `TB_MODES` | `compare-scale.sh` | `plain`; add `balance` to read the balance too |
 | `LOADS` | `compare-http.sh` | `scenario:connections:rate[:contention]` |
+| `TB_CLIENTS` | `compare-http.sh` | 1; TigerBeetle clients in the HTTP server |
+| `TB_WRITERS` | `compare-http.sh` | 1; how many of them write, the rest read |
 | `ACCOUNTS` | `compare-http.sh`, `long-run.sh` | 10000 |
 
 At 10 million accounts, TigerBeetle as set up here reserves 8 GiB of memory.

@@ -5,11 +5,12 @@
 //! rival <listen> <http workers> postgres       <socket dir> <connections>
 //! rival <listen> <http workers> postgres-batch <socket dir> <batchers>
 //! rival <listen> <http workers> redis          <socket>     <connections>
-//! rival <listen> <http workers> tigerbeetle    <address>    <clients>
+//! rival <listen> <http workers> tigerbeetle    <address>    <clients> [writers]
 //! rival seed <postgres | postgres-batch | redis | tigerbeetle> <socket | address> <accounts>
 //! ```
 //!
-//! With more than one TigerBeetle client, the first writes and the others read.
+//! The first `writers` TigerBeetle clients (1) write, in turn, and the others
+//! read. If every client writes, they all read too.
 //!
 //! `seed` fills a database with accounts without going through the HTTP server,
 //! which would take far longer for millions. Accounts made this way have no
@@ -819,35 +820,44 @@ fn balance_reply(balance: u64) -> Outcome<Reply> {
 /// for each transfer of an account with `history`.
 struct Tiger {
     /// Each has one request at a time on its way, and gathers what arrives
-    /// meanwhile into the next. The first writes; the others, if any, read.
+    /// meanwhile into the next. The first `writers` write; the others read, or
+    /// all of them if there are no others.
     clients: Vec<tb::Client>,
+    writers: usize,
+    write_turn: AtomicUsize,
     turn: AtomicUsize,
     /// One for each account: shared by transfers of a fixed amount, and held
     /// alone by a fee, whose amount depends on the balance. This only works
-    /// while a single process writes.
+    /// while a single process writes; its writing clients all share these.
     locks: Mutex<HashMap<u64, Arc<RwLock<()>>>>,
 }
 
 impl Tiger {
-    async fn connect(address: &str, clients: usize) -> Result<Tiger, Error> {
+    async fn connect(address: &str, clients: usize, writers: usize) -> Result<Tiger, Error> {
         let clients = (0..clients.max(1))
             .map(|_| tb::Client::new(0, address))
             .collect::<Result<Vec<_>, _>>()?;
         tiger::create_operator(&clients[0]).await?;
         Ok(Tiger {
+            writers: writers.clamp(1, clients.len()),
+            write_turn: AtomicUsize::new(0),
             clients,
             turn: AtomicUsize::new(0),
             locks: Mutex::new(HashMap::new()),
         })
     }
 
+    /// The next client that writes, in turn.
     fn writer(&self) -> &tb::Client {
-        &self.clients[0]
+        &self.clients[self.write_turn.fetch_add(1, Ordering::Relaxed) % self.writers]
     }
 
     /// The next client that reads, in turn.
     fn reader(&self) -> &tb::Client {
-        let readers = &self.clients[usize::from(self.clients.len() > 1)..];
+        let readers = match &self.clients[self.writers..] {
+            [] => &self.clients[..],
+            others => others,
+        };
         &readers[self.turn.fetch_add(1, Ordering::Relaxed) % readers.len()]
     }
 
@@ -1133,6 +1143,11 @@ async fn seed(kind: &str, socket: &str, accounts: u64) -> Result<(), Error> {
 
 // -------------------------------------------------------------------------------
 
+fn usage() -> ! {
+    eprintln!("usage: see the top of rival.rs");
+    std::process::exit(2);
+}
+
 fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [command, kind, socket, accounts] = &args[..]
@@ -1144,11 +1159,15 @@ fn main() -> Result<(), Error> {
             .build()?;
         return runtime.block_on(seed(kind, socket, accounts.parse()?));
     }
-    let [listen, workers, kind, socket, connections] = &args[..] else {
-        eprintln!("usage: see the top of rival.rs");
-        std::process::exit(2);
+    let [listen, workers, kind, socket, connections, rest @ ..] = &args[..] else {
+        usage();
     };
+    // Only TigerBeetle takes a sixth argument.
+    if rest.len() > usize::from(kind == "tigerbeetle") {
+        usage();
+    }
     let connections: usize = connections.parse()?;
+    let writers: usize = rest.first().map_or(Ok(1), |w| w.parse())?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1170,7 +1189,9 @@ fn main() -> Result<(), Error> {
                 Backend::Batched(Arc::new(pg), batchers)
             }
             "redis" => Backend::Redis(Arc::new(Redis::connect(socket, connections).await?)),
-            "tigerbeetle" => Backend::Tiger(Arc::new(Tiger::connect(socket, connections).await?)),
+            "tigerbeetle" => Backend::Tiger(Arc::new(
+                Tiger::connect(socket, connections, writers).await?,
+            )),
             other => return Err(format!("unknown backend {other}").into()),
         })
     })?;

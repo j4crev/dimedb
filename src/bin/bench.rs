@@ -12,6 +12,13 @@
 //! For `spread`, `OUTSTANDING` lists how many requests to keep in flight
 //! ("1 16 256 1000 10000"), and `CONTENTION` what share of transfers, in percent,
 //! go from account 0 to account 1 instead of between random accounts ("0").
+//! `MAX_PENDING_LOGS` sets [`Options::max_pending_logs`] (a number, or `none`).
+//! `SAMPLE=1` prints what the database is doing four times a second.
+//!
+//! Each `spread` result also says what happened during that load, warm-up and
+//! drain included: logs started, whole snapshots finished, waits for a snapshot
+//! and their time (counted when a wait ends), major page faults of this process,
+//! and pages the machine swapped in and out.
 //!
 //! Results are printed as `RESULT key=value ...` lines.
 
@@ -24,6 +31,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dimedb::app::{App, Command, Reply, Seat};
+use dimedb::engine::Stats;
 use dimedb::{Engine, Limits, Options, Outcome, completions};
 
 const START: u64 = 1_000_000_000_000;
@@ -507,17 +515,110 @@ fn settle(dir: &Path) {
 
 /// The most memory this process has had resident, in MiB.
 fn peak_rss_mb() -> u64 {
+    status_mb("VmHWM:")
+}
+
+/// A size from `/proc/self/status`, in MiB.
+fn status_mb(field: &str) -> u64 {
     let status = fs::read_to_string("/proc/self/status").expect("/proc/self/status");
     let kib: u64 = status
         .lines()
-        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .find_map(|l| l.strip_prefix(field))
         .and_then(|l| l.split_whitespace().next())
         .and_then(|n| n.parse().ok())
-        .expect("VmHWM");
+        .expect("a size");
     kib >> 10
 }
 
-/// Experiment E: writes spread across many accounts, with request IDs that expire.
+/// Signs of too little memory: pages this process waited for the disk for, and
+/// pages the whole machine swapped in and out. 0 where they cannot be read.
+#[derive(Clone, Copy)]
+struct Pressure {
+    majflt: u64,
+    pswpin: u64,
+    pswpout: u64,
+}
+
+impl Pressure {
+    fn now() -> Pressure {
+        let stat = fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        // The 12th field. The 2nd is the name, which may hold spaces.
+        let majflt = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(9))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        let vmstat = fs::read_to_string("/proc/vmstat").unwrap_or_default();
+        let pages = |name: &str| {
+            vmstat
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        Pressure {
+            majflt,
+            pswpin: pages("pswpin "),
+            pswpout: pages("pswpout "),
+        }
+    }
+
+    fn since(self, before: Pressure) -> Pressure {
+        Pressure {
+            majflt: self.majflt.saturating_sub(before.majflt),
+            pswpin: self.pswpin.saturating_sub(before.pswpin),
+            pswpout: self.pswpout.saturating_sub(before.pswpout),
+        }
+    }
+}
+
+/// Prints a `SAMPLE` line four times a second, until `sampling` is false.
+fn sample(db: &Engine<App>, begin: Instant, sampling: &AtomicBool) {
+    while sampling.load(Ordering::Relaxed) {
+        let s = db.stats();
+        println!(
+            "SAMPLE t_ms={} changes={} rotations={} snapshots={} full_snapshots={} stalls={} stalled_ms={} rss_mb={}",
+            begin.elapsed().as_millis(),
+            s.changes,
+            s.rotations,
+            s.snapshots,
+            s.full_snapshots,
+            s.stalls,
+            s.stalled_ms,
+            status_mb("VmRSS:"),
+        );
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Stops the sampler, even if a load panics.
+struct StopSampling<'a>(&'a AtomicBool);
+
+impl Drop for StopSampling<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// One load of `spread`, and the database before and after it.
+struct Measured {
+    contention: u64,
+    outstanding: u64,
+    load: Load,
+    before: Stats,
+    after: Stats,
+    pressure: Pressure,
+}
+
+/// `MAX_PENDING_LOGS`: a number, `none`, or unset for the default.
+fn max_pending_logs(default: Option<u64>) -> Option<u64> {
+    match std::env::var("MAX_PENDING_LOGS").ok().as_deref() {
+        None | Some("") => default,
+        Some("none") => None,
+        Some(n) => Some(n.parse().expect("MAX_PENDING_LOGS is a number or none")),
+    }
+}
+
 /// The numbers in an environment variable, split on spaces or commas.
 fn numbers(name: &str, default: &str) -> Vec<u64> {
     let value = std::env::var(name).unwrap_or_else(|_| default.to_string());
@@ -533,6 +634,7 @@ fn numbers(name: &str, default: &str) -> Vec<u64> {
     numbers
 }
 
+/// Experiment E: writes spread across many accounts, with request IDs that expire.
 fn spread(dir: &Path, accounts: u64, seconds: u64, workload: Workload) {
     let levels = numbers("OUTSTANDING", "1 16 256 1000 10000");
     let contentions = numbers("CONTENTION", "0");
@@ -550,6 +652,8 @@ fn spread(dir: &Path, accounts: u64, seconds: u64, workload: Workload) {
     );
     let mut options = Options::default();
     options.limits.retry_window_ms = Some(600_000);
+    options.max_pending_logs = max_pending_logs(options.max_pending_logs);
+    let sampled = std::env::var("SAMPLE").is_ok_and(|v| v == "1");
     let db = fresh(dir, options);
     let (to, from) = completions();
     let filling = Instant::now();
@@ -582,27 +686,49 @@ fn spread(dir: &Path, accounts: u64, seconds: u64, workload: Workload) {
         random
     };
     let mut confirmed = 0;
-    let mut loads: Vec<(u64, u64, Load, dimedb::engine::Stats)> = Vec::new();
-    for &contention in &contentions {
-        for &outstanding in &levels {
-            let load = measure(&db, outstanding as usize, seconds, workload, || {
-                made += 1;
-                if workload.is_transfer() && draw() % 100 < contention {
-                    return (timed_id(made), 0, 1);
-                }
-                let source = draw() % accounts;
-                let destination = if workload.is_transfer() {
-                    let other = draw() % (accounts - 1);
-                    other + u64::from(other >= source)
-                } else {
-                    0
-                };
-                (timed_id(made), source, destination)
-            });
-            confirmed += load.confirmed;
-            loads.push((contention, outstanding, load, db.stats()));
+    let mut loads = Vec::new();
+    let sampling = AtomicBool::new(sampled);
+    let begin = Instant::now();
+    thread::scope(|scope| {
+        let _stop = StopSampling(&sampling);
+        if sampled {
+            scope.spawn(|| sample(&db, begin, &sampling));
         }
-    }
+        for &contention in &contentions {
+            for &outstanding in &levels {
+                if sampled {
+                    println!(
+                        "LOAD t_ms={} contention={contention} outstanding={outstanding}",
+                        begin.elapsed().as_millis()
+                    );
+                }
+                let (before, pressure) = (db.stats(), Pressure::now());
+                let load = measure(&db, outstanding as usize, seconds, workload, || {
+                    made += 1;
+                    if workload.is_transfer() && draw() % 100 < contention {
+                        return (timed_id(made), 0, 1);
+                    }
+                    let source = draw() % accounts;
+                    let destination = if workload.is_transfer() {
+                        let other = draw() % (accounts - 1);
+                        other + u64::from(other >= source)
+                    } else {
+                        0
+                    };
+                    (timed_id(made), source, destination)
+                });
+                confirmed += load.confirmed;
+                loads.push(Measured {
+                    contention,
+                    outstanding,
+                    load,
+                    before,
+                    after: db.stats(),
+                    pressure: Pressure::now().since(pressure),
+                });
+            }
+        }
+    });
     let initial = u128::from(accounts) * u128::from(START);
     let moved = u128::from(confirmed);
     let verify = |db: &Engine<App>| {
@@ -640,9 +766,17 @@ fn spread(dir: &Path, accounts: u64, seconds: u64, workload: Workload) {
     verify(&db);
     drop(db);
     fs::remove_dir_all(dir).unwrap();
-    for (contention, outstanding, load, stats) in loads {
+    for measured in loads {
+        let Measured {
+            contention,
+            outstanding,
+            load,
+            before,
+            after: stats,
+            pressure,
+        } = measured;
         println!(
-            "RESULT system=dimedb scenario=spread{} accounts={accounts} contention={contention} mode=group outstanding={outstanding} {}={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} peak_rss_mb={rss} snapshot_ms={} snapshot_mb={} snapshots={} full_snapshots={} full_snapshot_ms={} snapshots_total_mb={snapshots_mb} verified=yes",
+            "RESULT system=dimedb scenario=spread{} accounts={accounts} contention={contention} mode=group outstanding={outstanding} {}={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} peak_rss_mb={rss} snapshot_ms={} snapshot_mb={} snapshots={} full_snapshots={} full_snapshot_ms={} snapshots_total_mb={snapshots_mb} rotations={} whole_in_load={} stalls={} stalled_ms={} majflt={} pswpin={} pswpout={} verified=yes",
             workload.suffix(),
             workload.rate("ops_s"),
             load.per_second,
@@ -654,6 +788,13 @@ fn spread(dir: &Path, accounts: u64, seconds: u64, workload: Workload) {
             stats.snapshots,
             stats.full_snapshots,
             stats.full_snapshot_ms,
+            stats.rotations - before.rotations,
+            stats.full_snapshots - before.full_snapshots,
+            stats.stalls - before.stalls,
+            stats.stalled_ms - before.stalled_ms,
+            pressure.majflt,
+            pressure.pswpin,
+            pressure.pswpout,
         );
     }
 }
