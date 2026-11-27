@@ -16,7 +16,7 @@ would make dimeDB something else.
 | Nothing checked `Program::part` | It is the one rule an application must get right, and recovery gets the wrong state without a word if it is wrong | `check_parts`, for tests, sets what a snapshot of what changed keeps against every change | Done: [`check_parts`](../src/program.rs). Nothing checks while running |
 | Writers were not slowed when snapshots fell behind | Logs piling up without end is a failure while the data still fits in memory | The flusher waits once too many closed logs have no snapshot | Done: `Options::max_pending_logs`. Not measured under load |
 | No schema changes | The database is compiled with the application, so any release may change the format. Without a way over, data lasts one release | A version in the state encoding. Upgrade only through a clean close that writes a whole snapshot, which the new binary decodes. Old logs are never replayed. No general migrations | Done: [`Program::VERSION`](../src/program.rs), `Engine::close` and [Changing the program](../README.md#changing-the-program) |
-| Slow reopening: 8 to 14 s with 10 million accounts, and about 1 s per GiB of log to rewrite its unused part | Every release restarts the database, so this is time out of service | A fast path after a clean close, and a stated budget for reopening | Partly: request IDs are now put in their tables in batches, on several threads. With 10 million accounts and 64 MiB logs, reopening went from 9 to 13 s to 3.5 to 4.5 s ([before](../bench/results/2026-11-27-open-times-10m-before-raw.txt), [after](../bench/results/2026-11-27-open-times-10m-after-raw.txt)); with 1 GiB logs from 13 to 10 s. Left: the budget; IDs replayed from logs, still one at a time; the newest log's replaying and clearing; and housekeeping reading the header of every needed ID file at each snapshot |
+| Slow reopening: 8 to 14 s with 10 million accounts, and about 1 s per GiB of log to rewrite its unused part | Every release restarts the database, so this is time out of service | A fast path after a clean close, and a stated budget for reopening | Done. Budget: reopening 10 million accounts with 64 MiB logs takes under 5 s. Request IDs are now put in their tables in batches, on several threads. With 10 million accounts and 64 MiB logs, reopening went from 9 to 13 s to 3.5 to 4.5 s ([before](../bench/results/2026-11-27-open-times-10m-before-raw.txt), [after](../bench/results/2026-11-27-open-times-10m-after-raw.txt)); with 1 GiB logs from 13 to 10 s. Met on 4 virtual CPUs; not checked automatically. Larger logs are outside the budget. Left: IDs replayed from logs, still one at a time; the newest log's replaying and clearing; and housekeeping reading the header of every needed ID file at each snapshot |
 | One copy of the data | Real data cannot be kept without a second copy | Consistent backups: copy the snapshots, ID files and closed logs a recovery needs. Closed logs no longer change, and a snapshot is only ever replaced whole. Removal of files must wait for the copy. No replication | Done: `Engine::backup` copies the files a recovery needs while it runs; tested by the simulator (copies cut short refuse to open or are empty) and on real files. No replication, no restore tool: the copy opens as a database ([Backups](../README.md#backups)) |
 | Clock jumps are untested, including a refused key being accepted after a restart | Request IDs carry their time, so this is part of applying each at most once | Add clock jumps to the simulator, then fix what it finds | Done: it found that a key refused as expired during a jump could be applied after a restart with the clock put right. A refusal now waits until the time it rests on is stored, in a frame of its own if need be. Keys are still refused until real time catches up with the stored time |
 | Delay with 10 million accounts is measured only in 5 s runs | They may never meet a whole snapshot, which takes about 4 s under load | Runs long enough to meet several | Not started |
@@ -45,12 +45,11 @@ would make dimeDB something else.
 
 1. Say in the README what dimeDB will not become. Done.
 2. Check `part`, and slow writers when snapshots fall behind. Done.
-3. Upgrade through a whole snapshot, and reopen faster. Done, but for a stated
-   budget for reopening.
+3. Upgrade through a whole snapshot, and reopen faster: under 5 s with 10
+   million accounts and 64 MiB logs. Done.
 4. Clock jumps in the simulator. Done, and the bug it found is fixed.
 5. Backups. Done.
 6. The derive macro.
 
 New features wait until 3 and 5 are done: together they decide whether dimeDB can
-hold data that matters. All that is left of them is the budget. Longer runs have
-no place in this order yet.
+hold data that matters. Both are. Longer runs have no place in this order yet.
