@@ -9,6 +9,7 @@ a prototype of that database as a library.
 | Folder | What it holds |
 |---|---|
 | [`src/`](src/lib.rs) | The database: the `dimedb` library |
+| [`derive/`](derive/src/lib.rs) | `#[derive(Encode, Decode)]`, which `dimedb` re-exports |
 | [`http/`](http/src/lib.rs) | An HTTP server for the example application, for demos and benchmarks |
 | [`examples/axum/`](examples/axum/src/main.rs) | The database inside an ordinary web application |
 | [`bench/`](bench) | Benchmarks; `bench/rivals/` does the same work on other databases |
@@ -47,9 +48,33 @@ The constraints are the point. dimeDB will not get:
 
 An application implements [`Program`](src/program.rs): `check` judges a command
 and says what to change, `apply` makes the change.
-[`src/app.rs`](src/app.rs) is a hand-written example (seats that can be held and
-sold, balances that cannot be overspent, fees that take a share of a balance),
-standing in for what a compiler would generate.
+[`src/app.rs`](src/app.rs) is an example (seats that can be held and sold,
+balances that cannot be overspent, fees that take a share of a balance).
+
+How its state, commands, changes and replies are stored is derived, not
+written by hand ([`src/wire.rs`](src/wire.rs)):
+
+```rust
+#[derive(Encode, Decode)]
+pub enum Change {
+    #[dimedb(tag = 1)]
+    AddSeats { count: u64 },
+    #[dimedb(tag = 2)]
+    Release { seat: u64 },
+    // ...
+}
+```
+
+A struct is stored as its fields, in the order declared. An enum is stored as
+its variant's tag, one byte, then that variant's fields. Every variant must name
+its tag, so moving variants around changes nothing. Reordering, adding, removing
+or retyping fields, or changing a tag, does change the format: raise
+`Program::VERSION` when it does ([Changing the program](#changing-the-program)).
+Numbers, `bool`, `String`, `Option`, `Box`, `Vec`, `BTreeMap`, `BTreeSet` and
+small tuples are supported. A type can implement `Encode` and `Decode` by hand
+instead, as the example's `State` does. Nothing checks that the format stayed the
+same: a test that pins the bytes, as
+[`tests/file.rs`](tests/file.rs) does for the example, is the way to find out.
 
 ```
 request → checked against the newest copy → applied to it → batch
@@ -359,8 +384,8 @@ The constraints:
   there has to be a copy made before.
 - With a lookup window, ID files written by the old version stay for that long,
   so `upgrade_reply` has to read every version whose files may remain.
-- Keep `encode_command` the same. Otherwise a retry of a request made before the
-  upgrade is refused as a reuse of its ID. It is not applied twice.
+- Keep the encoding of commands the same. Otherwise a retry of a request made
+  before the upgrade is refused as a reuse of its ID. It is not applied twice.
 - The first snapshot after an upgrade is whole, and is made straight away.
 
 The HTTP server and the axum example do not call `close` yet.
@@ -460,5 +485,4 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
 - Reads and publishing share one lock, so a slow read delays replies.
 - A full batch makes whoever submits wait for the disk, or for a snapshot. In
   the HTTP server that holds up reads too.
-- No authentication, TLS, HTTP/2, compiler, stored responses, replication or
-  SQL.
+- No authentication, TLS, HTTP/2, stored responses, replication or SQL.

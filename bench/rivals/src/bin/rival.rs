@@ -26,9 +26,9 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dimedb::app::{App, Command, PER_MILLION, Reply, fee};
-use dimedb::wire::hash128;
-use dimedb::{Outcome, Program};
+use dimedb::Outcome;
+use dimedb::app::{Command, PER_MILLION, Reply, fee};
+use dimedb::wire::{Encode, hash128};
 use dimedb_http::api::{Call, account, health, route, written};
 use dimedb_http::http::{Config, Later, Mailbox, Request, Response, Server, Service};
 use redis::aio::MultiplexedConnection;
@@ -149,7 +149,7 @@ impl Service for Rival {
 
 fn hash(command: &Command) -> Uuid {
     let mut bytes = Vec::new();
-    App::encode_command(command, &mut bytes);
+    command.encode(&mut bytes);
     Uuid::from_u128(hash128(&bytes))
 }
 

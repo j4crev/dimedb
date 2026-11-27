@@ -1,10 +1,11 @@
-//! The application: the part a compiler would generate later.
+//! The application: its rules, and the types they work on. The types' encodings
+//! are usually derived ([`crate::wire`]).
 
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 
-use crate::wire::Reader;
+use crate::wire::{Decode, Encode, Reader};
 
 /// What `check` decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,15 +17,22 @@ pub enum Verdict<C, R> {
 }
 
 pub trait Program: 'static {
-    type State: Default + Clone + Eq + Debug + Send + Sync + 'static;
-    type Command: Send + 'static;
-    /// A result to store, not an instruction to re-run.
-    type Change: Clone + Debug + Send + 'static;
-    type Reply: Clone + Eq + Debug + Send + 'static;
+    /// Encoded whole in a snapshot.
+    type State: Default + Clone + Eq + Debug + Send + Sync + Encode + Decode + 'static;
+    /// Encoded only to be hashed, to recognise a retried command. Keep its
+    /// encoding the same across versions: a retry of a request made before an
+    /// upgrade would otherwise be refused as a reuse of its ID (never applied
+    /// twice).
+    type Command: Send + Encode + 'static;
+    /// A result to store, not an instruction to re-run. Each must encode to at
+    /// least one byte, as an enum's tag does.
+    type Change: Clone + Debug + Send + Encode + Decode + 'static;
+    /// Stored with its request ID, to answer a retry.
+    type Reply: Clone + Eq + Debug + Send + Encode + Decode + 'static;
     /// Names a part of the state that a change can replace.
     type Part: Eq + Hash + Clone + Send + 'static;
 
-    /// The version of the encodings below. Raise it whenever the encoding of
+    /// The version of the types' encodings. Raise it whenever the encoding of
     /// the state, the changes or the replies changes: every file records the
     /// version that wrote it. A database written by a later version does not
     /// open. One written by an earlier version opens only if it was closed
@@ -51,22 +59,8 @@ pub trait Program: 'static {
     /// kept. Test it with [`check_parts`].
     fn part(change: &Self::Change) -> Option<Self::Part>;
 
-    /// A stable encoding, hashed to recognise a retried command. Keep it the
-    /// same across versions: a retry of a request made before an upgrade would
-    /// otherwise be refused as a reuse of its ID (never applied twice).
-    fn encode_command(command: &Self::Command, out: &mut Vec<u8>);
-    /// Every encoded change must be at least one byte long.
-    fn encode_change(change: &Self::Change, out: &mut Vec<u8>);
-    fn decode_change(input: &mut Reader<'_>) -> Option<Self::Change>;
-    fn encode_reply(reply: &Self::Reply, out: &mut Vec<u8>);
-    fn decode_reply(input: &mut Reader<'_>) -> Option<Self::Reply>;
-    /// The whole state, as kept in a snapshot.
-    fn encode_state(state: &Self::State, out: &mut Vec<u8>);
-    /// Must not panic, or allocate from a count it has not seen the bytes for.
-    fn decode_state(input: &mut Reader<'_>) -> Option<Self::State>;
-
     /// A whole state as the earlier version `from` encoded it. `None`, the
-    /// default, refuses to open. The rules of [`Program::decode_state`] apply.
+    /// default, refuses to open. The rules of [`Decode`] apply.
     ///
     /// Only whole states and stored replies are read from an earlier version.
     /// Its changes never are.
@@ -78,7 +72,7 @@ pub trait Program: 'static {
     /// A reply as the earlier version `from` encoded it, kept with its request
     /// ID. `None`, the default, refuses to open, or fails the lookup that
     /// meets it. With a lookup window, replies of every earlier version stay
-    /// on disk for that long. The rules of [`Program::decode_state`] apply.
+    /// on disk for that long. The rules of [`Decode`] apply.
     fn upgrade_reply(from: u32, input: &mut Reader<'_>) -> Option<Self::Reply> {
         let _ = (from, input);
         None

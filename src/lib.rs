@@ -1,7 +1,8 @@
 //! dimeDB: a small database that is compiled together with its application.
 //!
 //! The application implements [`Program`]: `check` judges a command and says
-//! what to change, `apply` makes the change. One writer judges commands in
+//! what to change, `apply` makes the change. Its types' encodings are derived
+//! with [`Encode`] and [`Decode`] (see [`wire`]). One writer judges commands in
 //! order, changes are appended to a log, and readers see a second copy of the
 //! state that only ever holds changes already flushed.
 //!
@@ -26,10 +27,14 @@
 //! - [`Outcome::DiskFull`], only with [`Options::disk_limit`]: nothing changed.
 //! - Anything a reader saw survives a crash.
 //!
-//! There is one copy of the data. See the README for what that leaves open.
+//! [`Engine::backup`] copies the data while it runs. See the README for what
+//! that leaves open.
 //!
 //! This crate is the database alone. An HTTP server for the example
 //! application, used by the benchmarks, is in the `dimedb-http` crate.
+
+// So that the derives, which name `::dimedb`, work in this crate too.
+extern crate self as dimedb;
 
 pub mod app;
 pub mod core;
@@ -47,3 +52,6 @@ pub use crate::engine::{
 };
 pub use crate::program::{PartMismatch, Program, Verdict, check_parts};
 pub use crate::store::{Copied, OpenTimes, SnapshotPolicy};
+pub use crate::wire::{Decode, Encode};
+/// The derives, in the macro namespace beside the traits of the same names.
+pub use dimedb_derive::{Decode, Encode};

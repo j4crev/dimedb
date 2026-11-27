@@ -233,6 +233,7 @@ name = "dimedb"
 version = "0.1.0"
 dependencies = [
  "crc32c",
+ "dimedb-derive",
  "tokio",
 ]
 
@@ -247,6 +248,15 @@ dependencies = [
  "tokio",
  "tower",
  "uuid",
+]
+
+[[package]]
+name = "dimedb-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]

@@ -31,9 +31,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use dimedb::Program;
-use dimedb::app::{App, Command, SEATS_PER_BUYER};
-use dimedb::wire::hash128;
+use dimedb::app::{Command, SEATS_PER_BUYER};
+use dimedb::wire::{Encode, hash128};
 use rusqlite::{Connection, OptionalExtension, params};
 
 const START: i64 = 1_000_000_000_000;
@@ -155,7 +154,7 @@ fn run_cached(db: &Connection, sql: &str) -> rusqlite::Result<()> {
 fn apply(db: &Connection, request_id: u128, command: &Command) -> rusqlite::Result<bool> {
     let id = request_id.to_be_bytes();
     let mut encoded = Vec::new();
-    App::encode_command(command, &mut encoded);
+    command.encode(&mut encoded);
     let hash = hash128(&encoded).to_be_bytes();
     let seen: Option<[u8; 16]> = db
         .prepare_cached("select hash from request where id = ?1")?

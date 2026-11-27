@@ -1,5 +1,57 @@
 //! A tiny little-endian encoder and decoder. Decoding never panics and never
 //! allocates from a length it read.
+//!
+//! A program's state, commands, changes and replies implement [`Encode`] and
+//! [`Decode`], usually by deriving them:
+//!
+//! ```
+//! use dimedb::{Decode, Encode};
+//!
+//! #[derive(Debug, PartialEq, Encode, Decode)]
+//! enum Change {
+//!     #[dimedb(tag = 1)]
+//!     Deposit { account: u64, amount: u64 },
+//!     #[dimedb(tag = 2)]
+//!     Close(u64),
+//! }
+//!
+//! let change = Change::Deposit { account: 7, amount: 30 };
+//! let mut bytes = Vec::new();
+//! change.encode(&mut bytes);
+//! // The tag, then the fields in the order declared.
+//! assert_eq!(bytes.len(), 1 + 8 + 8);
+//! let read = Change::decode(&mut dimedb::wire::Reader::new(&bytes));
+//! assert_eq!(read, Some(change));
+//! ```
+//!
+//! A struct is its fields, in the order declared. An enum is its variant's tag,
+//! one byte, then that variant's fields. Every variant must name its tag:
+//!
+//! ```compile_fail
+//! #[derive(dimedb::Encode)]
+//! enum Change {
+//!     Close(u64),
+//! }
+//! ```
+//!
+//! and no two the same one:
+//!
+//! ```compile_fail
+//! #[derive(dimedb::Encode)]
+//! enum Change {
+//!     #[dimedb(tag = 1)]
+//!     Open(u64),
+//!     #[dimedb(tag = 1)]
+//!     Close(u64),
+//! }
+//! ```
+//!
+//! Reordering, adding, removing or retyping fields, or changing a tag, changes
+//! the format. If the type is stored, raise [`crate::Program::VERSION`] when
+//! that happens. A type can also implement the traits by hand, as the example
+//! application's `State` does.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn put_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
@@ -50,7 +102,225 @@ impl<'a> Reader<'a> {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Bytes left to read.
+    pub fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The next `n` bytes, if there are that many.
+    pub fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, tail) = self.0.split_at_checked(n)?;
+        self.0 = tail;
+        Some(head)
+    }
 }
+
+/// A value as dimeDB stores it. Usually derived: see the [module](self).
+pub trait Encode {
+    fn encode(&self, out: &mut Vec<u8>);
+}
+
+/// A value read back. `None` if the bytes do not hold one.
+///
+/// Must not panic, or allocate from a count it has not seen the bytes for: the
+/// bytes may be damaged.
+pub trait Decode: Sized {
+    fn decode(input: &mut Reader<'_>) -> Option<Self>;
+}
+
+macro_rules! numbers {
+    ($($t:ty),*) => {$(
+        impl Encode for $t {
+            fn encode(&self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_le_bytes());
+            }
+        }
+
+        impl Decode for $t {
+            fn decode(input: &mut Reader<'_>) -> Option<Self> {
+                input.array().map(<$t>::from_le_bytes)
+            }
+        }
+    )*};
+}
+
+numbers!(u8, u16, u32, u64, u128, i8, i16, i32, i64, i128);
+
+impl Encode for bool {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.push(u8::from(*self));
+    }
+}
+
+impl Decode for bool {
+    fn decode(input: &mut Reader<'_>) -> Option<Self> {
+        match input.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+impl<T: Encode> Encode for Option<T> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            None => out.push(0),
+            Some(value) => {
+                out.push(1);
+                value.encode(out);
+            }
+        }
+    }
+}
+
+impl<T: Decode> Decode for Option<T> {
+    fn decode(input: &mut Reader<'_>) -> Option<Self> {
+        match input.u8()? {
+            0 => Some(None),
+            1 => Some(Some(T::decode(input)?)),
+            _ => None,
+        }
+    }
+}
+
+impl<T: Encode + ?Sized> Encode for &T {
+    fn encode(&self, out: &mut Vec<u8>) {
+        (**self).encode(out);
+    }
+}
+
+impl<T: Encode + ?Sized> Encode for Box<T> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        (**self).encode(out);
+    }
+}
+
+impl<T: Decode> Decode for Box<T> {
+    fn decode(input: &mut Reader<'_>) -> Option<Self> {
+        T::decode(input).map(Box::new)
+    }
+}
+
+/// How many items a collection holds, if the bytes left could hold that many.
+/// Every item takes at least one byte, so no more can be there.
+fn count(input: &mut Reader<'_>) -> Option<usize> {
+    let count = usize::try_from(input.u64()?).ok()?;
+    (count <= input.remaining()).then_some(count)
+}
+
+impl Encode for str {
+    fn encode(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).encode(out);
+        out.extend_from_slice(self.as_bytes());
+    }
+}
+
+impl Encode for String {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.as_str().encode(out);
+    }
+}
+
+impl Decode for String {
+    fn decode(input: &mut Reader<'_>) -> Option<Self> {
+        let len = count(input)?;
+        let bytes = input.take(len)?;
+        String::from_utf8(bytes.to_vec()).ok()
+    }
+}
+
+/// A count, then the items: each must encode to at least one byte.
+impl<T: Encode> Encode for [T] {
+    fn encode(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).encode(out);
+        for item in self {
+            item.encode(out);
+        }
+    }
+}
+
+impl<T: Encode> Encode for Vec<T> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.as_slice().encode(out);
+    }
+}
+
+impl<T: Decode> Decode for Vec<T> {
+    fn decode(input: &mut Reader<'_>) -> Option<Self> {
+        let count = count(input)?;
+        let mut items = Vec::new();
+        for _ in 0..count {
+            items.push(T::decode(input)?);
+        }
+        Some(items)
+    }
+}
+
+/// A count, then the keys and values in order. Decoding refuses a key that
+/// comes twice: encoding never writes one.
+impl<K: Encode, V: Encode> Encode for BTreeMap<K, V> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).encode(out);
+        for (key, value) in self {
+            key.encode(out);
+            value.encode(out);
+        }
+    }
+}
+
+impl<K: Decode + Ord, V: Decode> Decode for BTreeMap<K, V> {
+    fn decode(input: &mut Reader<'_>) -> Option<Self> {
+        let mut map = BTreeMap::new();
+        for _ in 0..count(input)? {
+            let key = K::decode(input)?;
+            if map.insert(key, V::decode(input)?).is_some() {
+                return None;
+            }
+        }
+        Some(map)
+    }
+}
+
+impl<T: Encode> Encode for BTreeSet<T> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).encode(out);
+        for item in self {
+            item.encode(out);
+        }
+    }
+}
+
+impl<T: Decode + Ord> Decode for BTreeSet<T> {
+    fn decode(input: &mut Reader<'_>) -> Option<Self> {
+        let mut set = BTreeSet::new();
+        for _ in 0..count(input)? {
+            if !set.insert(T::decode(input)?) {
+                return None;
+            }
+        }
+        Some(set)
+    }
+}
+
+macro_rules! tuples {
+    ($(($($t:ident $i:tt),*)),*) => {$(
+        impl<$($t: Encode),*> Encode for ($($t,)*) {
+            fn encode(&self, out: &mut Vec<u8>) {
+                $(self.$i.encode(out);)*
+            }
+        }
+
+        impl<$($t: Decode),*> Decode for ($($t,)*) {
+            fn decode(input: &mut Reader<'_>) -> Option<Self> {
+                Some(($($t::decode(input)?,)*))
+            }
+        }
+    )*};
+}
+
+tuples!((A 0, B 1), (A 0, B 1, C 2), (A 0, B 1, C 2, D 3));
 
 /// FNV-1a, 128 bits. Used to tell whether a retried request ID carries the same
 /// command. It is stable across builds; it is not resistant to a client who

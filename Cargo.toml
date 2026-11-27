@@ -1,5 +1,5 @@
 [workspace]
-members = ["http", "bench/rivals", "examples/axum"]
+members = ["derive", "http", "bench/rivals", "examples/axum"]
 
 [package]
 name = "dimedb"
@@ -8,6 +8,7 @@ edition = "2024"
 
 [dependencies]
 crc32c = "0.6.9"
+dimedb-derive = { path = "derive" }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }

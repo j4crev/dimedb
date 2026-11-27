@@ -42,7 +42,7 @@ use std::io;
 use crate::core::Faults;
 use crate::disk::Disk;
 use crate::program::Program;
-use crate::wire::{Reader, put_u32, put_u64, put_u128};
+use crate::wire::{Decode, Encode, Reader, put_u32, put_u64, put_u128};
 
 /// Frames start on this boundary, so appending never rewrites a block that
 /// holds data already on disk.
@@ -171,9 +171,9 @@ pub fn encode_entry<P: Program>(entry: &Entry<P>, out: &mut Vec<u8>) {
     put_u128(out, entry.command_hash);
     put_u32(out, entry.changes.len() as u32);
     for change in &entry.changes {
-        P::encode_change(change, out);
+        change.encode(out);
     }
-    P::encode_reply(&entry.reply, out);
+    entry.reply.encode(out);
 }
 
 pub fn decode_entry<P: Program>(input: &mut Reader<'_>) -> Option<Entry<P>> {
@@ -184,9 +184,9 @@ pub fn decode_entry<P: Program>(input: &mut Reader<'_>) -> Option<Entry<P>> {
     let count = input.u32()?;
     let mut changes = Vec::new();
     for _ in 0..count {
-        changes.push(P::decode_change(input)?);
+        changes.push(P::Change::decode(input)?);
     }
-    let reply = P::decode_reply(input)?;
+    let reply = P::Reply::decode(input)?;
     Some(Entry {
         seq,
         now_ms,

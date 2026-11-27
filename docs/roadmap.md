@@ -20,7 +20,7 @@ would make dimeDB something else.
 | One copy of the data | Real data cannot be kept without a second copy | Consistent backups: copy the snapshots, ID files and closed logs a recovery needs. Closed logs no longer change, and a snapshot is only ever replaced whole. Removal of files must wait for the copy. No replication | Done: `Engine::backup` copies the files a recovery needs while it runs; tested by the simulator (copies cut short refuse to open or are empty) and on real files. No replication, no restore tool: the copy opens as a database ([Backups](../README.md#backups)) |
 | Clock jumps are untested, including a refused key being accepted after a restart | Request IDs carry their time, so this is part of applying each at most once | Add clock jumps to the simulator, then fix what it finds | Done: it found that a key refused as expired during a jump could be applied after a restart with the clock put right. A refusal now waits until the time it rests on is stored, in a frame of its own if need be. Keys are still refused until real time catches up with the stored time |
 | Delay with 10 million accounts is measured only in 5 s runs | They may never meet a whole snapshot, which takes about 4 s under load | Runs long enough to meet several | Not started |
-| Encoders are written by hand | "Compiled with the application" should not mean writing seven encoders and decoders | The language is Rust: a derive macro for the encoders, and for a starting `part`. No query language or compiler | Not started |
+| Encoders are written by hand | "Compiled with the application" should not mean writing seven encoders and decoders | The language is Rust: a derive macro for the encoders, and for a starting `part`. No query language or compiler | Done for the encoders: `#[derive(Encode, Decode)]`, in the `dimedb-derive` crate, with a tag required on every enum variant. The example's bytes did not change. `part` is still written by hand, and tested with `check_parts` |
 
 ## Will not become
 
@@ -49,7 +49,7 @@ would make dimeDB something else.
    million accounts and 64 MiB logs. Done.
 4. Clock jumps in the simulator. Done, and the bug it found is fixed.
 5. Backups. Done.
-6. The derive macro.
+6. The derive macro. Done.
 
 New features wait until 3 and 5 are done: together they decide whether dimeDB can
 hold data that matters. Both are. Longer runs have no place in this order yet.

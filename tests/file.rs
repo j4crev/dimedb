@@ -17,10 +17,10 @@ use dimedb::core::{self, Faults, Limits, Opened};
 use dimedb::disk::{Dir, FileDir, FileDisk};
 use dimedb::log::{self, BLOCK, OpenError};
 use dimedb::store::{self, Times};
-use dimedb::wire::{Reader, put_u64};
+use dimedb::wire::{Reader, put_u8, put_u64};
 use dimedb::{
-    BackupError, Engine, Lookup, Options, Outcome, PartMismatch, Program, SnapshotPolicy, Stopped,
-    Verdict, check_parts, completions,
+    BackupError, Decode, Encode, Engine, Lookup, Options, Outcome, PartMismatch, Program,
+    SnapshotPolicy, Stopped, Verdict, check_parts, completions,
 };
 
 fn dir(name: &str) -> PathBuf {
@@ -831,9 +831,10 @@ fn decoding_noise_never_panics() {
             })
             .collect();
         let _ = log::decode_entry::<App>(&mut Reader::new(&bytes));
-        let _ = App::decode_change(&mut Reader::new(&bytes));
-        let _ = App::decode_reply(&mut Reader::new(&bytes));
-        let _ = App::decode_state(&mut Reader::new(&bytes));
+        let _ = Change::decode(&mut Reader::new(&bytes));
+        let _ = Reply::decode(&mut Reader::new(&bytes));
+        let _ = State::decode(&mut Reader::new(&bytes));
+        let _ = Command::decode(&mut Reader::new(&bytes));
     }
     // A whole log of noise behind a good header, or in place of one, and
     // sometimes a snapshot of noise too.
@@ -1014,7 +1015,7 @@ fn app_parts_replace_each_other() {
 /// Adds up, but says that each addition replaces the one before.
 struct Counter;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Encode, Decode)]
 struct Add(u64);
 
 impl Program for Counter {
@@ -1037,34 +1038,195 @@ impl Program for Counter {
     fn part(_: &Add) -> Option<()> {
         Some(())
     }
+}
 
-    fn encode_command(command: &Add, out: &mut Vec<u8>) {
-        put_u64(out, command.0);
+fn encoded(value: &impl Encode) -> Vec<u8> {
+    let mut out = Vec::new();
+    value.encode(&mut out);
+    out
+}
+
+/// A tag, then numbers: the format the example application wrote by hand
+/// before its encodings were derived.
+fn tagged(tag: u8, fields: &[u64]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_u8(&mut out, tag);
+    for &field in fields {
+        put_u64(&mut out, field);
+    }
+    out
+}
+
+/// The derived encodings are the ones written by hand before, byte for byte, so
+/// the program's version did not change.
+#[test]
+fn derived_encodings_keep_the_format() {
+    let commands = [
+        (Command::CreateSeats { count: 3 }, tagged(1, &[3])),
+        (CREATE, tagged(2, &[1, 1_000_000])),
+        (
+            Command::Reserve {
+                seat: 4,
+                buyer: 5,
+                hold_ms: 6,
+            },
+            tagged(3, &[4, 5, 6]),
+        ),
+        (Command::Confirm { seat: 1, buyer: 2 }, tagged(4, &[1, 2])),
+        (Command::Cancel { seat: 1, buyer: 2 }, tagged(5, &[1, 2])),
+        (DEBIT, tagged(6, &[1, 1])),
+        (
+            Command::Credit {
+                account: 7,
+                amount: 8,
+            },
+            tagged(7, &[7, 8]),
+        ),
+        (
+            Command::Fee {
+                account: 7,
+                per_million: 9,
+            },
+            tagged(8, &[7, 9]),
+        ),
+    ];
+    for (command, bytes) in commands {
+        assert_eq!(encoded(&command), bytes, "{command:?}");
+    }
+    let now = dimedb::app::Account {
+        balance: 3,
+        credited: 5,
+        debited: 2,
+    };
+    let changes = [
+        (Change::AddSeats { count: 3 }, tagged(1, &[3])),
+        (Change::Release { seat: 4 }, tagged(2, &[4])),
+        (
+            Change::Hold {
+                seat: 4,
+                buyer: 5,
+                until_ms: 6,
+            },
+            tagged(3, &[4, 5, 6]),
+        ),
+        (Change::Sell { seat: 4, buyer: 5 }, tagged(4, &[4, 5])),
+        (
+            Change::Account { account: 7, now },
+            tagged(5, &[7, 3, 5, 2]),
+        ),
+    ];
+    for (change, bytes) in changes {
+        assert_eq!(encoded(&change), bytes, "{change:?}");
+        assert_eq!(Change::decode(&mut Reader::new(&bytes)), Some(change));
+    }
+    let replies = [
+        (Reply::Ok, tagged(1, &[])),
+        (Reply::Held { until_ms: 6 }, tagged(2, &[6])),
+        (Reply::Balance(3), tagged(3, &[3])),
+        (Reply::NoSuchSeat, tagged(4, &[])),
+        (Reply::Taken, tagged(5, &[])),
+        (Reply::TooManySeats, tagged(6, &[])),
+        (Reply::NotHolder, tagged(7, &[])),
+        (Reply::NoSuchAccount, tagged(8, &[])),
+        (Reply::Insufficient { balance: 3 }, tagged(9, &[3])),
+        (Reply::Exists, tagged(10, &[])),
+        (Reply::Invalid, tagged(11, &[])),
+    ];
+    for (reply, bytes) in replies {
+        assert_eq!(encoded(&reply), bytes, "{reply:?}");
+        assert_eq!(Reply::decode(&mut Reader::new(&bytes)), Some(reply));
     }
 
-    fn encode_change(change: &Add, out: &mut Vec<u8>) {
-        put_u64(out, change.0);
+    let mut state = State::default();
+    for change in [
+        Change::AddSeats { count: 3 },
+        Change::Hold {
+            seat: 0,
+            buyer: 5,
+            until_ms: 6,
+        },
+        Change::Sell { seat: 2, buyer: 4 },
+        Change::Account { account: 7, now },
+    ] {
+        App::apply(&mut state, &change);
     }
+    let mut bytes = Vec::new();
+    put_u64(&mut bytes, 3);
+    bytes.extend(tagged(1, &[5, 6]));
+    bytes.extend(tagged(0, &[]));
+    bytes.extend(tagged(2, &[4]));
+    put_u64(&mut bytes, 1);
+    for field in [7, 3, 5, 2] {
+        put_u64(&mut bytes, field);
+    }
+    assert_eq!(encoded(&state), bytes);
+    // The index of buyers, which is not stored, comes back too.
+    assert_eq!(State::decode(&mut Reader::new(&bytes)), Some(state));
+}
 
-    fn decode_change(input: &mut Reader<'_>) -> Option<Add> {
-        input.u64().map(Add)
-    }
+/// Shapes the example application does not use.
+#[derive(Debug, Clone, PartialEq, Encode, Decode)]
+struct Everything<T> {
+    flag: bool,
+    small: i16,
+    name: String,
+    maybe: Option<T>,
+    list: Vec<(u8, T)>,
+    keyed: std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>,
+    unit: Nothing,
+    wrapped: Wrapped,
+}
 
-    fn encode_reply(reply: &u64, out: &mut Vec<u8>) {
-        put_u64(out, *reply);
-    }
+#[derive(Debug, Clone, PartialEq, Encode, Decode)]
+struct Nothing;
 
-    fn decode_reply(input: &mut Reader<'_>) -> Option<u64> {
-        input.u64()
-    }
+#[derive(Debug, Clone, PartialEq, Encode, Decode)]
+enum Wrapped {
+    #[dimedb(tag = 200)]
+    One(Box<u64>),
+    #[dimedb(tag = 7)]
+    None,
+}
 
-    fn encode_state(state: &u64, out: &mut Vec<u8>) {
-        put_u64(out, *state);
+#[test]
+fn derived_encodings_read_back_and_refuse_nonsense() {
+    let value = Everything {
+        flag: true,
+        small: -3,
+        name: "dimé".into(),
+        maybe: Some(9u32),
+        list: vec![(1, 2), (3, 4)],
+        keyed: [(5, [6, 7].into())].into(),
+        unit: Nothing,
+        wrapped: Wrapped::One(Box::new(8)),
+    };
+    let bytes = encoded(&value);
+    let mut input = Reader::new(&bytes);
+    assert_eq!(Everything::decode(&mut input), Some(value.clone()));
+    assert!(input.is_empty());
+    // Every shorter prefix is refused.
+    for end in 0..bytes.len() {
+        assert_eq!(
+            Everything::<u32>::decode(&mut Reader::new(&bytes[..end])),
+            None
+        );
     }
-
-    fn decode_state(input: &mut Reader<'_>) -> Option<u64> {
-        input.u64()
-    }
+    assert_eq!(encoded(&Wrapped::None), [7]);
+    assert_eq!(Wrapped::decode(&mut Reader::new(&[8])), None);
+    assert_eq!(bool::decode(&mut Reader::new(&[2])), None);
+    // A count larger than the bytes left is refused before anything is
+    // allocated for it.
+    let mut huge = Vec::new();
+    put_u64(&mut huge, u64::MAX);
+    assert_eq!(Vec::<u8>::decode(&mut Reader::new(&huge)), None);
+    assert_eq!(String::decode(&mut Reader::new(&huge)), None);
+    // A key twice is not something encoding writes.
+    let mut twice = Vec::new();
+    put_u64(&mut twice, 2);
+    put_u8(&mut twice, 1);
+    put_u8(&mut twice, 1);
+    let set = std::collections::BTreeSet::<u8>::decode(&mut Reader::new(&twice));
+    assert_eq!(set, None);
 }
 
 #[test]
@@ -1222,43 +1384,15 @@ impl Program for AppV2 {
         App::part(change)
     }
 
-    fn encode_command(command: &Command, out: &mut Vec<u8>) {
-        App::encode_command(command, out);
-    }
-
-    fn encode_change(change: &Change, out: &mut Vec<u8>) {
-        App::encode_change(change, out);
-    }
-
-    fn decode_change(input: &mut Reader<'_>) -> Option<Change> {
-        App::decode_change(input)
-    }
-
-    fn encode_reply(reply: &Reply, out: &mut Vec<u8>) {
-        App::encode_reply(reply, out);
-    }
-
-    fn decode_reply(input: &mut Reader<'_>) -> Option<Reply> {
-        App::decode_reply(input)
-    }
-
-    fn encode_state(state: &State, out: &mut Vec<u8>) {
-        App::encode_state(state, out);
-    }
-
-    fn decode_state(input: &mut Reader<'_>) -> Option<State> {
-        App::decode_state(input)
-    }
-
     fn upgrade_state(from: u32, input: &mut Reader<'_>) -> Option<State> {
         (from == App::VERSION)
-            .then(|| App::decode_state(input))
+            .then(|| State::decode(input))
             .flatten()
     }
 
     fn upgrade_reply(from: u32, input: &mut Reader<'_>) -> Option<Reply> {
         (from == App::VERSION)
-            .then(|| App::decode_reply(input))
+            .then(|| Reply::decode(input))
             .flatten()
     }
 }

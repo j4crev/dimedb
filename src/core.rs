@@ -13,7 +13,7 @@ use crate::disk::Dir;
 use crate::log::{self, Entry, OpenError, frame_size};
 use crate::program::{Program, Verdict};
 use crate::store::{self, Ids, Recorded, Store};
-use crate::wire::hash128;
+use crate::wire::{Encode, hash128};
 
 /// Deliberate bugs, so that the simulator can show it notices them.
 #[doc(hidden)]
@@ -315,7 +315,7 @@ impl<P: Program, T> Writer<P, T> {
             return Err(token);
         }
         self.scratch.clear();
-        P::encode_command(command, &mut self.scratch);
+        command.encode(&mut self.scratch);
         let command_hash = hash128(&self.scratch);
 
         // Time never runs backwards, whatever the clock says.

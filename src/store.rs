@@ -67,7 +67,7 @@ use crate::core::{Faults, Limits, key_time};
 use crate::disk::{Dir, Disk};
 use crate::log::{self, BLOCK, Entry, Log, MAX_BATCH, OpenError};
 use crate::program::Program;
-use crate::wire::{Reader, put_u32, put_u64, put_u128};
+use crate::wire::{Decode, Encode, Reader, put_u32, put_u64, put_u128};
 
 /// The smallest log: a header, and one block to write batches in.
 pub const MIN_LOG: u64 = 2 * BLOCK as u64;
@@ -482,7 +482,7 @@ fn put_record<P: Program>(
     put_u128(out, id);
     put_u128(out, command_hash);
     put_u64(out, seq);
-    P::encode_reply(reply, out);
+    reply.encode(out);
 }
 
 /// A record written by version `version` of the program.
@@ -492,7 +492,7 @@ fn read_record<P: Program>(r: &mut Reader<'_>, version: u32) -> Option<(u128, Re
         command_hash: r.u128()?,
         seq: r.u64()?,
         reply: if version == P::VERSION {
-            P::decode_reply(r)?
+            P::Reply::decode(r)?
         } else {
             P::upgrade_reply(version, r)?
         },
@@ -740,7 +740,7 @@ impl<P: Program> Image<P> {
             ..*head
         };
         let mut out = head.start(generation);
-        P::encode_state(&self.state, &mut out);
+        self.state.encode(&mut out);
         let count_at = out.len();
         put_u64(&mut out, 0); // How many IDs, filled in below.
         let mut count = 0u64;
@@ -792,7 +792,7 @@ impl<P: Program> Image<P> {
     fn read(&mut self, body: &[u8], version: u32, threads: usize, faults: Faults) -> Option<()> {
         let mut r = Reader::new(body);
         self.state = if version == P::VERSION {
-            P::decode_state(&mut r)?
+            P::State::decode(&mut r)?
         } else {
             P::upgrade_state(version, &mut r)?
         };
@@ -834,7 +834,7 @@ fn read_delta<P: Program, D: Dir>(
     }
     let mut r = Reader::new(&bytes[SNAPSHOT_HEADER..end]);
     for _ in 0..r.u64().ok_or_else(damaged)? {
-        change(P::decode_change(&mut r).ok_or_else(damaged)?);
+        change(P::Change::decode(&mut r).ok_or_else(damaged)?);
     }
     for _ in 0..r.u64().ok_or_else(damaged)? {
         let (request_id, recorded) = read_record::<P>(&mut r, head.version).ok_or_else(damaged)?;
@@ -1500,7 +1500,7 @@ impl<P: Program> Compacted<P> {
         let kept = self.changes.iter().flatten();
         put_u64(out, kept.clone().count() as u64);
         for change in kept {
-            P::encode_change(change, out);
+            change.encode(out);
         }
     }
 }

@@ -1,10 +1,11 @@
-//! A hand-written application, standing in for generated code: seats that can
-//! be held and sold, and accounts that cannot be overspent.
+//! An example application: seats that can be held and sold, and accounts that
+//! cannot be overspent.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::program::{Program, Verdict};
-use crate::wire::{Reader, put_u8, put_u64};
+use crate::wire::Reader;
+use crate::{Decode, Encode};
 
 /// Seats one buyer may hold or own at once.
 pub const SEATS_PER_BUYER: usize = 4;
@@ -24,21 +25,19 @@ pub fn fee(balance: u64, per_million: u64) -> u64 {
 
 pub struct App;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 pub enum Seat {
+    #[dimedb(tag = 0)]
     Free,
     /// Held until the time given, in milliseconds. Expired holds stay in place
     /// until somebody else takes the seat.
-    Held {
-        buyer: u64,
-        until_ms: u64,
-    },
-    Sold {
-        buyer: u64,
-    },
+    #[dimedb(tag = 1)]
+    Held { buyer: u64, until_ms: u64 },
+    #[dimedb(tag = 2)]
+    Sold { buyer: u64 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 pub struct Account {
     pub balance: u64,
     /// Everything ever added, the opening balance included.
@@ -95,65 +94,44 @@ impl State {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 pub enum Command {
-    CreateSeats {
-        count: u64,
-    },
-    CreateAccount {
-        account: u64,
-        balance: u64,
-    },
-    Reserve {
-        seat: u64,
-        buyer: u64,
-        hold_ms: u64,
-    },
-    Confirm {
-        seat: u64,
-        buyer: u64,
-    },
-    Cancel {
-        seat: u64,
-        buyer: u64,
-    },
-    Debit {
-        account: u64,
-        amount: u64,
-    },
-    Credit {
-        account: u64,
-        amount: u64,
-    },
+    #[dimedb(tag = 1)]
+    CreateSeats { count: u64 },
+    #[dimedb(tag = 2)]
+    CreateAccount { account: u64, balance: u64 },
+    #[dimedb(tag = 3)]
+    Reserve { seat: u64, buyer: u64, hold_ms: u64 },
+    #[dimedb(tag = 4)]
+    Confirm { seat: u64, buyer: u64 },
+    #[dimedb(tag = 5)]
+    Cancel { seat: u64, buyer: u64 },
+    #[dimedb(tag = 6)]
+    Debit { account: u64, amount: u64 },
+    #[dimedb(tag = 7)]
+    Credit { account: u64, amount: u64 },
     /// Takes a share of whatever the balance is ([`fee`]).
-    Fee {
-        account: u64,
-        per_million: u64,
-    },
+    #[dimedb(tag = 8)]
+    Fee { account: u64, per_million: u64 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 pub enum Change {
-    AddSeats {
-        count: u64,
-    },
+    #[dimedb(tag = 1)]
+    AddSeats { count: u64 },
     /// A hold was cancelled, or had expired and is being replaced.
-    Release {
-        seat: u64,
-    },
+    #[dimedb(tag = 2)]
+    Release { seat: u64 },
+    #[dimedb(tag = 3)]
     Hold {
         seat: u64,
         buyer: u64,
         until_ms: u64,
     },
-    Sell {
-        seat: u64,
-        buyer: u64,
-    },
-    Account {
-        account: u64,
-        now: Account,
-    },
+    #[dimedb(tag = 4)]
+    Sell { seat: u64, buyer: u64 },
+    #[dimedb(tag = 5)]
+    Account { account: u64, now: Account },
 }
 
 /// What one change replaces.
@@ -163,18 +141,29 @@ pub enum Part {
     Account(u64),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 pub enum Reply {
+    #[dimedb(tag = 1)]
     Ok,
+    #[dimedb(tag = 2)]
     Held { until_ms: u64 },
+    #[dimedb(tag = 3)]
     Balance(u64),
+    #[dimedb(tag = 4)]
     NoSuchSeat,
+    #[dimedb(tag = 5)]
     Taken,
+    #[dimedb(tag = 6)]
     TooManySeats,
+    #[dimedb(tag = 7)]
     NotHolder,
+    #[dimedb(tag = 8)]
     NoSuchAccount,
+    #[dimedb(tag = 9)]
     Insufficient { balance: u64 },
+    #[dimedb(tag = 10)]
     Exists,
+    #[dimedb(tag = 11)]
     Invalid,
 }
 
@@ -356,158 +345,31 @@ impl Program for App {
             Change::Account { account, .. } => Some(Part::Account(account)),
         }
     }
+}
 
-    fn encode_command(command: &Command, out: &mut Vec<u8>) {
-        let (tag, fields): (u8, &[u64]) = match *command {
-            Command::CreateSeats { count } => (1, &[count]),
-            Command::CreateAccount { account, balance } => (2, &[account, balance]),
-            Command::Reserve {
-                seat,
-                buyer,
-                hold_ms,
-            } => (3, &[seat, buyer, hold_ms]),
-            Command::Confirm { seat, buyer } => (4, &[seat, buyer]),
-            Command::Cancel { seat, buyer } => (5, &[seat, buyer]),
-            Command::Debit { account, amount } => (6, &[account, amount]),
-            Command::Credit { account, amount } => (7, &[account, amount]),
-            Command::Fee {
-                account,
-                per_million,
-            } => (8, &[account, per_million]),
-        };
-        put_tagged(out, tag, fields);
+/// Stored as the seats, then the accounts. `by_buyer` follows from the seats,
+/// so it is not stored.
+impl Encode for State {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.seats.encode(out);
+        self.accounts.encode(out);
     }
+}
 
-    fn encode_change(change: &Change, out: &mut Vec<u8>) {
-        match *change {
-            Change::AddSeats { count } => put_tagged(out, 1, &[count]),
-            Change::Release { seat } => put_tagged(out, 2, &[seat]),
-            Change::Hold {
-                seat,
-                buyer,
-                until_ms,
-            } => put_tagged(out, 3, &[seat, buyer, until_ms]),
-            Change::Sell { seat, buyer } => put_tagged(out, 4, &[seat, buyer]),
-            Change::Account { account, now } => {
-                put_tagged(out, 5, &[account, now.balance, now.credited, now.debited])
-            }
-        }
-    }
-
-    fn decode_change(r: &mut Reader<'_>) -> Option<Change> {
-        // Struct fields are read in the order written here.
-        Some(match r.u8()? {
-            1 => Change::AddSeats { count: r.u64()? },
-            2 => Change::Release { seat: r.u64()? },
-            3 => Change::Hold {
-                seat: r.u64()?,
-                buyer: r.u64()?,
-                until_ms: r.u64()?,
-            },
-            4 => Change::Sell {
-                seat: r.u64()?,
-                buyer: r.u64()?,
-            },
-            5 => Change::Account {
-                account: r.u64()?,
-                now: Account {
-                    balance: r.u64()?,
-                    credited: r.u64()?,
-                    debited: r.u64()?,
-                },
-            },
-            _ => return None,
-        })
-    }
-
-    fn encode_reply(reply: &Reply, out: &mut Vec<u8>) {
-        match *reply {
-            Reply::Ok => put_u8(out, 1),
-            Reply::Held { until_ms } => put_tagged(out, 2, &[until_ms]),
-            Reply::Balance(balance) => put_tagged(out, 3, &[balance]),
-            Reply::NoSuchSeat => put_u8(out, 4),
-            Reply::Taken => put_u8(out, 5),
-            Reply::TooManySeats => put_u8(out, 6),
-            Reply::NotHolder => put_u8(out, 7),
-            Reply::NoSuchAccount => put_u8(out, 8),
-            Reply::Insufficient { balance } => put_tagged(out, 9, &[balance]),
-            Reply::Exists => put_u8(out, 10),
-            Reply::Invalid => put_u8(out, 11),
-        }
-    }
-
-    fn encode_state(state: &State, out: &mut Vec<u8>) {
-        // `by_buyer` follows from the seats, so it is not stored.
-        put_u64(out, state.seats.len() as u64);
-        for seat in &state.seats {
-            match *seat {
-                Seat::Free => put_u8(out, 0),
-                Seat::Held { buyer, until_ms } => put_tagged(out, 1, &[buyer, until_ms]),
-                Seat::Sold { buyer } => put_tagged(out, 2, &[buyer]),
-            }
-        }
-        put_u64(out, state.accounts.len() as u64);
-        for (&id, a) in &state.accounts {
-            for field in [id, a.balance, a.credited, a.debited] {
-                put_u64(out, field);
-            }
-        }
-    }
-
-    fn decode_state(r: &mut Reader<'_>) -> Option<State> {
+impl Decode for State {
+    fn decode(input: &mut Reader<'_>) -> Option<State> {
         let mut state = State::default();
-        let seats = r.u64()?;
+        // The same as a `Vec<Seat>`, read straight into place.
+        let seats = input.u64()?;
         if seats > MAX_SEATS {
             return None;
         }
         for i in 0..seats {
-            let seat = match r.u8()? {
-                0 => Seat::Free,
-                1 => Seat::Held {
-                    buyer: r.u64()?,
-                    until_ms: r.u64()?,
-                },
-                2 => Seat::Sold { buyer: r.u64()? },
-                _ => return None,
-            };
+            let seat = Seat::decode(input)?;
             state.seats.push(Seat::Free);
             state.set_seat(i, seat);
         }
-        for _ in 0..r.u64()? {
-            let id = r.u64()?;
-            let account = Account {
-                balance: r.u64()?,
-                credited: r.u64()?,
-                debited: r.u64()?,
-            };
-            if state.accounts.insert(id, account).is_some() {
-                return None;
-            }
-        }
+        state.accounts = BTreeMap::decode(input)?;
         Some(state)
-    }
-
-    fn decode_reply(r: &mut Reader<'_>) -> Option<Reply> {
-        Some(match r.u8()? {
-            1 => Reply::Ok,
-            2 => Reply::Held { until_ms: r.u64()? },
-            3 => Reply::Balance(r.u64()?),
-            4 => Reply::NoSuchSeat,
-            5 => Reply::Taken,
-            6 => Reply::TooManySeats,
-            7 => Reply::NotHolder,
-            8 => Reply::NoSuchAccount,
-            9 => Reply::Insufficient { balance: r.u64()? },
-            10 => Reply::Exists,
-            11 => Reply::Invalid,
-            _ => return None,
-        })
-    }
-}
-
-fn put_tagged(out: &mut Vec<u8>, tag: u8, fields: &[u64]) {
-    put_u8(out, tag);
-    for &field in fields {
-        put_u64(out, field);
     }
 }
