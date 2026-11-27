@@ -54,6 +54,9 @@ pub struct Machine {
     pub dies_in: Option<u64>,
     dead: bool,
     pub failures: u64,
+    /// Bytes asked to be written to files, and read from them.
+    pub written: u64,
+    pub read: u64,
 }
 
 impl Machine {
@@ -194,6 +197,8 @@ impl FakeDir {
                 dies_in: None,
                 dead: false,
                 failures: 0,
+                written: 0,
+                read: 0,
             })),
         }
     }
@@ -329,7 +334,11 @@ pub struct FakeDisk {
 
 impl Disk for FakeDisk {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.machine.lock().unwrap().alive()?;
+        {
+            let mut m = self.machine.lock().unwrap();
+            m.alive()?;
+            m.read += buf.len() as u64;
+        }
         let p = self.file.lock().unwrap();
         let at = offset as usize;
         let end = at.checked_add(buf.len()).ok_or_else(gone)?;
@@ -346,6 +355,7 @@ impl Disk for FakeDisk {
             at.is_multiple_of(SECTOR) && buf.len().is_multiple_of(SECTOR),
             "unaligned write"
         );
+        m.written += buf.len() as u64;
         let per_mille = m.fail_per_mille;
         let fails = m.dying() || m.rng.below(1000) < per_mille;
         let mut p = self.file.lock().unwrap();

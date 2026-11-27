@@ -14,9 +14,34 @@ use dimedb::log::OpenError;
 use dimedb::store::{self, Store, Times};
 use dimedb::{Outcome, Program, SnapshotPolicy, Tables, Verdict, key_time};
 
-const SEATS: u64 = 12;
 const BUYERS: u64 = 3;
-const ACCOUNTS: u64 = 3;
+/// How often each kind of command is sent, in [`Sim::command`]'s order, when it
+/// is sent at all.
+const WEIGHTS: [u64; 9] = [2, 6, 30, 8, 10, 18, 6, 10, 10];
+
+/// What one run sends, drawn at its start: some kinds of command are left out,
+/// and the numbers of seats and accounts differ.
+#[derive(Debug, Clone, Copy)]
+struct Workload {
+    weights: [u64; 9],
+    seats: u64,
+    accounts: u64,
+}
+
+impl Workload {
+    fn draw(rng: &mut Rng) -> Workload {
+        let mut weights = WEIGHTS.map(|w| if rng.chance(25) { 0 } else { w });
+        // Without seats or accounts, nothing would ever be written.
+        if weights[0] == 0 && weights[1] == 0 {
+            weights[1] = WEIGHTS[1];
+        }
+        Workload {
+            weights,
+            seats: 4 + rng.below(13),
+            accounts: 2 + rng.below(5),
+        }
+    }
+}
 
 macro_rules! check {
     ($cond:expr, $($why:tt)+) => {
@@ -278,6 +303,7 @@ struct Sim {
     faults: Faults,
     limits: Limits,
     policy: SnapshotPolicy,
+    workload: Workload,
     oracle: Oracle,
     /// Everything ever sent, for retries.
     sent: Vec<(u128, Command)>,
@@ -306,45 +332,59 @@ struct Process {
 
 impl Sim {
     fn command(&mut self) -> Command {
+        let Workload {
+            weights,
+            seats,
+            accounts,
+        } = self.workload;
         let rng = &mut self.rng;
-        let seat = rng.below(SEATS + 1);
+        let seat = rng.below(seats + 1);
         let buyer = rng.below(BUYERS);
-        let account = rng.below(ACCOUNTS);
-        match rng.below(100) {
-            0..=1 => Command::CreateSeats {
-                count: if self.oracle.state(self.oracle.last()).seat_total() < SEATS {
-                    SEATS
+        let account = rng.below(accounts);
+        let mut left = rng.below(weights.iter().sum());
+        let kind = weights
+            .iter()
+            .position(|&w| {
+                let here = left < w;
+                left = left.saturating_sub(w);
+                here
+            })
+            .expect("a kind of command");
+        match kind {
+            0 => Command::CreateSeats {
+                count: if self.oracle.state(self.oracle.last()).seat_total() < seats {
+                    seats
                 } else {
                     0
                 },
             },
-            2..=7 => Command::CreateAccount {
+            1 => Command::CreateAccount {
                 account,
                 balance: rng.below(1000),
             },
-            8..=37 => Command::Reserve {
+            2 => Command::Reserve {
                 seat,
                 buyer,
                 hold_ms: 1 + rng.below(200),
             },
-            38..=45 => Command::Confirm { seat, buyer },
-            46..=55 => Command::Cancel { seat, buyer },
-            56..=73 => Command::Debit {
+            3 => Command::Confirm { seat, buyer },
+            4 => Command::Cancel { seat, buyer },
+            5 => Command::Debit {
                 account,
                 amount: rng.below(50),
             },
             // Some at rates the application refuses.
-            74..=79 => Command::Fee {
+            6 => Command::Fee {
                 account,
                 per_million: [0, 1, 1000, 500_000, 1_000_000, 2_000_000][rng.below(6) as usize],
             },
-            80..=89 => Command::Credit {
+            7 => Command::Credit {
                 account,
                 amount: rng.below(50),
             },
             _ => Command::Transfer {
                 from: account,
-                to: rng.below(ACCOUNTS),
+                to: rng.below(accounts),
                 amount: rng.below(50),
             },
         }
@@ -975,6 +1015,7 @@ fn run(seed: u64, faults: Faults) -> (Totals, Result<(), String>) {
         full_percent: [25, 100, 400][rng.below(3) as usize],
     };
     let fail_per_mille = [0, 5, 30, 100][rng.below(4) as usize];
+    let workload = Workload::draw(&mut rng);
     let mut sim = Sim {
         dir: FakeDir::new(seed),
         log_size,
@@ -982,6 +1023,7 @@ fn run(seed: u64, faults: Faults) -> (Totals, Result<(), String>) {
         faults,
         limits,
         policy,
+        workload,
         oracle: Oracle::default(),
         sent: Vec::new(),
         made: 0,
