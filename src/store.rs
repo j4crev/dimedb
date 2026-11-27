@@ -102,6 +102,9 @@ const LOAD_BATCH: usize = 1 << 20;
 const LOAD_ALONE: usize = 1 << 14;
 /// The most threads that fill tables while opening.
 const LOAD_THREADS: usize = 8;
+/// A large file is flushed this much at a time, so that flushing a log does not
+/// wait behind all of it.
+const FLUSH_EVERY: usize = 8 << 20;
 /// Writes held back while replaying logs, to be made in the order of their rows.
 const REPLAY_BATCH: usize = 1 << 20;
 
@@ -564,13 +567,15 @@ fn read_manifest<D: Dir>(dir: &D) -> Result<Option<Manifest>, OpenError> {
     Ok(Some(manifest))
 }
 
-/// Writes a file under another name, flushes it, and gives it `name`. The name
-/// is not yet sure to last.
+/// Writes a file under another name, flushes it as it goes, and gives it
+/// `name`. The name is not yet sure to last.
 fn write_file<D: Dir>(dir: &D, tmp: &str, name: &str, bytes: &[u8], flush: bool) -> io::Result<()> {
     let mut file = dir.create(tmp)?;
-    file.write_at(0, bytes)?;
-    if flush {
-        file.flush()?;
+    for (i, part) in bytes.chunks(FLUSH_EVERY).enumerate() {
+        file.write_at((i * FLUSH_EVERY) as u64, part)?;
+        if flush {
+            file.flush()?;
+        }
     }
     dir.rename(tmp, name)
 }
@@ -1553,8 +1558,9 @@ pub struct Slicer<P: Program> {
     seq: u64,
     /// Times the end of a table has been reached.
     ends: usize,
-    /// The state file so far.
-    bytes: Vec<u8>,
+    /// The chunks copied, each in a buffer of its own: growing one buffer would
+    /// move all of it while changes wait.
+    parts: Vec<Vec<u8>>,
     pieces: Vec<Piece>,
     rows: u64,
     chunks: u64,
@@ -1616,7 +1622,7 @@ impl<P: Program> Slicer<P> {
             bound: None,
             seq: 0,
             ends: 0,
-            bytes: sealed(STATE_MAGIC),
+            parts: Vec::new(),
             pieces: Vec::new(),
             rows: 0,
             chunks: 0,
@@ -1655,18 +1661,19 @@ impl<P: Program> Slicer<P> {
         let bound = self.bound.get_or_insert_with(|| state.last_key(table));
         let max = (self.policy.chunk_rows.max(1) as u64).min(wanted) as usize;
         // The table, how many rows, how many bytes, and the rows.
-        let at = self.bytes.len();
-        self.bytes.push(table);
-        put_u64(&mut self.bytes, 0);
-        put_u64(&mut self.bytes, 0);
-        let body = self.bytes.len();
+        let mut part = Vec::with_capacity(self.parts.last().map_or(0, Vec::len));
+        part.push(table);
+        put_u64(&mut part, 0);
+        put_u64(&mut part, 0);
+        let body = part.len();
         let after = self.cursor.after.as_deref();
         let chunk = state
-            .copy_rows(table, after, max, &mut self.bytes)
+            .copy_rows(table, after, max, &mut part)
             .expect("the cursor is in a table, at one of its keys");
-        let (rows, len) = (chunk.rows as u64, (self.bytes.len() - body) as u64);
-        self.bytes[at + 1..at + 9].copy_from_slice(&rows.to_le_bytes());
-        self.bytes[at + 9..body].copy_from_slice(&len.to_le_bytes());
+        let (rows, len) = (chunk.rows as u64, (part.len() - body) as u64);
+        part[1..9].copy_from_slice(&rows.to_le_bytes());
+        part[9..body].copy_from_slice(&len.to_le_bytes());
+        self.parts.push(part);
         self.rows += rows;
         self.chunks += 1;
 
@@ -1726,7 +1733,14 @@ impl<P: Program> Slicer<P> {
             next.version = self.last.version;
             next.tags = self.last.tags.clone();
         } else {
-            let mut bytes = self.bytes;
+            let mut bytes = sealed(STATE_MAGIC);
+            let len: usize = self.parts.iter().map(Vec::len).sum();
+            // Room for the checksum and the padding too.
+            bytes.reserve_exact(len + 2 * BLOCK);
+            // Each chunk is freed once it is in.
+            for part in self.parts {
+                bytes.extend_from_slice(&part);
+            }
             let crc = seal(&mut bytes);
             let flush = !faults.snapshot_no_flush;
             let name = slice_name(self.generation);

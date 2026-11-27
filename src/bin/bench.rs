@@ -16,6 +16,7 @@
 //! go from account 0 to account 1 instead of between random accounts ("0").
 //! `MAX_PENDING_LOGS` sets [`Options::max_pending_logs`] (a number, or `none`).
 //! `SAMPLE=1` prints what the database is doing four times a second.
+//! `PASS_LOGS` sets [`dimedb::SnapshotPolicy::pass_logs`], also for `recover`.
 //!
 //! Each `spread` result also says what happened during that load, warm-up and
 //! drain included: logs started, shares of the state saved, waits for the
@@ -619,6 +620,11 @@ struct Measured {
     pressure: Pressure,
 }
 
+/// `PASS_LOGS`, or the default.
+fn pass_logs(default: u64) -> u64 {
+    std::env::var("PASS_LOGS").map_or(default, |v| v.parse().expect("PASS_LOGS is a number"))
+}
+
 /// `MAX_PENDING_LOGS`: a number, `none`, or unset for the default.
 fn max_pending_logs(default: Option<u64>) -> Option<u64> {
     match std::env::var("MAX_PENDING_LOGS").ok().as_deref() {
@@ -662,6 +668,7 @@ fn spread(dir: &Path, accounts: u64, seconds: u64, workload: Workload) {
     let mut options = Options::default();
     options.limits.retry_window_ms = Some(600_000);
     options.max_pending_logs = max_pending_logs(options.max_pending_logs);
+    options.snapshots.pass_logs = pass_logs(options.snapshots.pass_logs);
     let sampled = std::env::var("SAMPLE").is_ok_and(|v| v == "1");
     let db = fresh(dir, options);
     let (to, from) = completions();
@@ -986,6 +993,7 @@ fn recover(dir: &Path) {
             ..Options::default()
         };
         options.limits.retry_window_ms = retry_window_ms;
+        options.snapshots.pass_logs = pass_logs(options.snapshots.pass_logs);
         let db = fresh(dir, options);
         let (to, from) = completions();
         for n in 0..accounts + debits {
