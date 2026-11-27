@@ -3,7 +3,7 @@
 import statistics
 import sys
 
-KEYS = ("system", "scenario", "mode", "outstanding", "clients", "pipeline", "accounts", "connections", "rate")
+KEYS = ("system", "scenario", "mode", "outstanding", "clients", "pipeline", "accounts", "connections", "rate", "contention")
 
 groups = {}
 with open(sys.argv[1]) as raw:

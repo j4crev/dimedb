@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The same HTTP API on dimeDB, Postgres, Redis and TigerBeetle, one at a time.
+# The same HTTP API on dimeDB and TigerBeetle, one at a time. Postgres, batched
+# Postgres and Redis can be added with SYSTEMS.
 # The default writes are transfers: one request debits an account and credits
 # another. The single-account loads, hot, spread, mixed, fee and fee-hot, are
 # still there for LOADS.
@@ -10,9 +11,11 @@
 # filled directly (`rival seed`); dimeDB is always filled over HTTP.
 # DIMEDB_LOG_MB sets dimeDB's log size (64), and RETRY_WINDOW_S how long it
 # keeps request IDs (600; 0 for ever).
-# SYSTEMS picks what runs ("dimedb postgres postgres-batch redis tigerbeetle"),
-# LOADS what is measured ("scenario:connections:rate ..."), OUT where raw
-# results go.
+# SYSTEMS picks what runs ("dimedb tigerbeetle"; also "postgres",
+# "postgres-batch" and "redis"), LOADS what is measured
+# ("scenario:connections:rate[:contention] ..."), OUT where raw results go.
+# Contention is the share of spread-transfer transfers, in percent, between the
+# same two accounts.
 # PG_CONNECTIONS, PG_BATCHERS, REDIS_CONNECTIONS and TB_CLIENTS tune the
 # rivals. Their defaults come from sweeps (1 to 64, 1 to 4, 1 to 4 and 1 to 32);
 # none was best at every load. TB_CACHE_GRID is TigerBeetle's block cache (4GiB):
@@ -33,12 +36,10 @@ SECONDS_EACH=${2:-5}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DATA="$ROOT/data"
 OUT=${OUT:-"$ROOT/bench/results/$(date +%F)-http-raw.txt"}
-SYSTEMS=${SYSTEMS:-"dimedb postgres postgres-batch redis tigerbeetle"}
-LOADS=${LOADS:-"health:64:0 read:64:0 read:256:0 mixed-transfer:64:0 mixed-transfer:256:0
-    spread-transfer:1:0 spread-transfer:64:0 spread-transfer:256:0 spread-transfer:1000:0
-    spread-transfer:256:10000
-    hot-transfer:1:0 hot-transfer:64:0 hot-transfer:256:0 hot-transfer:1000:0
-    hot-transfer:256:1000 hot-transfer:256:10000"}
+SYSTEMS=${SYSTEMS:-"dimedb tigerbeetle"}
+LOADS=${LOADS:-"read:256:0 mixed-transfer:256:0 spread-transfer:1:0 spread-transfer:256:0
+    spread-transfer:256:0:10 spread-transfer:256:0:50 spread-transfer:256:0:90
+    hot-transfer:256:0 spread-transfer:256:10000"}
 PG_CONNECTIONS=${PG_CONNECTIONS:-16}
 PG_BATCHERS=${PG_BATCHERS:-2}
 REDIS_CONNECTIONS=${REDIS_CONNECTIONS:-2}
@@ -173,7 +174,7 @@ pinned() { # pinned <container>: fails unless it really is confined
 }
 
 measure() { # measure <system>
-    local system=$1 load scenario connections rate line window= store=
+    local system=$1 load scenario connections rate contention line window= store=
     mkdir -p "$DATA/http-$$" "$DATA/sock-$$"
     chmod 777 "$DATA/sock-$$"
     case $system in
@@ -230,12 +231,12 @@ measure() { # measure <system>
         docker exec "$PG" psql -U postgres -Xq -c 'vacuum analyze' -c checkpoint
     fi
     for load in $LOADS; do
-        IFS=: read -r scenario connections rate <<<"$load"
+        IFS=: read -r scenario connections rate contention <<<"$load"
         # Answered before any database is asked, so the same for all of them.
         if [ "$scenario" = health ] && [ "$system" != dimedb ]; then continue; fi
         sleep 1
         line=$(taskset -c 2,3 "$BIN/load" run "$ADDRESS" "$ACCOUNTS" \
-            "$scenario" "$connections" "$SECONDS_EACH" "$rate" 0,1)
+            "$scenario" "$connections" "$SECONDS_EACH" "$rate" 0,1 "${contention:-0}")
         echo "RESULT system=$system accounts=$ACCOUNTS $line" | tee -a "$OUT"
     done
     cleanup

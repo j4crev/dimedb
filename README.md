@@ -434,26 +434,49 @@ warm-up and the drain, but the balance checks include both. The hot and spread
 tests check the balances and counters again after reopening. Use throwaway
 paths: the benchmark deletes its database directories.
 
-All three comparison scripts measure the same transfer on every system: dimeDB,
-SQLite, Postgres (one request at a time, and batched), Redis and TigerBeetle.
-Each reports `transfers_s`. Over HTTP, balances are checked exactly for the
-first 100,000 accounts; with more, transfers among the others are checked by
-their replies only. Earlier comparisons are of single-account debits, so do not
-compare them with new ones. The debit numbers elsewhere in this file are not
-transfer results. The debit loads remain: `bench run-debit` and `spread-debit`,
-and `hot`, `spread`, `mixed` and `fee` for the HTTP load.
+### The suite
 
 ```sh
-bench/compare-http.sh     # over HTTP, with Postgres, Redis and TigerBeetle; needs Docker and 4 CPUs; about 40 minutes
+bench/suite.sh            # dimeDB against TigerBeetle; needs Docker and 4 CPUs; about 40 minutes
+```
+
+TigerBeetle is the rival that matters, so the suite runs only dimeDB and it:
+first `compare-scale.sh` (no HTTP, 1 and 10 million accounts), then
+`compare-http.sh`. Both take `[repetitions] [seconds]` (3 and 5).
+
+Contention is the share of transfers that go between the same two hot accounts,
+from 0 to 1. The rest go between distinct random accounts. The suite measures 0,
+10, 50 and 90 percent. The levels run one after another on the same database, so
+later ones find more transfers already stored.
+
+| Variable | Script | Default |
+|---|---|---|
+| `SYSTEMS` | `compare-scale.sh` | `dimedb tigerbeetle`; also `sqlite`, `tigerbeetle-own` |
+| `SYSTEMS` | `compare-http.sh` | `dimedb tigerbeetle`; also `postgres`, `postgres-batch`, `redis` |
+| `ACCOUNTS_LIST` | `compare-scale.sh` | `1000000 10000000` |
+| `OUTSTANDING` | `compare-scale.sh` | `1 1000 10000` |
+| `CONTENTION` | `compare-scale.sh` | `0 10 50 90` |
+| `TB_MODES` | `compare-scale.sh` | `plain`; add `balance` to read the balance too |
+| `LOADS` | `compare-http.sh` | `scenario:connections:rate[:contention]` |
+| `ACCOUNTS` | `compare-http.sh`, `long-run.sh` | 10000 |
+
+At 10 million accounts, TigerBeetle as set up here reserves 8 GiB of memory.
+
+Every system does the same transfer, and each reports `transfers_s`. Over HTTP,
+balances are checked exactly for the first 100,000 accounts; with more, transfers
+among the others are checked by their replies only. Earlier comparisons are of
+single-account debits, so do not compare them with new ones. The debit numbers
+elsewhere in this file are not transfer results. The debit loads remain: `bench
+run-debit` and `spread-debit`, and `hot`, `spread`, `mixed` and `fee` for the
+HTTP load.
+
+Not part of the suite:
+
+```sh
 bench/compare.sh          # in-process, with SQLite, Postgres and Redis; needs Docker; about 20 minutes
-bench/compare-scale.sh    # in-process, millions of accounts: dimeDB, SQLite, TigerBeetle; about 30 minutes
 bench/long-run.sh         # a minute of debits, then kill -9 and reopen
 cargo run --release --bin bench -- recover data/recover   # opening, snapshots
 ```
-
-`ACCOUNTS` sets how many accounts `compare-http.sh` and `long-run.sh` use (10000);
-`compare-scale.sh` takes a list in `ACCOUNTS_LIST`. At 10 million, TigerBeetle as
-set up here reserves 8 GiB of memory.
 
 Results: [dimeDB against the others in one chart](bench/results/2026-11-26-dimedb-vs-rivals.html)
 (synthetic, from the next two),

@@ -3,6 +3,7 @@
 //! ```text
 //! load setup <addr> <accounts>
 //! load run   <addr> <accounts> <scenario> <connections> <seconds> <rate> <server cpus>
+//!            [contention]
 //! ```
 //!
 //! Scenarios: `health`, `read`, `mixed` (9 reads to 1 debit), `spread` (debits
@@ -14,6 +15,8 @@
 //! accounts) and `mixed-transfer` (9 reads to 1 spread transfer). They report
 //! `transfers_s`, the transfers confirmed per second. `mixed-transfer` also
 //! reports `ops_s`, and its latencies cover reads and transfers alike.
+//! `contention` is the share of `spread-transfer` transfers, in percent, that go
+//! from account 0 to 1 instead (0).
 //!
 //! `rate` 0 is a closed loop: each connection sends its next request when the
 //! last is answered. Otherwise requests are due at fixed times, and latency is
@@ -92,7 +95,8 @@ fn main() {
             seconds,
             rate,
             cpus,
-        ] => run(
+            ref contention @ ..,
+        ] if contention.len() <= 1 => run(
             addr.parse().expect("address"),
             accounts.parse().expect("accounts"),
             scenario,
@@ -100,6 +104,9 @@ fn main() {
             Duration::from_secs(seconds.parse().expect("seconds")),
             rate.parse().expect("rate"),
             cpus.split(',').map(|c| c.parse().expect("cpu")).collect(),
+            contention
+                .first()
+                .map_or(0, |c| c.parse().expect("contention")),
         ),
         _ => {
             eprintln!("usage: see the top of load.rs");
@@ -335,6 +342,8 @@ struct Plan {
     address: SocketAddr,
     accounts: u64,
     scenario: Scenario,
+    /// Percent of spread transfers that go from account 0 to 1.
+    contention: u64,
     connections: usize,
     /// Nanoseconds between requests of one thread, or 0 for a closed loop.
     gap: u64,
@@ -362,13 +371,16 @@ fn generate(plan: Plan, mut connections: Vec<Connection>, mut poll: Poll) -> Out
             Scenario::HotTransfer | Scenario::SpreadTransfer => true,
             _ => false,
         };
+        let contended =
+            plan.scenario == Scenario::SpreadTransfer && rng.next() % 100 < plan.contention;
         let account = match plan.scenario {
             Scenario::Hot | Scenario::FeeHot | Scenario::HotTransfer => 0,
+            _ if contended => 0,
             _ => rng.next() % plan.accounts,
         };
         c.account = account;
         if c.transfer {
-            c.to = if plan.scenario == Scenario::HotTransfer {
+            c.to = if plan.scenario == Scenario::HotTransfer || contended {
                 1
             } else {
                 let other = rng.next() % (plan.accounts - 1);
@@ -568,6 +580,7 @@ fn busy(cpus: &[usize]) -> (f64, f64) {
     (chosen as f64 / 100.0, others as f64 / 100.0)
 }
 
+#[allow(clippy::too_many_arguments)] // As given on the command line.
 fn run(
     address: SocketAddr,
     accounts: u64,
@@ -576,6 +589,7 @@ fn run(
     seconds: Duration,
     rate: u64,
     cpus: Vec<usize>,
+    contention: u64,
 ) {
     let scenario = match name {
         "health" => Scenario::Health,
@@ -590,6 +604,10 @@ fn run(
         "mixed-transfer" => Scenario::MixedTransfer,
         _ => panic!("unknown scenario {name}"),
     };
+    assert!(
+        contention == 0 || (contention <= 100 && scenario == Scenario::SpreadTransfer),
+        "contention is 0 to 100, for spread-transfer only"
+    );
     assert!(
         !scenario.transfers() || accounts >= 2,
         "a transfer needs two accounts"
@@ -617,6 +635,7 @@ fn run(
         address,
         accounts,
         scenario,
+        contention,
         connections,
         gap: (1_000_000_000 * threads as u64)
             .checked_div(rate)
@@ -673,8 +692,13 @@ fn run(
         Scenario::MixedTransfer => format!("{ops} {transfers}"),
         _ => ops,
     };
+    let contention = if scenario.transfers() {
+        format!(" contention={contention}")
+    } else {
+        String::new()
+    };
     println!(
-        "scenario={name} connections={} rate={rate} {rates} p50_us={:.0} p99_us={:.0} p999_us={:.0} max_us={:.0} \
+        "scenario={name} connections={} rate={rate}{contention} {rates} p50_us={:.0} p99_us={:.0} p999_us={:.0} max_us={:.0} \
          cpu_us={:.2} server_cores={:.2} load_cores={:.2}{checked} verified=yes",
         plan.connections,
         at(500),

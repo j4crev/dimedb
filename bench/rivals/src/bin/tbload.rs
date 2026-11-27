@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! tbload seed <address> <accounts>
-//! tbload run  <address> <accounts> <hot | spread> <outstanding> <seconds> <balance | plain>
+//! tbload run  <address> <accounts> <hot | spread> <outstanding[,..]> <seconds> <balance | plain>
+//!             [contention[,..]]
 //! ```
 //!
 //! Each task repeatedly pays one unit from one funded account to another:
@@ -11,6 +12,10 @@
 //! just the transfer; `balance` adds an exact-time read of the source balance
 //! before acknowledging the payment. Neither the read nor the two legs count
 //! as extra transfers.
+//!
+//! `contention` is the share of `spread` transfers, in percent, that go from
+//! account 0 to 1 instead (0). Every listed contention is run at every listed
+//! number outstanding, and the ledger is checked once, against all of them.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -30,6 +35,7 @@ const WARMUP: Duration = Duration::from_secs(1);
 struct Plan {
     accounts: u64,
     hot: bool,
+    contention: u64,
     balance: bool,
     from: Instant,
     until: Instant,
@@ -57,7 +63,7 @@ async fn pay(client: Arc<tb::Client>, plan: Plan, mut random: u64) -> Result<Don
         if sent >= plan.until {
             return Ok(done);
         }
-        let (source, destination) = if plan.hot {
+        let (source, destination) = if plan.hot || draw() % 100 < plan.contention {
             (0, 1)
         } else {
             let source = draw() % plan.accounts;
@@ -139,15 +145,29 @@ fn percentile(sorted: &[u64], p: usize) -> u64 {
         .unwrap_or(0)
 }
 
+/// Numbers separated by commas.
+fn list(text: &str) -> Result<Vec<u64>, Error> {
+    let numbers = text
+        .split(',')
+        .filter(|word| !word.is_empty())
+        .map(str::parse)
+        .collect::<Result<Vec<u64>, _>>()?;
+    if numbers.is_empty() {
+        return Err("an empty list".into());
+    }
+    Ok(numbers)
+}
+
 async fn run(
     address: &str,
     accounts: u64,
     scenario: &str,
-    outstanding: u64,
+    levels: Vec<u64>,
     seconds: u64,
     mode: &str,
+    contentions: Vec<u64>,
 ) -> Result<(), Error> {
-    if accounts < 2 || seconds == 0 || outstanding == 0 {
+    if accounts < 2 || seconds == 0 || levels.contains(&0) {
         return Err("need >= 2 accounts, positive seconds and positive outstanding".into());
     }
     let hot = match scenario {
@@ -155,6 +175,9 @@ async fn run(
         "spread" => false,
         other => return Err(format!("unknown scenario {other}").into()),
     };
+    if contentions.iter().any(|&c| c > 100 || (hot && c != 0)) {
+        return Err("contention is 0 to 100, and 0 for hot".into());
+    }
     let balance = match mode {
         "balance" => true,
         "plain" => false,
@@ -173,28 +196,51 @@ async fn run(
         let before = posted(&client, range.clone()).await?;
         baselines.push((range, debit, credit, before));
     }
-    let from = Instant::now() + WARMUP;
-    let plan = Plan {
-        accounts,
-        hot,
-        balance,
-        from,
-        until: from + Duration::from_secs(seconds),
+    let mode = if balance {
+        "with-balance-read"
+    } else {
+        "plain"
     };
-    let tasks: Vec<_> = (0..outstanding)
-        .map(|n| {
-            // Any odd multiplier gives each task a start of its own, never 0.
-            let random = (n + 1).wrapping_mul(0x9e3779b97f4a7c15);
-            tokio::spawn(pay(client.clone(), plan, random))
-        })
-        .collect();
-    let mut all = Done::default();
-    for task in tasks {
-        let done = task.await??;
-        all.confirmed += done.confirmed;
-        all.latencies.extend(done.latencies);
+    let mut confirmed = 0u128;
+    // Printed only once the ledger has been checked.
+    let mut results = Vec::new();
+    for &contention in &contentions {
+        for &outstanding in &levels {
+            let from = Instant::now() + WARMUP;
+            let plan = Plan {
+                accounts,
+                hot,
+                contention,
+                balance,
+                from,
+                until: from + Duration::from_secs(seconds),
+            };
+            let tasks: Vec<_> = (0..outstanding)
+                .map(|n| {
+                    // Any odd multiplier gives each task a start of its own, never 0.
+                    let random = (n + 1).wrapping_mul(0x9e3779b97f4a7c15);
+                    tokio::spawn(pay(client.clone(), plan, random))
+                })
+                .collect();
+            let mut all = Done::default();
+            for task in tasks {
+                let done = task.await??;
+                all.confirmed += done.confirmed;
+                all.latencies.extend(done.latencies);
+            }
+            confirmed += u128::from(all.confirmed);
+            all.latencies.sort_unstable();
+            if all.latencies.is_empty() {
+                return Err("nothing was confirmed while measuring".into());
+            }
+            results.push(format!(
+                "RESULT system=tigerbeetle-direct scenario={scenario}-transfer accounts={accounts} contention={contention} mode={mode} outstanding={outstanding} transfers_s={} p50_us={} p99_us={} verified=yes",
+                all.latencies.len() as u64 / seconds,
+                percentile(&all.latencies, 50),
+                percentile(&all.latencies, 99)
+            ));
+        }
     }
-    let confirmed = u128::from(all.confirmed);
     for (range, debit, credit, before) in baselines {
         let expected = (before.0 + debit * confirmed, before.1 + credit * confirmed);
         let after = posted(&client, range.clone()).await?;
@@ -202,21 +248,9 @@ async fn run(
             return Err(format!("accounts {range:?}: posted {after:?}, expected {expected:?} after {confirmed} transfers").into());
         }
     }
-    all.latencies.sort_unstable();
-    if all.latencies.is_empty() {
-        return Err("nothing was confirmed while measuring".into());
+    for result in results {
+        println!("{result}");
     }
-    let mode = if balance {
-        "with-balance-read"
-    } else {
-        "plain"
-    };
-    println!(
-        "RESULT system=tigerbeetle-direct scenario={scenario}-transfer accounts={accounts} mode={mode} outstanding={outstanding} transfers_s={} p50_us={} p99_us={} verified=yes",
-        all.latencies.len() as u64 / seconds,
-        percentile(&all.latencies, 50),
-        percentile(&all.latencies, 99)
-    );
     Ok(())
 }
 
@@ -242,13 +276,15 @@ fn main() -> Result<(), Error> {
             outstanding,
             seconds,
             mode,
-        ] => runtime.block_on(run(
+            ref contention @ ..,
+        ] if contention.len() <= 1 => runtime.block_on(run(
             address,
             accounts.parse()?,
             scenario,
-            outstanding.parse()?,
+            list(outstanding)?,
             seconds.parse()?,
             mode,
+            list(contention.first().copied().unwrap_or("0"))?,
         )),
         _ => {
             eprintln!("usage: see the top of tbload.rs");

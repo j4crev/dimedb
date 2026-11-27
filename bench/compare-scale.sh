@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
-# Payments between distinct random accounts among millions: dimeDB and SQLite inside the
-# benchmark's own process, and TigerBeetle spoken to directly, with no HTTP.
+# Transfers between accounts among millions: dimeDB inside the benchmark's own
+# process, and TigerBeetle spoken to directly, with no HTTP.
 #
 #   bench/compare-scale.sh [repetitions] [seconds per measurement]
 #
 # ACCOUNTS_LIST says how many accounts ("1000000 10000000"), SYSTEMS what runs
-# ("dimedb sqlite tigerbeetle tigerbeetle-own") and OUT where the raw results go. REPS and
-# SECONDS_EACH may be set instead of the two arguments. Nothing is pinned to
-# CPUs: each has the whole machine while it is measured.
+# ("dimedb tigerbeetle"; "sqlite" and "tigerbeetle-own" can be added) and OUT
+# where the raw results go. REPS and SECONDS_EACH may be set instead of the two
+# arguments. Nothing is pinned to CPUs: each has the whole machine while it is
+# measured.
+#
+# OUTSTANDING lists how many requests are kept in flight ("1 1000 10000"), and
+# CONTENTION what share of transfers, in percent, go between the same two hot
+# accounts, 0 and 1 ("0 10 50 90"). The rest go between distinct random accounts.
+# TB_MODES is "plain", and "balance" adds a read of the balance to each
+# TigerBeetle transfer. SQLite ignores OUTSTANDING and CONTENTION.
 #
 # TB_CACHE_GRID is TigerBeetle's block cache (4GiB). TB_CACHE_ACCOUNTS is its
 # cache of accounts (2GiB, room for 16 million): by default it holds about a
@@ -30,7 +37,11 @@ DATA="$ROOT/data"
 WORK="$DATA/scale-$$"
 OUT=${OUT:-"$ROOT/bench/results/$(date +%F)-scale-raw.txt"}
 ACCOUNTS_LIST=${ACCOUNTS_LIST:-"1000000 10000000"}
-SYSTEMS=${SYSTEMS:-"dimedb sqlite tigerbeetle tigerbeetle-own"}
+SYSTEMS=${SYSTEMS:-"dimedb tigerbeetle"}
+OUTSTANDING=${OUTSTANDING:-"1 1000 10000"}
+CONTENTION=${CONTENTION:-"0 10 50 90"}
+TB_MODES=${TB_MODES:-"plain"}
+export OUTSTANDING CONTENTION
 TB_CACHE_GRID=${TB_CACHE_GRID:-4GiB}
 TB_CACHE_ACCOUNTS=${TB_CACHE_ACCOUNTS-2GiB}
 tb_flags=(--cache-grid="$TB_CACHE_GRID")
@@ -95,6 +106,7 @@ fi
         echo "# $("$TB" version | head -1), one replica, grid cache $TB_CACHE_GRID, accounts cache ${TB_CACHE_ACCOUNTS:-default};" \
             "net.core.rmem_max=$(cat /proc/sys/net/core/rmem_max) wmem_max=$(cat /proc/sys/net/core/wmem_max)"
     fi
+    echo "# outstanding=$OUTSTANDING contention=$CONTENTION tigerbeetle modes=$TB_MODES"
     echo "# sqlite: cache MB ${SQLITE_CACHE_MB:-default}, checkpoint pages ${SQLITE_CHECKPOINT_PAGES:-default}"
 } >"$OUT"
 
@@ -133,19 +145,17 @@ sqlite() { # sqlite <accounts>
 }
 
 tigerbeetle() { # tigerbeetle <accounts>
-    local accounts=$1 mode outstanding began
+    local accounts=$1 mode began
     start_tigerbeetle
     began=$SECONDS
     "$BIN/tbload" seed "$TB_ADDRESS" "$accounts"
     echo "# tigerbeetle: $accounts accounts in $((SECONDS - began)) s" | tee -a "$OUT"
     sleep 3
-    for mode in plain balance; do
-        for outstanding in 1 16 256 1000 10000; do
-            "$BIN/tbload" run "$TB_ADDRESS" "$accounts" spread "$outstanding" "$SECONDS_EACH" "$mode" |
-                tee -a "$OUT"
-        done
+    # shellcheck disable=SC2086 # word splitting joins the lists with one comma
+    for mode in $TB_MODES; do
+        "$BIN/tbload" run "$TB_ADDRESS" "$accounts" spread "$(echo $OUTSTANDING | tr ' ' ,)" \
+            "$SECONDS_EACH" "$mode" "$(echo $CONTENTION | tr ' ' ,)" | tee -a "$OUT"
     done
-    "$BIN/tbload" run "$TB_ADDRESS" "$accounts" hot 10000 "$SECONDS_EACH" plain | tee -a "$OUT"
     finish_tigerbeetle direct "$accounts"
 }
 

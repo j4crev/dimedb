@@ -9,6 +9,10 @@
 //! bench run-debit / spread-debit single-account debits for comparisons with rivals
 //! ```
 //!
+//! For `spread`, `OUTSTANDING` lists how many requests to keep in flight
+//! ("1 16 256 1000 10000"), and `CONTENTION` what share of transfers, in percent,
+//! go from account 0 to account 1 instead of between random accounts ("0").
+//!
 //! Results are printed as `RESULT key=value ...` lines.
 
 use std::fs::{self, File};
@@ -53,7 +57,8 @@ fn main() {
         _ => {
             eprintln!(
                 "usage: bench flush <dir> | bench run|run-debit <dir> [seconds] \
-                 | bench recover <dir> | bench spread|spread-debit <dir> <accounts> [seconds]"
+                 | bench recover <dir> | bench spread|spread-debit <dir> <accounts> [seconds] \
+                 (spread reads OUTSTANDING and CONTENTION, see the top of bench.rs)"
             );
             std::process::exit(2);
         }
@@ -513,7 +518,36 @@ fn peak_rss_mb() -> u64 {
 }
 
 /// Experiment E: writes spread across many accounts, with request IDs that expire.
+/// The numbers in an environment variable, split on spaces or commas.
+fn numbers(name: &str, default: &str) -> Vec<u64> {
+    let value = std::env::var(name).unwrap_or_else(|_| default.to_string());
+    let numbers: Vec<u64> = value
+        .split([' ', ','])
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            word.parse()
+                .unwrap_or_else(|_| panic!("{name} must be a list of numbers"))
+        })
+        .collect();
+    assert!(!numbers.is_empty(), "{name} is empty");
+    numbers
+}
+
 fn spread(dir: &Path, accounts: u64, seconds: u64, workload: Workload) {
+    let levels = numbers("OUTSTANDING", "1 16 256 1000 10000");
+    let contentions = numbers("CONTENTION", "0");
+    assert!(
+        levels.iter().all(|&n| n > 0),
+        "OUTSTANDING must be positive"
+    );
+    assert!(
+        contentions.iter().all(|&c| c <= 100),
+        "CONTENTION is a percentage, 0 to 100"
+    );
+    assert!(
+        workload.is_transfer() || contentions.iter().all(|&c| c == 0),
+        "CONTENTION is for transfers, not spread-debit"
+    );
     let mut options = Options::default();
     options.limits.retry_window_ms = Some(600_000);
     let db = fresh(dir, options);
@@ -548,10 +582,14 @@ fn spread(dir: &Path, accounts: u64, seconds: u64, workload: Workload) {
         random
     };
     let mut confirmed = 0;
-    let loads: Vec<(usize, Load, dimedb::engine::Stats)> = [1, 16, 256, 1000, 10_000]
-        .into_iter()
-        .map(|outstanding| {
-            let load = measure(&db, outstanding, seconds, workload, || {
+    let mut loads: Vec<(u64, u64, Load, dimedb::engine::Stats)> = Vec::new();
+    for &contention in &contentions {
+        for &outstanding in &levels {
+            let load = measure(&db, outstanding as usize, seconds, workload, || {
+                made += 1;
+                if workload.is_transfer() && draw() % 100 < contention {
+                    return (timed_id(made), 0, 1);
+                }
                 let source = draw() % accounts;
                 let destination = if workload.is_transfer() {
                     let other = draw() % (accounts - 1);
@@ -559,13 +597,12 @@ fn spread(dir: &Path, accounts: u64, seconds: u64, workload: Workload) {
                 } else {
                     0
                 };
-                made += 1;
                 (timed_id(made), source, destination)
             });
             confirmed += load.confirmed;
-            (outstanding, load, db.stats())
-        })
-        .collect();
+            loads.push((contention, outstanding, load, db.stats()));
+        }
+    }
     let initial = u128::from(accounts) * u128::from(START);
     let moved = u128::from(confirmed);
     let verify = |db: &Engine<App>| {
@@ -603,9 +640,9 @@ fn spread(dir: &Path, accounts: u64, seconds: u64, workload: Workload) {
     verify(&db);
     drop(db);
     fs::remove_dir_all(dir).unwrap();
-    for (outstanding, load, stats) in loads {
+    for (contention, outstanding, load, stats) in loads {
         println!(
-            "RESULT system=dimedb scenario=spread{} accounts={accounts} mode=group outstanding={outstanding} {}={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} peak_rss_mb={rss} snapshot_ms={} snapshot_mb={} snapshots={} full_snapshots={} full_snapshot_ms={} snapshots_total_mb={snapshots_mb} verified=yes",
+            "RESULT system=dimedb scenario=spread{} accounts={accounts} contention={contention} mode=group outstanding={outstanding} {}={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} peak_rss_mb={rss} snapshot_ms={} snapshot_mb={} snapshots={} full_snapshots={} full_snapshot_ms={} snapshots_total_mb={snapshots_mb} verified=yes",
             workload.suffix(),
             workload.rate("ops_s"),
             load.per_second,
