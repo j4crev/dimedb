@@ -112,7 +112,7 @@ finish_tigerbeetle() {
 }
 
 dimedb() { # dimedb <accounts>
-    "$BIN/bench" spread "$WORK/dimedb" "$1" "$SECONDS_EACH" | tee -a "$OUT"
+    "$BIN/bench" spread-debit "$WORK/dimedb" "$1" "$SECONDS_EACH" | tee -a "$OUT"
 }
 
 sqlite() { # sqlite <accounts>

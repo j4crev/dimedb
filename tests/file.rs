@@ -69,6 +69,92 @@ fn survives_a_restart_and_answers_retries_once() {
     assert_eq!(db.call(2, CREATE), Ok(Outcome::IdConflict));
 }
 
+#[test]
+fn transfer_updates_both_accounts_once_across_restart() {
+    let dir = dir("transfer");
+    let db = open(&dir);
+    assert_eq!(db.call(1, CREATE), Ok(Outcome::Done(Reply::Ok)));
+    for (id, initial) in [(2, 20), (3, u64::MAX), (4, u64::MAX)] {
+        assert_eq!(
+            db.call(
+                u128::from(id),
+                Command::CreateAccount {
+                    account: id,
+                    balance: initial
+                }
+            ),
+            Ok(Outcome::Done(Reply::Ok))
+        );
+    }
+    // Make room in the balance of account 4, but not in its credited counter.
+    assert_eq!(
+        db.call(
+            5,
+            Command::Debit {
+                account: 4,
+                amount: 20
+            }
+        ),
+        Ok(Outcome::Done(Reply::Balance(u64::MAX - 20)))
+    );
+    let transfer = |to, amount| Command::Transfer {
+        from: 1,
+        to,
+        amount,
+    };
+    let payment = transfer(2, 7);
+    assert_eq!(db.call(6, payment), Ok(Outcome::Done(Reply::Ok)));
+    let verify = |db: &Engine<App>| {
+        db.read(|s| {
+            for (id, balance, credited, debited) in [
+                (1, 999_993, 1_000_000, 7),
+                (2, 27, 27, 0),
+                (3, u64::MAX, u64::MAX, 0),
+                (4, u64::MAX - 20, u64::MAX, 20),
+            ] {
+                let a = s.accounts[&id];
+                assert_eq!(
+                    (a.balance, a.credited, a.debited),
+                    (balance, credited, debited)
+                );
+            }
+        });
+    };
+    for (i, (command, reply)) in [
+        (transfer(1, 1), Reply::Invalid),
+        (transfer(2, 0), Reply::Invalid),
+        (transfer(5, 1), Reply::NoSuchAccount),
+        (
+            Command::Transfer {
+                from: 5,
+                to: 2,
+                amount: 1,
+            },
+            Reply::NoSuchAccount,
+        ),
+        (
+            transfer(2, 1_000_000),
+            Reply::Insufficient { balance: 999_993 },
+        ),
+        (transfer(3, 1), Reply::Invalid),
+        (transfer(4, 1), Reply::Invalid),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            db.call(10 + i as u128, command),
+            Ok(Outcome::Rejected(reply))
+        );
+        verify(&db);
+    }
+    drop(db);
+    let db = open(&dir);
+    verify(&db);
+    assert_eq!(db.call(6, payment), Ok(Outcome::Done(Reply::Ok)));
+    verify(&db);
+}
+
 /// A process being started holds a copy of every open file for a moment, which
 /// must not keep the lock after the database is closed.
 #[test]

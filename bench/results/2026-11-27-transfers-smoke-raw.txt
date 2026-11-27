@@ -1,0 +1,24 @@
+# In-process transfer smoke run: one repetition, 1 s timed per point, 1 s warm-up.
+# run: hot pair, seat rush, and indexed reads among 1M accounts.
+# spread: 10,000 accounts, 10-minute retry window.
+# Linux 6.12.118+deb13-amd64 x86_64; 4 available CPUs; filesystem: tmpfs
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=1 transfers_s=35227 p50_us=26 p99_us=54 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=16 transfers_s=700894 p50_us=14 p99_us=54 batch=5.1 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=64 transfers_s=769514 p50_us=58 p99_us=165 batch=4.8 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=256 transfers_s=774165 p50_us=221 p99_us=416 batch=4.7 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=1000 transfers_s=521706 p50_us=1015 p99_us=3389 batch=5.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=10000 transfers_s=604894 p50_us=15765 p99_us=37356 batch=5.2 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=1 transfers_s=39779 p50_us=23 p99_us=43 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=16 transfers_s=36810 p50_us=456 p99_us=607 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=64 transfers_s=38712 p50_us=1776 p99_us=2153 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=256 transfers_s=42788 p50_us=5597 p99_us=7908 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=1000 transfers_s=41678 p50_us=23025 p99_us=32162 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=10000 transfers_s=41982 p50_us=235087 p99_us=295683 batch=1.0 verified=yes
+RESULT system=dimedb scenario=rush outstanding=10000 total_ms=3.8 winners=500 p50_us=1695 p99_us=2983 verified=yes
+RESULT system=dimedb scenario=rush outstanding=250 total_ms=9.4 winners=500 p50_us=221 p99_us=541 verified=yes
+RESULT system=dimedb scenario=reads-transfer accounts=1000000 read_p50_ns=539 read_p99_block_ns=1118 transfers_s=685688 p50_us=347 p99_us=743 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000 mode=group outstanding=1 transfers_s=32409 p50_us=27 p99_us=64 batch=1.0 reopen_ms=595 fill_s=0 peak_rss_mb=367 snapshot_ms=71 snapshot_mb=0 snapshots=3 full_snapshots=3 full_snapshot_ms=71 snapshots_total_mb=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000 mode=group outstanding=16 transfers_s=513966 p50_us=24 p99_us=86 batch=4.1 reopen_ms=595 fill_s=0 peak_rss_mb=367 snapshot_ms=105 snapshot_mb=0 snapshots=17 full_snapshots=17 full_snapshot_ms=105 snapshots_total_mb=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000 mode=group outstanding=256 transfers_s=467572 p50_us=457 p99_us=1715 batch=4.0 reopen_ms=595 fill_s=0 peak_rss_mb=367 snapshot_ms=102 snapshot_mb=0 snapshots=26 full_snapshots=26 full_snapshot_ms=102 snapshots_total_mb=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000 mode=group outstanding=1000 transfers_s=489275 p50_us=1850 p99_us=2487 batch=3.8 reopen_ms=595 fill_s=0 peak_rss_mb=367 snapshot_ms=96 snapshot_mb=0 snapshots=41 full_snapshots=41 full_snapshot_ms=96 snapshots_total_mb=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000 mode=group outstanding=10000 transfers_s=507713 p50_us=18818 p99_us=34780 batch=4.4 reopen_ms=595 fill_s=0 peak_rss_mb=367 snapshot_ms=100 snapshot_mb=0 snapshots=55 full_snapshots=55 full_snapshot_ms=100 snapshots_total_mb=0 verified=yes

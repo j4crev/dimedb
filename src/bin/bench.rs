@@ -2,10 +2,11 @@
 //!
 //! ```text
 //! bench flush <dir>              time fdatasync on this disk
-//! bench run   <dir> [seconds]    the three experiments
+//! bench run <dir> [seconds]      transfers on a hot pair, seat rush, and reads under transfer load
 //! bench recover <dir>            how long opening takes, and what snapshots cost
 //! bench spread <dir> <accounts> [seconds]
-//!                                debits of random accounts among many
+//!                                transfers between distinct random accounts
+//! bench run-debit / spread-debit single-account debits for comparisons with rivals
 //! ```
 //!
 //! Results are printed as `RESULT key=value ...` lines.
@@ -23,42 +24,122 @@ use dimedb::{Engine, Limits, Options, Outcome, completions};
 
 const START: u64 = 1_000_000_000_000;
 const HOT: u64 = 1;
+const DESTINATION: u64 = 2;
 const WARMUP: Duration = Duration::from_secs(1);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match args[..] {
+    match args.as_slice() {
         ["flush", dir] => flush(Path::new(dir)),
-        ["run", dir] => run(Path::new(dir), 5),
-        ["run", dir, seconds] => run(Path::new(dir), seconds.parse().expect("seconds")),
+        [mode @ ("run" | "run-debit"), dir, seconds @ ..] if seconds.len() <= 1 => {
+            run(Path::new(dir), duration(seconds), Workload::for_mode(mode));
+        }
         ["recover", dir] => recover(Path::new(dir)),
-        ["spread", dir, accounts] => spread(Path::new(dir), accounts.parse().expect("accounts"), 5),
-        ["spread", dir, accounts, seconds] => spread(
-            Path::new(dir),
-            accounts.parse().expect("accounts"),
-            seconds.parse().expect("seconds"),
-        ),
+        [
+            mode @ ("spread" | "spread-debit"),
+            dir,
+            accounts,
+            seconds @ ..,
+        ] if seconds.len() <= 1 => {
+            let workload = Workload::for_mode(mode);
+            let accounts = accounts.parse().expect("accounts");
+            if accounts < if workload.is_transfer() { 2 } else { 1 } {
+                eprintln!("spread needs at least two accounts (spread-debit needs one)");
+                std::process::exit(2);
+            }
+            spread(Path::new(dir), accounts, duration(seconds), workload);
+        }
         _ => {
             eprintln!(
-                "usage: bench flush <dir> | bench run <dir> [seconds] | bench recover <dir> \
-                 | bench spread <dir> <accounts> [seconds]"
+                "usage: bench flush <dir> | bench run|run-debit <dir> [seconds] \
+                 | bench recover <dir> | bench spread|spread-debit <dir> <accounts> [seconds]"
             );
             std::process::exit(2);
         }
     }
 }
 
-fn run(dir: &Path, seconds: u64) {
+fn duration(seconds: &[&str]) -> u64 {
+    let seconds = seconds.first().map_or(5, |v| v.parse().expect("seconds"));
+    assert!(seconds > 0, "seconds must be positive");
+    seconds
+}
+
+#[derive(Clone, Copy)]
+enum Workload {
+    Debit,
+    Transfer,
+}
+
+impl Workload {
+    fn for_mode(mode: &str) -> Self {
+        if mode.ends_with("-debit") {
+            Self::Debit
+        } else {
+            Self::Transfer
+        }
+    }
+
+    fn is_transfer(self) -> bool {
+        matches!(self, Self::Transfer)
+    }
+
+    fn command(self, from: u64, to: u64) -> Command {
+        match self {
+            Self::Debit => Command::Debit {
+                account: from,
+                amount: 1,
+            },
+            Self::Transfer => Command::Transfer {
+                from,
+                to,
+                amount: 1,
+            },
+        }
+    }
+
+    fn expect_reply(self, outcome: Outcome<Reply>) {
+        assert!(
+            matches!(
+                (self, &outcome),
+                (Self::Debit, Outcome::Done(Reply::Balance(_)))
+                    | (Self::Transfer, Outcome::Done(Reply::Ok))
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    fn suffix(self) -> &'static str {
+        if self.is_transfer() { "-transfer" } else { "" }
+    }
+
+    fn rate(self, debit_field: &'static str) -> &'static str {
+        if self.is_transfer() {
+            "transfers_s"
+        } else {
+            debit_field
+        }
+    }
+}
+
+fn run(dir: &Path, seconds: u64, workload: Workload) {
     for (mode, max_batch_ops) in [("group", usize::MAX), ("single", 1)] {
         for outstanding in [1, 16, 64, 256, 1000, 10_000] {
-            hot(&dir.join("hot"), mode, max_batch_ops, outstanding, seconds);
+            hot(
+                &dir.join("hot"),
+                mode,
+                max_batch_ops,
+                outstanding,
+                seconds,
+                workload,
+            );
         }
     }
     for outstanding in [10_000, 250] {
         rush(&dir.join("rush"), outstanding);
     }
-    reads(&dir.join("reads"), seconds);
+    reads(&dir.join("reads"), seconds, workload);
 }
 
 /// The value `p` percent of the way up a sorted list.
@@ -107,7 +188,7 @@ fn done(db: &Engine<App>, id: u128, command: Command) {
 }
 
 struct Load {
-    /// Debits confirmed, warm-up and tail included.
+    /// Requests confirmed, warm-up and tail included.
     confirmed: u64,
     per_second: u64,
     p50_us: u64,
@@ -115,27 +196,28 @@ struct Load {
     mean_batch: f64,
 }
 
-/// Debits one account, keeping `outstanding` requests in flight.
-fn debit_loop(db: &Engine<App>, outstanding: usize, seconds: u64) -> Load {
+/// Keeps `outstanding` requests in flight, all with the same source and destination.
+fn hot_load(db: &Engine<App>, outstanding: usize, seconds: u64, workload: Workload) -> Load {
     let mut next_id: u128 = 1000;
-    debits(db, outstanding, seconds, || {
+    measure(db, outstanding, seconds, workload, || {
         next_id += 1;
-        (next_id, HOT)
+        (next_id, HOT, DESTINATION)
     })
 }
 
-/// Debits 1 at a time, keeping `outstanding` requests in flight. `next` gives
-/// each its request ID and account.
-fn debits(
+/// Measures requests after warm-up. `next` gives each its ID and two accounts
+/// (a debit ignores the destination). Drains all the replies before returning.
+fn measure(
     db: &Engine<App>,
     outstanding: usize,
     seconds: u64,
-    mut next: impl FnMut() -> (u128, u64),
+    workload: Workload,
+    mut next: impl FnMut() -> (u128, u64, u64),
 ) -> Load {
     let (to, from) = completions();
     let mut send = |slot: usize| {
-        let (id, account) = next();
-        let command = Command::Debit { account, amount: 1 };
+        let (id, source, destination) = next();
+        let command = workload.command(source, destination);
         db.submit(id, command, slot as u64, to.clone())
             .expect("running");
     };
@@ -156,10 +238,7 @@ fn debits(
     let mut last = None;
     while in_flight > 0 {
         let (slot, outcome) = from.recv_timeout(Duration::from_secs(30)).expect("a reply");
-        assert!(
-            matches!(outcome, Outcome::Done(Reply::Balance(_))),
-            "{outcome:?}"
-        );
+        workload.expect_reply(outcome);
         confirmed += 1;
         let slot = slot as usize;
         let now = Instant::now();
@@ -187,8 +266,37 @@ fn debits(
     }
 }
 
-/// Experiment A: every request debits the same account.
-fn hot(dir: &Path, mode: &str, max_batch_ops: usize, outstanding: usize, seconds: u64) {
+fn verify_hot(db: &Engine<App>, load: &Load, workload: Workload) {
+    db.read(|s| {
+        let source = s.accounts[&HOT];
+        assert_eq!(
+            (source.balance, source.credited, source.debited),
+            (START - load.confirmed, START, load.confirmed)
+        );
+        if workload.is_transfer() {
+            let destination = s.accounts[&DESTINATION];
+            let want = START + load.confirmed;
+            assert_eq!(
+                (
+                    destination.balance,
+                    destination.credited,
+                    destination.debited
+                ),
+                (want, want, 0)
+            );
+        }
+    });
+}
+
+/// Experiment A: every request hits the same source (and the same destination for transfers).
+fn hot(
+    dir: &Path,
+    mode: &str,
+    max_batch_ops: usize,
+    outstanding: usize,
+    seconds: u64,
+    workload: Workload,
+) {
     let options = Options {
         limits: Limits {
             max_batch_ops,
@@ -202,17 +310,31 @@ fn hot(dir: &Path, mode: &str, max_batch_ops: usize, outstanding: usize, seconds
         balance: START,
     };
     done(&db, 1, create);
-    let load = debit_loop(&db, outstanding, seconds);
-    let want = START - load.confirmed;
-    assert_eq!(db.read(|s| s.accounts[&HOT].balance), want);
+    if workload.is_transfer() {
+        done(
+            &db,
+            2,
+            Command::CreateAccount {
+                account: DESTINATION,
+                balance: START,
+            },
+        );
+    }
+    let load = hot_load(&db, outstanding, seconds, workload);
+    verify_hot(&db, &load, workload);
     drop(db);
     let db: Engine<App> = Engine::open(dir, options).expect("reopen");
-    assert_eq!(db.read(|s| s.accounts[&HOT].balance), want, "after reopen");
+    verify_hot(&db, &load, workload);
     drop(db);
     fs::remove_dir_all(dir).unwrap();
     println!(
-        "RESULT system=dimedb scenario=hot mode={mode} outstanding={outstanding} ops_s={} p50_us={} p99_us={} batch={:.1} verified=yes",
-        load.per_second, load.p50_us, load.p99_us, load.mean_batch
+        "RESULT system=dimedb scenario=hot{} mode={mode} outstanding={outstanding} {}={} p50_us={} p99_us={} batch={:.1} verified=yes",
+        workload.suffix(),
+        workload.rate("ops_s"),
+        load.per_second,
+        load.p50_us,
+        load.p99_us,
+        load.mean_batch
     );
 }
 
@@ -289,8 +411,8 @@ fn rush(dir: &Path, outstanding: usize) {
     );
 }
 
-/// Experiment C: indexed reads among a million accounts while one is debited.
-fn reads(dir: &Path, seconds: u64) {
+/// Experiment C: indexed reads among a million accounts under hot write load.
+fn reads(dir: &Path, seconds: u64, workload: Workload) {
     const ACCOUNTS: u64 = 1_000_000;
     const BLOCK: u64 = 100;
     let options = Options::default();
@@ -328,15 +450,27 @@ fn reads(dir: &Path, seconds: u64) {
             }
             samples
         });
-        let load = debit_loop(&db, 256, seconds);
+        let load = hot_load(&db, 256, seconds, workload);
         stop.store(true, Ordering::Relaxed);
         (load, reader.join().expect("reader"))
     });
     samples.sort_unstable();
+    verify_hot(&db, &load, workload);
+    // Legacy output keeps the same fields as the old debit comparison.
+    let write_latency = if workload.is_transfer() {
+        format!(
+            " p50_us={} p99_us={} verified=yes",
+            load.p50_us, load.p99_us
+        )
+    } else {
+        String::new()
+    };
     println!(
-        "RESULT system=dimedb scenario=reads accounts={ACCOUNTS} read_p50_ns={} read_p99_block_ns={} writes_s={}",
+        "RESULT system=dimedb scenario=reads{} accounts={ACCOUNTS} read_p50_ns={} read_p99_block_ns={} {}={}{write_latency}",
+        workload.suffix(),
         percentile(&samples, 50),
         percentile(&samples, 99),
+        workload.rate("writes_s"),
         load.per_second
     );
     drop(db);
@@ -378,9 +512,8 @@ fn peak_rss_mb() -> u64 {
     kib >> 10
 }
 
-/// Experiment E: debits of random accounts among many, with request IDs that
-/// expire, as the server has them.
-fn spread(dir: &Path, accounts: u64, seconds: u64) {
+/// Experiment E: writes spread across many accounts, with request IDs that expire.
+fn spread(dir: &Path, accounts: u64, seconds: u64, workload: Workload) {
     let mut options = Options::default();
     options.limits.retry_window_ms = Some(600_000);
     let db = fresh(dir, options);
@@ -408,32 +541,54 @@ fn spread(dir: &Path, accounts: u64, seconds: u64) {
     settle(dir);
 
     let mut random = 0x9e3779b97f4a7c15u64;
+    let mut draw = || {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random
+    };
     let mut confirmed = 0;
     let loads: Vec<(usize, Load, dimedb::engine::Stats)> = [1, 16, 256, 1000, 10_000]
         .into_iter()
         .map(|outstanding| {
-            let load = debits(&db, outstanding, seconds, || {
-                random ^= random << 13;
-                random ^= random >> 7;
-                random ^= random << 17;
+            let load = measure(&db, outstanding, seconds, workload, || {
+                let source = draw() % accounts;
+                let destination = if workload.is_transfer() {
+                    let other = draw() % (accounts - 1);
+                    other + u64::from(other >= source)
+                } else {
+                    0
+                };
                 made += 1;
-                (timed_id(made), random % accounts)
+                (timed_id(made), source, destination)
             });
             confirmed += load.confirmed;
             (outstanding, load, db.stats())
         })
         .collect();
-    let want = u128::from(accounts) * u128::from(START) - u128::from(confirmed);
-    let total = |db: &Engine<App>| {
+    let initial = u128::from(accounts) * u128::from(START);
+    let moved = u128::from(confirmed);
+    let verify = |db: &Engine<App>| {
         db.read(|s| {
             assert_eq!(s.accounts.len() as u64, accounts);
-            s.accounts
-                .values()
-                .map(|a| u128::from(a.balance))
-                .sum::<u128>()
-        })
+            let (mut balance, mut credited, mut debited) = (0u128, 0u128, 0u128);
+            for a in s.accounts.values() {
+                assert_eq!(a.credited.checked_sub(a.debited), Some(a.balance));
+                balance += u128::from(a.balance);
+                credited += u128::from(a.credited);
+                debited += u128::from(a.debited);
+            }
+            assert_eq!(debited, moved);
+            if workload.is_transfer() {
+                assert_eq!(credited, initial + moved);
+                assert_eq!(balance, initial);
+            } else {
+                assert_eq!(credited, initial);
+                assert_eq!(balance, initial - moved);
+            }
+        });
     };
-    assert_eq!(total(&db), want);
+    verify(&db);
     let rss = peak_rss_mb();
     drop(db);
     let snapshots_mb = files(dir)
@@ -445,12 +600,14 @@ fn spread(dir: &Path, accounts: u64, seconds: u64) {
     let begin = Instant::now();
     let db: Engine<App> = Engine::open(dir, options).expect("reopen");
     let reopen_ms = begin.elapsed().as_millis();
-    assert_eq!(total(&db), want, "after reopen");
+    verify(&db);
     drop(db);
     fs::remove_dir_all(dir).unwrap();
     for (outstanding, load, stats) in loads {
         println!(
-            "RESULT system=dimedb scenario=spread accounts={accounts} mode=group outstanding={outstanding} ops_s={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} peak_rss_mb={rss} snapshot_ms={} snapshot_mb={} snapshots={} full_snapshots={} full_snapshot_ms={} snapshots_total_mb={snapshots_mb} verified=yes",
+            "RESULT system=dimedb scenario=spread{} accounts={accounts} mode=group outstanding={outstanding} {}={} p50_us={} p99_us={} batch={:.1} reopen_ms={reopen_ms} fill_s={fill_s} peak_rss_mb={rss} snapshot_ms={} snapshot_mb={} snapshots={} full_snapshots={} full_snapshot_ms={} snapshots_total_mb={snapshots_mb} verified=yes",
+            workload.suffix(),
+            workload.rate("ops_s"),
             load.per_second,
             load.p50_us,
             load.p99_us,

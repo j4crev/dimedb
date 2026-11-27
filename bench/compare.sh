@@ -200,7 +200,7 @@ for rep in $(seq "$REPS"); do
     for system in $SYSTEMS; do
         case $system in
         dimedb)
-            "$BENCH" run "$DATA/dimedb-$$" "$SECONDS_EACH" | tee -a "$OUT"
+            "$BENCH" run-debit "$DATA/dimedb-$$" "$SECONDS_EACH" | tee -a "$OUT"
             rmdir "$DATA/dimedb-$$"
             ;;
         sqlite)

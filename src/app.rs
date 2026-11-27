@@ -124,6 +124,9 @@ pub enum Command {
     /// Takes a share of whatever the balance is ([`fee`]).
     #[dimedb(tag = 8)]
     Fee { account: u64, per_million: u64 },
+    /// Moves money between two different accounts in one request.
+    #[dimedb(tag = 9)]
+    Transfer { from: u64, to: u64, amount: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
@@ -270,6 +273,49 @@ impl Program for App {
                     ..old
                 };
                 Accept(vec![account(id, now)], Reply::Balance(balance))
+            }
+            Command::Transfer { from, to, amount } => {
+                if from == to || amount == 0 {
+                    return Reject(Reply::Invalid);
+                }
+                let (Some(&source), Some(&destination)) =
+                    (state.accounts.get(&from), state.accounts.get(&to))
+                else {
+                    return Reject(Reply::NoSuchAccount);
+                };
+                let Some(source_balance) = source.balance.checked_sub(amount) else {
+                    return Reject(Reply::Insufficient {
+                        balance: source.balance,
+                    });
+                };
+                let (Some(debited), Some(destination_balance), Some(credited)) = (
+                    source.debited.checked_add(amount),
+                    destination.balance.checked_add(amount),
+                    destination.credited.checked_add(amount),
+                ) else {
+                    return Reject(Reply::Invalid);
+                };
+                Accept(
+                    vec![
+                        account(
+                            from,
+                            Account {
+                                balance: source_balance,
+                                debited,
+                                ..source
+                            },
+                        ),
+                        account(
+                            to,
+                            Account {
+                                balance: destination_balance,
+                                credited,
+                                ..destination
+                            },
+                        ),
+                    ],
+                    Reply::Ok,
+                )
             }
             Command::Credit {
                 account: id,

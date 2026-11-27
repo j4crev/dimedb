@@ -25,7 +25,7 @@ for key, runs in groups.items():
     for name in runs[0]:
         xs = [run[name] for run in runs]
         text = f"{name}={show(statistics.median(xs))}"
-        if name in ("ops_s", "total_ms", "writes_s"):
+        if name in ("ops_s", "total_ms", "writes_s", "transfers_s"):
             text += f" [{show(min(xs))}..{show(max(xs))}]"
         parts.append(text)
     print(" ".join(v for _, v in key), "|", " ".join(parts), f"(n={len(runs)})")

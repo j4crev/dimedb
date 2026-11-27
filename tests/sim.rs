@@ -224,6 +224,26 @@ fn invariants(before: &State, after: &State, command: &Command, now_ms: u64) -> 
                 want = want.checked_sub(*amount).ok_or("overspent")?;
             }
             Command::Credit { account, amount } if account == id => want += amount,
+            Command::Transfer { from, to, amount } => {
+                check!(
+                    from != to && *amount > 0,
+                    "an invalid transfer was accepted"
+                );
+                check!(
+                    before.accounts.contains_key(from) && before.accounts.contains_key(to),
+                    "a transfer with a missing account was accepted"
+                );
+                let old = old.ok_or("a transfer created an account")?;
+                let out = if from == id { *amount } else { 0 };
+                let in_ = if to == id { *amount } else { 0 };
+                want = want.checked_sub(out).ok_or("a transfer overspent")?;
+                want = want.checked_add(in_).ok_or("a transfer overflowed")?;
+                check!(
+                    old.debited.checked_add(out) == Some(account.debited)
+                        && old.credited.checked_add(in_) == Some(account.credited),
+                    "a transfer left the wrong counters on account {id}"
+                );
+            }
             Command::Fee {
                 account,
                 per_million,
@@ -318,8 +338,13 @@ impl Sim {
                 account,
                 per_million: [0, 1, 1000, 500_000, 1_000_000, 2_000_000][rng.below(6) as usize],
             },
-            _ => Command::Credit {
+            80..=89 => Command::Credit {
                 account,
+                amount: rng.below(50),
+            },
+            _ => Command::Transfer {
+                from: account,
+                to: rng.below(ACCOUNTS),
                 amount: rng.below(50),
             },
         }

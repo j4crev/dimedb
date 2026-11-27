@@ -419,6 +419,23 @@ The HTTP server and the axum example do not call `close` yet.
 ## Benchmark
 
 ```sh
+cargo run --release --bin bench -- run data/transfers 5
+cargo run --release --bin bench -- spread data/spread 10000 5
+```
+
+`run` measures a hot pair of accounts, a separate seat rush, and indexed reads
+alongside hot transfers. `spread` picks two distinct accounts
+per transfer. One transfer debits one account and credits the other in one
+request. `transfers_s` counts confirmed transfers, not individual row writes;
+`p50_us` and `p99_us` time a request through its reply. The timed window omits
+warm-up and the drain, but the balance checks include both. The hot and spread
+tests check the balances and counters again after reopening. Use throwaway
+paths: the benchmark deletes its database directories.
+
+The rival comparisons still measure single-account debits on `run-debit` and
+`spread-debit`, not transfers. The old numbers below are not transfer results.
+
+```sh
 bench/compare-http.sh     # over HTTP, with Postgres, Redis and TigerBeetle; needs Docker and 4 CPUs; about 40 minutes
 bench/compare.sh          # in-process, with SQLite, Postgres and Redis; needs Docker; about 20 minutes
 bench/compare-scale.sh    # in-process, millions of accounts: dimeDB, SQLite, TigerBeetle; about 30 minutes
