@@ -1,0 +1,181 @@
+# commit c1ee202: SYSTEMS=tigerbeetle, 10,000 accounts, 3 repetitions of 5 s, one configuration after another
+# TB_CLIENTS=1 TB_WRITERS=1
+# 2026-11-27T17:36:52+00:00 reps=3 seconds=5 accounts=10000
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=1 TB_WRITERS=1 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# repetition 1, load before: 1.45 1.50 1.04
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 0 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=80882 p50_us=3044 p99_us=5575 p999_us=7123 max_us=9068 cpu_us=20.13 server_cores=1.63 load_cores=1.12 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=78707 transfers_s=7919 p50_us=3046 p99_us=6864 p999_us=13627 max_us=17425 cpu_us=20.79 server_cores=1.64 load_cores=1.03 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=50506 p50_us=3521 p99_us=30861 p999_us=43171 max_us=44991 cpu_us=26.49 server_cores=1.34 load_cores=0.71 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=54825 p50_us=3301 p99_us=26989 p999_us=34185 max_us=37755 cpu_us=25.21 server_cores=1.38 load_cores=0.77 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=55220 p50_us=3408 p99_us=25950 p999_us=29164 max_us=31616 cpu_us=25.72 server_cores=1.42 load_cores=0.77 checked_accounts=10000 verified=yes
+# repetition 2, load before: 3.36 1.96 1.22
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 0 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=82287 p50_us=2991 p99_us=5472 p999_us=6622 max_us=8467 cpu_us=19.37 server_cores=1.59 load_cores=1.10 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=72745 transfers_s=7205 p50_us=3308 p99_us=7160 p999_us=12436 max_us=18638 cpu_us=22.38 server_cores=1.63 load_cores=1.05 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=47227 p50_us=3946 p99_us=30271 p999_us=35246 max_us=36921 cpu_us=28.84 server_cores=1.36 load_cores=0.69 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=53254 p50_us=3384 p99_us=28452 p999_us=31980 max_us=33754 cpu_us=25.16 server_cores=1.34 load_cores=0.71 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=53945 p50_us=3392 p99_us=26919 p999_us=32328 max_us=34357 cpu_us=25.69 server_cores=1.39 load_cores=0.79 checked_accounts=10000 verified=yes
+# repetition 3, load before: 4.07 2.33 1.38
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 1 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=83356 p50_us=2933 p99_us=5587 p999_us=6899 max_us=9529 cpu_us=18.91 server_cores=1.58 load_cores=1.09 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=77109 transfers_s=7779 p50_us=3094 p99_us=6850 p999_us=13326 max_us=15670 cpu_us=20.80 server_cores=1.60 load_cores=1.07 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=46794 p50_us=4030 p99_us=30877 p999_us=36102 max_us=40785 cpu_us=28.81 server_cores=1.35 load_cores=0.66 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=52547 p50_us=3440 p99_us=28766 p999_us=32951 max_us=38751 cpu_us=26.19 server_cores=1.38 load_cores=0.74 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=56761 p50_us=3102 p99_us=26975 p999_us=32886 max_us=35499 cpu_us=24.38 server_cores=1.38 load_cores=0.76 checked_accounts=10000 verified=yes
+# TB_CLIENTS=2 TB_WRITERS=2
+# 2026-11-27T17:39:03+00:00 reps=3 seconds=5 accounts=10000
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=2 TB_WRITERS=2 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# repetition 1, load before: 4.82 2.73 1.55
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 1 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=73527 p50_us=3381 p99_us=6095 p999_us=7864 max_us=10158 cpu_us=23.66 server_cores=1.74 load_cores=1.11 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=69935 transfers_s=7017 p50_us=3514 p99_us=7140 p999_us=14270 max_us=17503 cpu_us=23.39 server_cores=1.64 load_cores=1.05 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=47426 p50_us=3964 p99_us=21443 p999_us=30616 max_us=42872 cpu_us=31.46 server_cores=1.49 load_cores=0.74 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=46628 p50_us=4038 p99_us=20988 p999_us=36608 max_us=44067 cpu_us=32.98 server_cores=1.54 load_cores=0.76 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=51655 p50_us=3737 p99_us=18484 p999_us=31560 max_us=40496 cpu_us=28.73 server_cores=1.48 load_cores=0.78 checked_accounts=10000 verified=yes
+# repetition 2, load before: 4.40 2.91 1.67
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 1 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=78208 p50_us=3179 p99_us=5618 p999_us=7353 max_us=11223 cpu_us=22.27 server_cores=1.74 load_cores=1.13 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=62131 transfers_s=6213 p50_us=3948 p99_us=8112 p999_us=15249 max_us=21752 cpu_us=26.52 server_cores=1.65 load_cores=0.93 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=49663 p50_us=3796 p99_us=20493 p999_us=33571 max_us=43204 cpu_us=29.72 server_cores=1.48 load_cores=0.78 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=50336 p50_us=3766 p99_us=19037 p999_us=32645 max_us=49531 cpu_us=29.20 server_cores=1.47 load_cores=0.77 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=50022 p50_us=3919 p99_us=19750 p999_us=34508 max_us=43813 cpu_us=29.59 server_cores=1.48 load_cores=0.78 checked_accounts=10000 verified=yes
+# repetition 3, load before: 4.28 3.06 1.77
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 1 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=80951 p50_us=3054 p99_us=5597 p999_us=6981 max_us=9064 cpu_us=21.17 server_cores=1.71 load_cores=1.08 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=67066 transfers_s=6705 p50_us=3665 p99_us=7485 p999_us=15483 max_us=20405 cpu_us=24.01 server_cores=1.61 load_cores=1.04 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=46138 p50_us=4175 p99_us=20079 p999_us=29961 max_us=39193 cpu_us=31.25 server_cores=1.44 load_cores=0.78 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=48827 p50_us=3835 p99_us=19681 p999_us=32820 max_us=46076 cpu_us=29.90 server_cores=1.46 load_cores=0.77 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=51004 p50_us=3704 p99_us=20579 p999_us=30654 max_us=42564 cpu_us=29.45 server_cores=1.50 load_cores=0.79 checked_accounts=10000 verified=yes
+# TB_CLIENTS=4 TB_WRITERS=4
+# 2026-11-27T17:41:06+00:00 reps=3 seconds=5 accounts=10000
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=4 TB_WRITERS=4 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# repetition 1, load before: 3.26 2.93 1.78
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 0 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=53679 p50_us=4329 p99_us=8280 p999_us=83906 max_us=259060 cpu_us=29.73 server_cores=1.60 load_cores=0.93 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=45214 transfers_s=4568 p50_us=5477 p99_us=11087 p999_us=20224 max_us=32657 cpu_us=34.77 server_cores=1.57 load_cores=0.78 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=39361 p50_us=5103 p99_us=22048 p999_us=44615 max_us=51517 cpu_us=38.52 server_cores=1.52 load_cores=0.78 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=41651 p50_us=4857 p99_us=21607 p999_us=38438 max_us=45217 cpu_us=36.78 server_cores=1.53 load_cores=0.75 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=43865 p50_us=4720 p99_us=17037 p999_us=37939 max_us=47175 cpu_us=34.65 server_cores=1.52 load_cores=0.74 checked_accounts=10000 verified=yes
+# repetition 2, load before: 2.95 2.88 1.81
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 0 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=61096 p50_us=4090 p99_us=7044 p999_us=8618 max_us=10839 cpu_us=27.66 server_cores=1.69 load_cores=0.96 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=50641 transfers_s=5039 p50_us=4907 p99_us=10346 p999_us=16450 max_us=19990 cpu_us=30.65 server_cores=1.55 load_cores=0.81 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=39614 p50_us=5044 p99_us=22430 p999_us=41167 max_us=49382 cpu_us=38.98 server_cores=1.54 load_cores=0.75 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=38426 p50_us=5378 p99_us=20147 p999_us=41829 max_us=54758 cpu_us=40.34 server_cores=1.55 load_cores=0.70 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=45185 p50_us=4618 p99_us=15529 p999_us=35537 max_us=44722 cpu_us=34.13 server_cores=1.54 load_cores=0.78 checked_accounts=10000 verified=yes
+# repetition 3, load before: 3.66 3.05 1.92
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 1 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=55867 p50_us=4495 p99_us=7428 p999_us=8833 max_us=13448 cpu_us=31.25 server_cores=1.75 load_cores=0.91 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=51529 transfers_s=5187 p50_us=4829 p99_us=9468 p999_us=16945 max_us=22946 cpu_us=29.85 server_cores=1.54 load_cores=0.83 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=40800 p50_us=4901 p99_us=20434 p999_us=40533 max_us=47305 cpu_us=37.84 server_cores=1.54 load_cores=0.72 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=41254 p50_us=4845 p99_us=20543 p999_us=41956 max_us=52440 cpu_us=37.43 server_cores=1.54 load_cores=0.71 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=40118 p50_us=5304 p99_us=17105 p999_us=36403 max_us=42422 cpu_us=39.08 server_cores=1.57 load_cores=0.81 checked_accounts=10000 verified=yes
+# TB_CLIENTS=8 TB_WRITERS=8
+# 2026-11-27T17:43:12+00:00 reps=3 seconds=5 accounts=10000
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=8 TB_WRITERS=8 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# repetition 1, load before: 4.07 3.19 2.01
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 0 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=39110 p50_us=6437 p99_us=10887 p999_us=13961 max_us=16696 cpu_us=42.24 server_cores=1.65 load_cores=0.81 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=30754 transfers_s=3084 p50_us=8125 p99_us=14881 p999_us=19906 max_us=22994 cpu_us=46.04 server_cores=1.42 load_cores=0.67 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=28783 p50_us=8010 p99_us=28100 p999_us=41799 max_us=55899 cpu_us=53.99 server_cores=1.55 load_cores=0.71 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=32075 p50_us=7220 p99_us=23470 p999_us=38833 max_us=53583 cpu_us=48.70 server_cores=1.56 load_cores=0.66 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=30621 p50_us=7578 p99_us=25096 p999_us=40367 max_us=53562 cpu_us=50.49 server_cores=1.55 load_cores=0.64 checked_accounts=10000 verified=yes
+# repetition 2, load before: 3.37 3.13 2.05
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 1 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=39568 p50_us=6408 p99_us=9813 p999_us=11948 max_us=13891 cpu_us=41.75 server_cores=1.65 load_cores=0.76 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=30891 transfers_s=3104 p50_us=8085 p99_us=15094 p999_us=20206 max_us=26078 cpu_us=48.10 server_cores=1.49 load_cores=0.65 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=27735 p50_us=8369 p99_us=28385 p999_us=41878 max_us=54962 cpu_us=56.10 server_cores=1.56 load_cores=0.62 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=32010 p50_us=7220 p99_us=24223 p999_us=40340 max_us=56662 cpu_us=48.11 server_cores=1.54 load_cores=0.65 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=30381 p50_us=7764 p99_us=25022 p999_us=40948 max_us=55516 cpu_us=52.53 server_cores=1.60 load_cores=0.65 checked_accounts=10000 verified=yes
+# repetition 3, load before: 4.42 3.41 2.18
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 0 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=36800 p50_us=6891 p99_us=10465 p999_us=13235 max_us=16150 cpu_us=47.01 server_cores=1.73 load_cores=0.75 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=31951 transfers_s=3153 p50_us=7842 p99_us=14789 p999_us=19632 max_us=24065 cpu_us=45.51 server_cores=1.45 load_cores=0.67 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=26180 p50_us=8819 p99_us=29863 p999_us=48794 max_us=62141 cpu_us=57.45 server_cores=1.50 load_cores=0.62 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=28655 p50_us=8159 p99_us=23326 p999_us=40958 max_us=57520 cpu_us=55.00 server_cores=1.58 load_cores=0.64 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=31906 p50_us=7372 p99_us=23551 p999_us=38476 max_us=50422 cpu_us=48.77 server_cores=1.56 load_cores=0.66 checked_accounts=10000 verified=yes
+# TB_CLIENTS=4 TB_WRITERS=1
+# 2026-11-27T17:45:20+00:00 reps=3 seconds=5 accounts=10000
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=4 TB_WRITERS=1 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# repetition 1, load before: 4.07 3.43 2.25
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 1 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=66827 p50_us=3758 p99_us=6311 p999_us=7852 max_us=10510 cpu_us=26.04 server_cores=1.74 load_cores=1.05 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=56055 transfers_s=5653 p50_us=4402 p99_us=9104 p999_us=15029 max_us=22994 cpu_us=29.90 server_cores=1.68 load_cores=0.93 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=51944 p50_us=3441 p99_us=30122 p999_us=34927 max_us=37991 cpu_us=25.87 server_cores=1.34 load_cores=0.74 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=48663 p50_us=3655 p99_us=30838 p999_us=76694 max_us=81459 cpu_us=28.36 server_cores=1.38 load_cores=0.72 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=49772 p50_us=3726 p99_us=28389 p999_us=36823 max_us=41881 cpu_us=27.93 server_cores=1.39 load_cores=0.76 checked_accounts=10000 verified=yes
+# repetition 2, load before: 4.35 3.60 2.35
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 0 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=63532 p50_us=3920 p99_us=7051 p999_us=8890 max_us=12074 cpu_us=26.41 server_cores=1.68 load_cores=1.03 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=57443 transfers_s=5698 p50_us=4305 p99_us=9137 p999_us=13997 max_us=17738 cpu_us=28.86 server_cores=1.66 load_cores=0.98 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=44948 p50_us=4130 p99_us=31262 p999_us=36514 max_us=39207 cpu_us=28.57 server_cores=1.28 load_cores=0.71 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=51008 p50_us=3558 p99_us=29381 p999_us=36229 max_us=40144 cpu_us=26.35 server_cores=1.34 load_cores=0.74 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=50612 p50_us=3597 p99_us=29164 p999_us=38994 max_us=41474 cpu_us=27.74 server_cores=1.40 load_cores=0.75 checked_accounts=10000 verified=yes
+# repetition 3, load before: 4.42 3.66 2.43
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 0 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=60015 p50_us=4155 p99_us=7508 p999_us=10035 max_us=13032 cpu_us=28.89 server_cores=1.73 load_cores=1.01 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=52283 transfers_s=5194 p50_us=4687 p99_us=9654 p999_us=16378 max_us=18677 cpu_us=31.37 server_cores=1.64 load_cores=0.92 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=48687 p50_us=3716 p99_us=30534 p999_us=35325 max_us=38434 cpu_us=27.32 server_cores=1.33 load_cores=0.70 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=53885 p50_us=3320 p99_us=28766 p999_us=34492 max_us=37339 cpu_us=24.79 server_cores=1.34 load_cores=0.71 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=52617 p50_us=3591 p99_us=26550 p999_us=29466 max_us=32795 cpu_us=26.76 server_cores=1.41 load_cores=0.75 checked_accounts=10000 verified=yes
+# TB_CLIENTS=16 TB_WRITERS=16
+# 2026-11-27T17:47:25+00:00 reps=3 seconds=5 accounts=10000
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=16 TB_WRITERS=16 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# repetition 1, load before: 3.65 3.57 2.45
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 1 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=23399 p50_us=10873 p99_us=16354 p999_us=18976 max_us=21533 cpu_us=62.74 server_cores=1.47 load_cores=0.61 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=18249 transfers_s=1845 p50_us=13670 p99_us=24587 p999_us=30404 max_us=35111 cpu_us=69.92 server_cores=1.28 load_cores=0.54 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=19113 p50_us=12956 p99_us=33208 p999_us=44511 max_us=49000 cpu_us=73.87 server_cores=1.41 load_cores=0.56 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=18768 p50_us=12804 p99_us=42286 p999_us=59051 max_us=66829 cpu_us=76.09 server_cores=1.43 load_cores=0.54 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=20130 p50_us=12462 p99_us=25546 p999_us=30804 max_us=33858 cpu_us=71.24 server_cores=1.43 load_cores=0.57 checked_accounts=10000 verified=yes
+# repetition 2, load before: 4.08 3.67 2.54
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 1 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=22675 p50_us=11180 p99_us=18043 p999_us=20930 max_us=24242 cpu_us=64.65 server_cores=1.47 load_cores=0.64 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=18488 transfers_s=1855 p50_us=13478 p99_us=24259 p999_us=28174 max_us=30242 cpu_us=69.34 server_cores=1.28 load_cores=0.56 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=18405 p50_us=13490 p99_us=33412 p999_us=40557 max_us=43708 cpu_us=77.70 server_cores=1.43 load_cores=0.54 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=19101 p50_us=12700 p99_us=42816 p999_us=53414 max_us=59901 cpu_us=73.40 server_cores=1.40 load_cores=0.56 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=19682 p50_us=12738 p99_us=26919 p999_us=33461 max_us=37041 cpu_us=71.23 server_cores=1.40 load_cores=0.52 checked_accounts=10000 verified=yes
+# repetition 3, load before: 3.95 3.66 2.59
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 2 s
+RESULT system=tigerbeetle accounts=10000 scenario=read connections=256 rate=0 ops_s=22813 p50_us=11149 p99_us=16906 p999_us=19518 max_us=21291 cpu_us=64.09 server_cores=1.46 load_cores=0.60 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=mixed-transfer connections=256 rate=0 contention=0 ops_s=18131 transfers_s=1797 p50_us=13788 p99_us=24116 p999_us=29967 max_us=33172 cpu_us=70.60 server_cores=1.28 load_cores=0.54 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=0 transfers_s=19360 p50_us=12754 p99_us=33392 p999_us=41726 max_us=45303 cpu_us=73.45 server_cores=1.42 load_cores=0.54 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=spread-transfer connections=256 rate=0 contention=90 transfers_s=19615 p50_us=12293 p99_us=41809 p999_us=54963 max_us=59029 cpu_us=72.19 server_cores=1.42 load_cores=0.56 checked_accounts=10000 verified=yes
+RESULT system=tigerbeetle accounts=10000 scenario=hot-transfer connections=256 rate=0 contention=0 transfers_s=19684 p50_us=12719 p99_us=26150 p999_us=31074 max_us=32982 cpu_us=72.85 server_cores=1.43 load_cores=0.58 checked_accounts=10000 verified=yes

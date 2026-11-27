@@ -1,0 +1,434 @@
+# 2026-11-27T17:36:34+00:00 commit c1ee202 plus temporary timing lines (SNAP) in src/store.rs, not committed
+# CONTENTION="0 10 50 90" OUTSTANDING="1 1000 10000" SAMPLE=1 bench spread, 10000000 accounts, 5 s per load
+SNAP whole up_to=1 ms=250
+SNAP delta up_to=2 logs=1 merge=false deltas_before=0 merge_ms=0 logs_ms=526 encode_ms=10 bytes_mb=23 chain_mb=23 whole_mb=21 given_up=true
+SNAP whole up_to=2 ms=305
+SNAP delta up_to=3 logs=1 merge=false deltas_before=0 merge_ms=0 logs_ms=368 encode_ms=11 bytes_mb=23 chain_mb=23 whole_mb=44 given_up=false
+SNAP delta up_to=3 write_ms=20
+SNAP delta up_to=4 logs=1 merge=false deltas_before=1 merge_ms=0 logs_ms=332 encode_ms=13 bytes_mb=23 chain_mb=46 whole_mb=44 given_up=true
+SNAP whole up_to=4 ms=700
+SNAP delta up_to=5 logs=1 merge=false deltas_before=0 merge_ms=0 logs_ms=402 encode_ms=8 bytes_mb=23 chain_mb=23 whole_mb=88 given_up=false
+SNAP delta up_to=5 write_ms=23
+SNAP delta up_to=6 logs=1 merge=false deltas_before=1 merge_ms=0 logs_ms=362 encode_ms=12 bytes_mb=23 chain_mb=46 whole_mb=88 given_up=false
+SNAP delta up_to=6 write_ms=51
+SNAP delta up_to=7 logs=1 merge=false deltas_before=2 merge_ms=0 logs_ms=377 encode_ms=9 bytes_mb=23 chain_mb=70 whole_mb=88 given_up=false
+SNAP delta up_to=7 write_ms=49
+SNAP delta up_to=8 logs=1 merge=false deltas_before=3 merge_ms=0 logs_ms=492 encode_ms=10 bytes_mb=23 chain_mb=93 whole_mb=88 given_up=true
+SNAP whole up_to=8 ms=1353
+SNAP delta up_to=10 logs=2 merge=false deltas_before=0 merge_ms=0 logs_ms=829 encode_ms=21 bytes_mb=46 chain_mb=46 whole_mb=175 given_up=false
+SNAP delta up_to=10 write_ms=40
+SNAP delta up_to=12 logs=2 merge=false deltas_before=1 merge_ms=0 logs_ms=810 encode_ms=39 bytes_mb=46 chain_mb=93 whole_mb=175 given_up=false
+SNAP delta up_to=12 write_ms=97
+SNAP delta up_to=13 logs=1 merge=false deltas_before=2 merge_ms=0 logs_ms=329 encode_ms=9 bytes_mb=23 chain_mb=116 whole_mb=175 given_up=false
+SNAP delta up_to=13 write_ms=48
+LOAD t_ms=0 contention=0 outstanding=1
+SAMPLE t_ms=0 changes=10000000 rotations=13 snapshots=11 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=250 changes=10001037 rotations=13 snapshots=11 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=500 changes=10002091 rotations=14 snapshots=11 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=750 changes=10003201 rotations=14 snapshots=11 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2562
+SNAP delta up_to=14 logs=1 merge=false deltas_before=3 merge_ms=0 logs_ms=390 encode_ms=9 bytes_mb=21 chain_mb=137 whole_mb=175 given_up=false
+SNAP delta up_to=14 write_ms=47
+SAMPLE t_ms=1000 changes=10004319 rotations=14 snapshots=12 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=1251 changes=10005427 rotations=14 snapshots=12 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=1501 changes=10006583 rotations=14 snapshots=12 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=1751 changes=10007705 rotations=14 snapshots=12 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=2001 changes=10008754 rotations=14 snapshots=12 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=2251 changes=10009888 rotations=14 snapshots=12 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=2501 changes=10011032 rotations=14 snapshots=12 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=2752 changes=10012111 rotations=14 snapshots=12 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=3002 changes=10013129 rotations=14 snapshots=12 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=3252 changes=10014255 rotations=14 snapshots=12 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=3502 changes=10015425 rotations=14 snapshots=12 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=3752 changes=10016572 rotations=14 snapshots=12 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=4002 changes=10017642 rotations=14 snapshots=12 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SNAP delta up_to=15 logs=1 merge=false deltas_before=4 merge_ms=0 logs_ms=39 encode_ms=0 bytes_mb=1 chain_mb=138 whole_mb=175 given_up=false
+SNAP delta up_to=15 write_ms=2
+SAMPLE t_ms=4253 changes=10018696 rotations=15 snapshots=13 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2522
+SAMPLE t_ms=4503 changes=10019801 rotations=15 snapshots=13 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2523
+SAMPLE t_ms=4753 changes=10020864 rotations=15 snapshots=13 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2523
+SAMPLE t_ms=5003 changes=10021931 rotations=15 snapshots=13 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2523
+SAMPLE t_ms=5253 changes=10022957 rotations=15 snapshots=13 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2523
+SAMPLE t_ms=5503 changes=10024000 rotations=15 snapshots=13 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2523
+SAMPLE t_ms=5753 changes=10025019 rotations=15 snapshots=13 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2523
+LOAD t_ms=6000 contention=0 outstanding=1000
+SAMPLE t_ms=6004 changes=10026646 rotations=15 snapshots=13 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2523
+SAMPLE t_ms=6254 changes=10111895 rotations=15 snapshots=13 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2523
+SAMPLE t_ms=6504 changes=10207484 rotations=15 snapshots=13 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2523
+SAMPLE t_ms=6754 changes=10296119 rotations=16 snapshots=13 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2523
+SAMPLE t_ms=7004 changes=10382910 rotations=16 snapshots=13 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2523
+SNAP delta up_to=16 logs=1 merge=false deltas_before=5 merge_ms=0 logs_ms=279 encode_ms=7 bytes_mb=16 chain_mb=155 whole_mb=175 given_up=false
+SNAP delta up_to=16 write_ms=15
+SAMPLE t_ms=7254 changes=10473201 rotations=16 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2523
+SAMPLE t_ms=7505 changes=10566106 rotations=16 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2524
+SAMPLE t_ms=7755 changes=10661491 rotations=16 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2527
+SAMPLE t_ms=8005 changes=10754256 rotations=16 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2528
+SAMPLE t_ms=8255 changes=10841544 rotations=17 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2531
+SAMPLE t_ms=8505 changes=10927364 rotations=17 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2564
+SAMPLE t_ms=8755 changes=11018764 rotations=17 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2631
+SNAP delta up_to=17 logs=1 merge=false deltas_before=6 merge_ms=0 logs_ms=673 encode_ms=11 bytes_mb=31 chain_mb=186 whole_mb=175 given_up=true
+SAMPLE t_ms=9006 changes=11110583 rotations=17 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2564
+SAMPLE t_ms=9256 changes=11212997 rotations=17 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2774
+SAMPLE t_ms=9506 changes=11286370 rotations=17 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2598
+SAMPLE t_ms=9756 changes=11388158 rotations=18 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2670
+SAMPLE t_ms=10006 changes=11480882 rotations=18 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2746
+SAMPLE t_ms=10257 changes=11580023 rotations=18 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2799
+SAMPLE t_ms=10507 changes=11681943 rotations=18 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2799
+SAMPLE t_ms=10757 changes=11738726 rotations=18 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2849
+SAMPLE t_ms=11007 changes=11817661 rotations=18 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2863
+SAMPLE t_ms=11257 changes=11858959 rotations=19 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2941
+SAMPLE t_ms=11507 changes=11953464 rotations=19 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=3113
+SAMPLE t_ms=11757 changes=12050167 rotations=19 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=3169
+SAMPLE t_ms=12008 changes=12136448 rotations=19 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=3171
+LOAD t_ms=12013 contention=0 outstanding=10000
+SAMPLE t_ms=12258 changes=12237949 rotations=19 snapshots=14 full_snapshots=4 stalls=0 stalled_ms=0 rss_mb=2866
+SNAP whole up_to=17 ms=3323
+SAMPLE t_ms=12508 changes=12337797 rotations=19 snapshots=15 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2699
+SAMPLE t_ms=12758 changes=12419926 rotations=20 snapshots=15 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2724
+SAMPLE t_ms=13008 changes=12519755 rotations=20 snapshots=15 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2820
+SAMPLE t_ms=13258 changes=12610869 rotations=20 snapshots=15 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2846
+SAMPLE t_ms=13509 changes=12659255 rotations=20 snapshots=15 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3023
+SAMPLE t_ms=13759 changes=12724992 rotations=20 snapshots=15 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3072
+SNAP delta up_to=19 logs=2 merge=false deltas_before=0 merge_ms=0 logs_ms=1283 encode_ms=28 bytes_mb=60 chain_mb=60 whole_mb=305 given_up=false
+SNAP delta up_to=19 write_ms=118
+SAMPLE t_ms=14009 changes=12821970 rotations=20 snapshots=15 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2998
+SAMPLE t_ms=14259 changes=12926400 rotations=21 snapshots=16 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2834
+SAMPLE t_ms=14509 changes=13025652 rotations=21 snapshots=16 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2825
+SAMPLE t_ms=14759 changes=13120349 rotations=21 snapshots=16 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2860
+SAMPLE t_ms=15010 changes=13202687 rotations=21 snapshots=16 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2953
+SAMPLE t_ms=15260 changes=13302245 rotations=21 snapshots=16 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2981
+SAMPLE t_ms=15510 changes=13407009 rotations=22 snapshots=16 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3067
+SAMPLE t_ms=15760 changes=13503961 rotations=22 snapshots=16 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3147
+SNAP delta up_to=21 logs=2 merge=false deltas_before=1 merge_ms=0 logs_ms=1416 encode_ms=27 bytes_mb=59 chain_mb=120 whole_mb=305 given_up=false
+SNAP delta up_to=21 write_ms=124
+SAMPLE t_ms=16010 changes=13596282 rotations=22 snapshots=16 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2997
+SAMPLE t_ms=16260 changes=13697545 rotations=22 snapshots=17 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2833
+SAMPLE t_ms=16511 changes=13790817 rotations=22 snapshots=17 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2833
+SAMPLE t_ms=16761 changes=13885002 rotations=22 snapshots=17 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2863
+SAMPLE t_ms=17011 changes=13985124 rotations=23 snapshots=17 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2957
+SNAP delta up_to=22 logs=1 merge=false deltas_before=2 merge_ms=0 logs_ms=567 encode_ms=14 bytes_mb=31 chain_mb=152 whole_mb=305 given_up=false
+SNAP delta up_to=22 write_ms=39
+SAMPLE t_ms=17261 changes=14071763 rotations=23 snapshots=18 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2835
+SAMPLE t_ms=17511 changes=14163261 rotations=23 snapshots=18 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2836
+SAMPLE t_ms=17761 changes=14255633 rotations=23 snapshots=18 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2921
+SNAP delta up_to=23 logs=1 merge=false deltas_before=3 merge_ms=0 logs_ms=534 encode_ms=16 bytes_mb=32 chain_mb=184 whole_mb=305 given_up=false
+SNAP delta up_to=23 write_ms=30
+SAMPLE t_ms=18012 changes=14337647 rotations=23 snapshots=19 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+LOAD t_ms=18032 contention=10 outstanding=1
+SAMPLE t_ms=18262 changes=14339394 rotations=23 snapshots=19 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=18512 changes=14340415 rotations=23 snapshots=19 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=18762 changes=14341447 rotations=24 snapshots=19 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=19012 changes=14342611 rotations=24 snapshots=19 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2873
+SNAP delta up_to=24 logs=1 merge=false deltas_before=4 merge_ms=0 logs_ms=352 encode_ms=14 bytes_mb=28 chain_mb=212 whole_mb=305 given_up=false
+SNAP delta up_to=24 write_ms=58
+SAMPLE t_ms=19263 changes=14343699 rotations=24 snapshots=20 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=19513 changes=14344769 rotations=24 snapshots=20 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=19763 changes=14345834 rotations=24 snapshots=20 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=20013 changes=14346967 rotations=24 snapshots=20 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=20263 changes=14348031 rotations=24 snapshots=20 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=20513 changes=14349200 rotations=24 snapshots=20 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=20764 changes=14350351 rotations=24 snapshots=20 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=21014 changes=14351482 rotations=24 snapshots=20 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=21264 changes=14352612 rotations=24 snapshots=20 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=21514 changes=14353724 rotations=24 snapshots=20 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=21764 changes=14354896 rotations=24 snapshots=20 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=22014 changes=14356048 rotations=24 snapshots=20 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=22265 changes=14357143 rotations=25 snapshots=20 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SNAP delta up_to=25 logs=1 merge=false deltas_before=5 merge_ms=0 logs_ms=42 encode_ms=0 bytes_mb=0 chain_mb=213 whole_mb=305 given_up=false
+SNAP delta up_to=25 write_ms=1
+SAMPLE t_ms=22515 changes=14358151 rotations=25 snapshots=21 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=22765 changes=14359351 rotations=25 snapshots=21 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=23015 changes=14360572 rotations=25 snapshots=21 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=23265 changes=14361712 rotations=25 snapshots=21 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=23515 changes=14362790 rotations=25 snapshots=21 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=23765 changes=14363900 rotations=25 snapshots=21 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+SAMPLE t_ms=24016 changes=14365052 rotations=25 snapshots=21 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2839
+LOAD t_ms=24032 contention=10 outstanding=1000
+SAMPLE t_ms=24266 changes=14445125 rotations=25 snapshots=21 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2874
+SAMPLE t_ms=24516 changes=14479756 rotations=25 snapshots=21 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=2973
+SAMPLE t_ms=24766 changes=14508765 rotations=25 snapshots=21 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3059
+SAMPLE t_ms=25016 changes=14574799 rotations=25 snapshots=21 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3102
+SAMPLE t_ms=25266 changes=14671812 rotations=26 snapshots=21 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3102
+SNAP delta up_to=26 logs=1 merge=false deltas_before=6 merge_ms=0 logs_ms=175 encode_ms=5 bytes_mb=14 chain_mb=228 whole_mb=305 given_up=false
+SNAP delta up_to=26 write_ms=28
+SAMPLE t_ms=25517 changes=14767271 rotations=26 snapshots=22 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3102
+SAMPLE t_ms=25767 changes=14871012 rotations=26 snapshots=22 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3105
+SAMPLE t_ms=26017 changes=14978535 rotations=26 snapshots=22 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3105
+SAMPLE t_ms=26267 changes=15075488 rotations=26 snapshots=22 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3105
+SAMPLE t_ms=26517 changes=15175007 rotations=27 snapshots=22 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3108
+SAMPLE t_ms=26767 changes=15269435 rotations=27 snapshots=22 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3119
+SNAP delta up_to=27 logs=1 merge=false deltas_before=7 merge_ms=0 logs_ms=463 encode_ms=12 bytes_mb=28 chain_mb=256 whole_mb=305 given_up=false
+SAMPLE t_ms=27018 changes=15357969 rotations=27 snapshots=22 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3151
+SNAP delta up_to=27 write_ms=27
+SAMPLE t_ms=27268 changes=15444831 rotations=27 snapshots=23 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3111
+SAMPLE t_ms=27518 changes=15532659 rotations=27 snapshots=23 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3111
+SAMPLE t_ms=27768 changes=15629392 rotations=27 snapshots=23 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3113
+SAMPLE t_ms=28018 changes=15723166 rotations=28 snapshots=23 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3113
+SAMPLE t_ms=28269 changes=15802385 rotations=28 snapshots=23 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3179
+SNAP delta up_to=28 logs=1 merge=false deltas_before=8 merge_ms=0 logs_ms=436 encode_ms=12 bytes_mb=28 chain_mb=285 whole_mb=305 given_up=false
+SNAP delta up_to=28 write_ms=64
+SAMPLE t_ms=28519 changes=15891298 rotations=28 snapshots=23 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3143
+SAMPLE t_ms=28769 changes=15986956 rotations=28 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3143
+SAMPLE t_ms=29019 changes=16085467 rotations=28 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3143
+SAMPLE t_ms=29270 changes=16180021 rotations=29 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3143
+SAMPLE t_ms=29520 changes=16240674 rotations=29 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3179
+SAMPLE t_ms=29770 changes=16311113 rotations=29 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3251
+SNAP delta up_to=29 logs=1 merge=false deltas_before=9 merge_ms=0 logs_ms=446 encode_ms=13 bytes_mb=29 chain_mb=314 whole_mb=305 given_up=true
+SAMPLE t_ms=30020 changes=16407447 rotations=29 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3439
+LOAD t_ms=30046 contention=10 outstanding=10000
+SAMPLE t_ms=30270 changes=16500842 rotations=29 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3618
+SAMPLE t_ms=30521 changes=16600057 rotations=29 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3804
+SAMPLE t_ms=30771 changes=16701062 rotations=30 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3306
+SAMPLE t_ms=31021 changes=16805238 rotations=30 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3306
+SAMPLE t_ms=31271 changes=16903464 rotations=30 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3306
+SAMPLE t_ms=31521 changes=17006190 rotations=30 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3306
+SAMPLE t_ms=31771 changes=17103496 rotations=30 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3306
+SAMPLE t_ms=32022 changes=17166015 rotations=30 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3384
+SAMPLE t_ms=32272 changes=17213434 rotations=30 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3440
+SAMPLE t_ms=32522 changes=17266590 rotations=31 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3442
+SAMPLE t_ms=32772 changes=17361283 rotations=31 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3446
+SAMPLE t_ms=33022 changes=17462356 rotations=31 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3446
+SAMPLE t_ms=33273 changes=17562532 rotations=31 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3420
+SAMPLE t_ms=33523 changes=17663466 rotations=31 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3420
+SAMPLE t_ms=33773 changes=17733057 rotations=31 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3420
+SAMPLE t_ms=34023 changes=17832861 rotations=32 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3420
+SAMPLE t_ms=34273 changes=17938625 rotations=32 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3419
+SAMPLE t_ms=34523 changes=18044729 rotations=32 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3420
+SAMPLE t_ms=34774 changes=18162223 rotations=32 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3422
+SAMPLE t_ms=35024 changes=18255364 rotations=32 snapshots=24 full_snapshots=5 stalls=0 stalled_ms=0 rss_mb=3422
+SAMPLE t_ms=35274 changes=18255588 rotations=33 snapshots=24 full_snapshots=5 stalls=1 stalled_ms=0 rss_mb=3423
+SAMPLE t_ms=35524 changes=18255588 rotations=33 snapshots=24 full_snapshots=5 stalls=1 stalled_ms=0 rss_mb=3423
+SAMPLE t_ms=35774 changes=18255588 rotations=33 snapshots=24 full_snapshots=5 stalls=1 stalled_ms=0 rss_mb=3423
+SAMPLE t_ms=36025 changes=18255588 rotations=33 snapshots=24 full_snapshots=5 stalls=1 stalled_ms=0 rss_mb=3423
+SAMPLE t_ms=36275 changes=18255588 rotations=33 snapshots=24 full_snapshots=5 stalls=1 stalled_ms=0 rss_mb=3423
+SAMPLE t_ms=36525 changes=18255588 rotations=33 snapshots=24 full_snapshots=5 stalls=1 stalled_ms=0 rss_mb=3441
+SAMPLE t_ms=36775 changes=18255588 rotations=33 snapshots=24 full_snapshots=5 stalls=1 stalled_ms=0 rss_mb=3607
+SAMPLE t_ms=37025 changes=18255588 rotations=33 snapshots=24 full_snapshots=5 stalls=1 stalled_ms=0 rss_mb=3729
+SAMPLE t_ms=37276 changes=18255588 rotations=33 snapshots=24 full_snapshots=5 stalls=1 stalled_ms=0 rss_mb=3729
+SAMPLE t_ms=37526 changes=18255588 rotations=33 snapshots=24 full_snapshots=5 stalls=1 stalled_ms=0 rss_mb=3423
+SNAP whole up_to=29 ms=7592
+SAMPLE t_ms=37776 changes=18264254 rotations=33 snapshots=25 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+LOAD t_ms=37783 contention=50 outstanding=1
+SAMPLE t_ms=38026 changes=18265320 rotations=33 snapshots=25 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=38276 changes=18266511 rotations=33 snapshots=25 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3427
+SAMPLE t_ms=38526 changes=18267550 rotations=33 snapshots=25 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3503
+SAMPLE t_ms=38777 changes=18268623 rotations=33 snapshots=25 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3529
+SAMPLE t_ms=39027 changes=18269758 rotations=33 snapshots=25 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3655
+SAMPLE t_ms=39277 changes=18270912 rotations=33 snapshots=25 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3633
+SAMPLE t_ms=39527 changes=18272058 rotations=33 snapshots=25 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3657
+SAMPLE t_ms=39777 changes=18273222 rotations=33 snapshots=25 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3685
+SNAP delta up_to=33 logs=4 merge=false deltas_before=0 merge_ms=0 logs_ms=2011 encode_ms=51 bytes_mb=101 chain_mb=101 whole_mb=305 given_up=false
+SNAP delta up_to=33 write_ms=89
+SAMPLE t_ms=40027 changes=18274214 rotations=33 snapshots=25 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3527
+SAMPLE t_ms=40278 changes=18275334 rotations=33 snapshots=26 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=40528 changes=18276442 rotations=33 snapshots=26 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=40778 changes=18277545 rotations=33 snapshots=26 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=41028 changes=18278790 rotations=33 snapshots=26 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=41278 changes=18279996 rotations=33 snapshots=26 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SNAP delta up_to=34 logs=1 merge=false deltas_before=1 merge_ms=0 logs_ms=40 encode_ms=0 bytes_mb=1 chain_mb=102 whole_mb=305 given_up=false
+SNAP delta up_to=34 write_ms=3
+SAMPLE t_ms=41528 changes=18281094 rotations=34 snapshots=27 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=41778 changes=18282237 rotations=34 snapshots=27 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=42029 changes=18283368 rotations=34 snapshots=27 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=42279 changes=18284561 rotations=34 snapshots=27 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=42529 changes=18285701 rotations=34 snapshots=27 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=42779 changes=18286713 rotations=34 snapshots=27 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=43029 changes=18287794 rotations=34 snapshots=27 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=43279 changes=18288965 rotations=34 snapshots=27 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=43530 changes=18290148 rotations=34 snapshots=27 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=43780 changes=18291317 rotations=34 snapshots=27 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+LOAD t_ms=43783 contention=50 outstanding=1000
+SAMPLE t_ms=44030 changes=18429426 rotations=34 snapshots=27 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=44280 changes=18579429 rotations=35 snapshots=27 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SNAP delta up_to=35 logs=1 merge=false deltas_before=2 merge_ms=0 logs_ms=122 encode_ms=2 bytes_mb=5 chain_mb=108 whole_mb=305 given_up=false
+SNAP delta up_to=35 write_ms=16
+SAMPLE t_ms=44530 changes=18718860 rotations=35 snapshots=28 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=44780 changes=18865151 rotations=35 snapshots=28 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3363
+SAMPLE t_ms=45031 changes=18976589 rotations=35 snapshots=28 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3446
+SAMPLE t_ms=45281 changes=19014192 rotations=36 snapshots=28 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3575
+SNAP delta up_to=36 logs=1 merge=false deltas_before=3 merge_ms=0 logs_ms=351 encode_ms=9 bytes_mb=16 chain_mb=124 whole_mb=305 given_up=false
+SAMPLE t_ms=45531 changes=19063825 rotations=36 snapshots=28 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3692
+SNAP delta up_to=36 write_ms=36
+SAMPLE t_ms=45781 changes=19197275 rotations=36 snapshots=29 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3657
+SAMPLE t_ms=46031 changes=19339985 rotations=36 snapshots=29 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3658
+SAMPLE t_ms=46281 changes=19475388 rotations=36 snapshots=29 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3661
+SAMPLE t_ms=46532 changes=19607902 rotations=37 snapshots=29 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3663
+SAMPLE t_ms=46782 changes=19744692 rotations=37 snapshots=29 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3711
+SNAP delta up_to=37 logs=1 merge=false deltas_before=4 merge_ms=0 logs_ms=345 encode_ms=10 bytes_mb=16 chain_mb=141 whole_mb=305 given_up=false
+SNAP delta up_to=37 write_ms=27
+SAMPLE t_ms=47032 changes=19882913 rotations=37 snapshots=30 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3663
+SAMPLE t_ms=47282 changes=20016317 rotations=37 snapshots=30 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3667
+SAMPLE t_ms=47532 changes=20097038 rotations=38 snapshots=30 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3733
+SNAP delta up_to=38 logs=1 merge=false deltas_before=5 merge_ms=0 logs_ms=334 encode_ms=9 bytes_mb=16 chain_mb=157 whole_mb=305 given_up=false
+SAMPLE t_ms=47783 changes=20221089 rotations=38 snapshots=30 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3774
+SNAP delta up_to=38 write_ms=21
+SAMPLE t_ms=48033 changes=20345996 rotations=38 snapshots=31 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3733
+SAMPLE t_ms=48283 changes=20468525 rotations=38 snapshots=31 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3734
+SAMPLE t_ms=48533 changes=20596795 rotations=39 snapshots=31 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3737
+SAMPLE t_ms=48783 changes=20725610 rotations=39 snapshots=31 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3778
+SNAP delta up_to=39 logs=1 merge=false deltas_before=6 merge_ms=0 logs_ms=366 encode_ms=9 bytes_mb=16 chain_mb=174 whole_mb=305 given_up=false
+SNAP delta up_to=39 write_ms=37
+SAMPLE t_ms=49033 changes=20863961 rotations=39 snapshots=32 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3737
+SAMPLE t_ms=49284 changes=20948619 rotations=39 snapshots=32 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3777
+SAMPLE t_ms=49534 changes=20991870 rotations=39 snapshots=32 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3874
+SAMPLE t_ms=49784 changes=21115922 rotations=40 snapshots=32 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3886
+LOAD t_ms=49799 contention=50 outstanding=10000
+SAMPLE t_ms=50034 changes=21246528 rotations=40 snapshots=32 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3880
+SNAP delta up_to=40 logs=1 merge=false deltas_before=7 merge_ms=0 logs_ms=312 encode_ms=9 bytes_mb=16 chain_mb=190 whole_mb=305 given_up=false
+SNAP delta up_to=40 write_ms=17
+SAMPLE t_ms=50284 changes=21377758 rotations=40 snapshots=33 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3868
+SAMPLE t_ms=50534 changes=21521220 rotations=40 snapshots=33 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3868
+SAMPLE t_ms=50785 changes=21658950 rotations=41 snapshots=33 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3868
+SAMPLE t_ms=51035 changes=21787650 rotations=41 snapshots=33 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3909
+SNAP delta up_to=41 logs=1 merge=false deltas_before=8 merge_ms=0 logs_ms=394 encode_ms=10 bytes_mb=16 chain_mb=206 whole_mb=305 given_up=false
+SNAP delta up_to=41 write_ms=35
+SAMPLE t_ms=51285 changes=21909245 rotations=41 snapshots=34 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3870
+SAMPLE t_ms=51535 changes=22042605 rotations=41 snapshots=34 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3873
+SAMPLE t_ms=51785 changes=22170244 rotations=42 snapshots=34 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3873
+SAMPLE t_ms=52035 changes=22290455 rotations=42 snapshots=34 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3916
+SNAP delta up_to=42 logs=1 merge=false deltas_before=9 merge_ms=0 logs_ms=349 encode_ms=9 bytes_mb=16 chain_mb=222 whole_mb=305 given_up=false
+SNAP delta up_to=42 write_ms=36
+SAMPLE t_ms=52286 changes=22410822 rotations=42 snapshots=35 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3875
+SAMPLE t_ms=52536 changes=22533884 rotations=42 snapshots=35 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3876
+SAMPLE t_ms=52786 changes=22661752 rotations=43 snapshots=35 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3877
+SAMPLE t_ms=53036 changes=22761491 rotations=43 snapshots=35 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=3974
+SNAP delta up_to=43 logs=1 merge=false deltas_before=10 merge_ms=0 logs_ms=324 encode_ms=8 bytes_mb=16 chain_mb=239 whole_mb=305 given_up=false
+SNAP delta up_to=43 write_ms=15
+SAMPLE t_ms=53286 changes=22792177 rotations=43 snapshots=36 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4023
+SAMPLE t_ms=53536 changes=22818363 rotations=43 snapshots=36 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4132
+SAMPLE t_ms=53787 changes=22868083 rotations=43 snapshots=36 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4207
+SAMPLE t_ms=54037 changes=22977846 rotations=43 snapshots=36 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4219
+SAMPLE t_ms=54287 changes=23093377 rotations=43 snapshots=36 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4219
+SAMPLE t_ms=54537 changes=23210791 rotations=44 snapshots=36 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4219
+SAMPLE t_ms=54787 changes=23328196 rotations=44 snapshots=36 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4261
+SNAP delta up_to=44 logs=1 merge=false deltas_before=11 merge_ms=0 logs_ms=326 encode_ms=8 bytes_mb=16 chain_mb=255 whole_mb=305 given_up=false
+SNAP delta up_to=44 write_ms=34
+SAMPLE t_ms=55037 changes=23445518 rotations=44 snapshots=37 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4221
+SAMPLE t_ms=55288 changes=23571099 rotations=44 snapshots=37 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=55538 changes=23700905 rotations=45 snapshots=37 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=55788 changes=23823466 rotations=45 snapshots=37 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4302
+SNAP delta up_to=45 logs=1 merge=false deltas_before=12 merge_ms=0 logs_ms=337 encode_ms=8 bytes_mb=16 chain_mb=271 whole_mb=305 given_up=false
+LOAD t_ms=55820 contention=90 outstanding=1
+SNAP delta up_to=45 write_ms=35
+SAMPLE t_ms=56038 changes=23829866 rotations=45 snapshots=38 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=56288 changes=23830889 rotations=45 snapshots=38 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=56539 changes=23831894 rotations=45 snapshots=38 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=56789 changes=23833012 rotations=45 snapshots=38 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=57039 changes=23834126 rotations=45 snapshots=38 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=57289 changes=23835276 rotations=45 snapshots=38 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=57539 changes=23836489 rotations=45 snapshots=38 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=57789 changes=23837768 rotations=45 snapshots=38 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=58040 changes=23838934 rotations=45 snapshots=38 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SNAP delta up_to=46 logs=1 merge=false deltas_before=13 merge_ms=0 logs_ms=113 encode_ms=3 bytes_mb=6 chain_mb=277 whole_mb=305 given_up=false
+SNAP delta up_to=46 write_ms=7
+SAMPLE t_ms=58290 changes=23840033 rotations=46 snapshots=39 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=58540 changes=23841172 rotations=46 snapshots=39 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=58790 changes=23842268 rotations=46 snapshots=39 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=59040 changes=23843331 rotations=46 snapshots=39 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=59290 changes=23844585 rotations=46 snapshots=39 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=59540 changes=23845881 rotations=46 snapshots=39 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=59791 changes=23847024 rotations=46 snapshots=39 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=60041 changes=23848224 rotations=46 snapshots=39 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=60291 changes=23849413 rotations=46 snapshots=39 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=60541 changes=23850630 rotations=46 snapshots=39 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=60791 changes=23851841 rotations=46 snapshots=39 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=61041 changes=23852973 rotations=46 snapshots=39 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=61292 changes=23854184 rotations=46 snapshots=39 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=61542 changes=23855327 rotations=46 snapshots=39 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SNAP delta up_to=47 logs=1 merge=false deltas_before=14 merge_ms=0 logs_ms=37 encode_ms=0 bytes_mb=0 chain_mb=278 whole_mb=305 given_up=false
+SNAP delta up_to=47 write_ms=1
+SAMPLE t_ms=61792 changes=23856406 rotations=47 snapshots=40 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+LOAD t_ms=61821 contention=90 outstanding=1000
+SAMPLE t_ms=62042 changes=24042021 rotations=47 snapshots=40 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=62292 changes=24244918 rotations=47 snapshots=40 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=62542 changes=24440244 rotations=48 snapshots=40 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SNAP delta up_to=48 logs=1 merge=false deltas_before=15 merge_ms=0 logs_ms=177 encode_ms=3 bytes_mb=3 chain_mb=281 whole_mb=305 given_up=false
+SNAP delta up_to=48 write_ms=6
+SAMPLE t_ms=62793 changes=24645823 rotations=48 snapshots=41 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=63043 changes=24854421 rotations=49 snapshots=41 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4223
+SAMPLE t_ms=63293 changes=25068472 rotations=49 snapshots=41 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4324
+SAMPLE t_ms=63543 changes=25283875 rotations=49 snapshots=41 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4389
+SAMPLE t_ms=63793 changes=25495914 rotations=50 snapshots=41 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4452
+SAMPLE t_ms=64043 changes=25702944 rotations=50 snapshots=41 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4492
+SAMPLE t_ms=64294 changes=25884866 rotations=50 snapshots=41 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4568
+SAMPLE t_ms=64544 changes=26035738 rotations=51 snapshots=41 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4560
+SAMPLE t_ms=64794 changes=26295136 rotations=51 snapshots=41 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4594
+SAMPLE t_ms=65044 changes=26430369 rotations=52 snapshots=41 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4520
+SAMPLE t_ms=65294 changes=26658062 rotations=52 snapshots=41 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4585
+SAMPLE t_ms=65544 changes=26845980 rotations=52 snapshots=41 full_snapshots=6 stalls=1 stalled_ms=2647 rss_mb=4726
+SAMPLE t_ms=65795 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4809
+SAMPLE t_ms=66045 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4887
+SAMPLE t_ms=66295 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4756
+SAMPLE t_ms=66545 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4778
+SAMPLE t_ms=66795 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4800
+SAMPLE t_ms=67046 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4822
+SAMPLE t_ms=67296 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4844
+SAMPLE t_ms=67546 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4864
+SAMPLE t_ms=67796 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4886
+SAMPLE t_ms=68046 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4906
+SAMPLE t_ms=68297 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4930
+SAMPLE t_ms=68547 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4986
+SNAP delta up_to=49 logs=1 merge=true deltas_before=16 merge_ms=5121 logs_ms=250 encode_ms=302 bytes_mb=199 chain_mb=199 whole_mb=305 given_up=false
+SAMPLE t_ms=68797 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=5160
+SAMPLE t_ms=69047 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=5160
+SNAP delta up_to=49 write_ms=327
+SAMPLE t_ms=69297 changes=26928760 rotations=53 snapshots=41 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4589
+SAMPLE t_ms=69548 changes=26928760 rotations=53 snapshots=42 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4261
+SAMPLE t_ms=69798 changes=26928760 rotations=53 snapshots=42 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4261
+SAMPLE t_ms=70048 changes=26928760 rotations=53 snapshots=42 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4261
+SAMPLE t_ms=70298 changes=26928760 rotations=53 snapshots=42 full_snapshots=6 stalls=2 stalled_ms=2647 rss_mb=4261
+LOAD t_ms=70542 contention=90 outstanding=10000
+SAMPLE t_ms=70548 changes=26929760 rotations=53 snapshots=42 full_snapshots=6 stalls=2 stalled_ms=7397 rss_mb=4244
+SAMPLE t_ms=70799 changes=27166573 rotations=53 snapshots=42 full_snapshots=6 stalls=2 stalled_ms=7397 rss_mb=4296
+SAMPLE t_ms=71049 changes=27404011 rotations=53 snapshots=42 full_snapshots=6 stalls=2 stalled_ms=7397 rss_mb=4348
+SAMPLE t_ms=71299 changes=27456368 rotations=54 snapshots=42 full_snapshots=6 stalls=3 stalled_ms=7397 rss_mb=4405
+SNAP delta up_to=53 logs=4 merge=false deltas_before=1 merge_ms=0 logs_ms=730 encode_ms=11 bytes_mb=13 chain_mb=212 whole_mb=305 given_up=false
+SNAP delta up_to=53 write_ms=13
+SAMPLE t_ms=71549 changes=27596973 rotations=54 snapshots=43 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4246
+SNAP delta up_to=54 logs=1 merge=false deltas_before=2 merge_ms=0 logs_ms=171 encode_ms=3 bytes_mb=3 chain_mb=215 whole_mb=305 given_up=false
+SNAP delta up_to=54 write_ms=5
+SAMPLE t_ms=71799 changes=27754755 rotations=54 snapshots=44 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4355
+SAMPLE t_ms=72049 changes=27930507 rotations=54 snapshots=44 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4395
+SAMPLE t_ms=72300 changes=28161163 rotations=55 snapshots=44 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4418
+SNAP delta up_to=55 logs=1 merge=false deltas_before=3 merge_ms=0 logs_ms=154 encode_ms=3 bytes_mb=3 chain_mb=219 whole_mb=305 given_up=false
+SNAP delta up_to=55 write_ms=4
+SAMPLE t_ms=72550 changes=28372347 rotations=55 snapshots=45 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4401
+SAMPLE t_ms=72800 changes=28573457 rotations=56 snapshots=45 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4401
+SNAP delta up_to=56 logs=1 merge=false deltas_before=4 merge_ms=0 logs_ms=171 encode_ms=3 bytes_mb=3 chain_mb=222 whole_mb=305 given_up=false
+SNAP delta up_to=56 write_ms=4
+SAMPLE t_ms=73050 changes=28773072 rotations=56 snapshots=46 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4403
+SAMPLE t_ms=73300 changes=28991485 rotations=56 snapshots=46 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4405
+SNAP delta up_to=57 logs=1 merge=false deltas_before=5 merge_ms=0 logs_ms=152 encode_ms=3 bytes_mb=3 chain_mb=225 whole_mb=305 given_up=false
+SAMPLE t_ms=73550 changes=29214208 rotations=57 snapshots=46 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4406
+SNAP delta up_to=57 write_ms=4
+SAMPLE t_ms=73801 changes=29426851 rotations=57 snapshots=47 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4409
+SAMPLE t_ms=74051 changes=29561560 rotations=58 snapshots=47 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4518
+SNAP delta up_to=58 logs=1 merge=false deltas_before=6 merge_ms=0 logs_ms=169 encode_ms=3 bytes_mb=3 chain_mb=229 whole_mb=305 given_up=false
+SNAP delta up_to=58 write_ms=8
+SAMPLE t_ms=74301 changes=29591140 rotations=58 snapshots=48 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4652
+SAMPLE t_ms=74551 changes=29633087 rotations=58 snapshots=48 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4767
+SAMPLE t_ms=74801 changes=29836566 rotations=58 snapshots=48 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4792
+SAMPLE t_ms=75051 changes=30042765 rotations=58 snapshots=48 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4794
+SAMPLE t_ms=75302 changes=30256185 rotations=59 snapshots=48 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4796
+SNAP delta up_to=59 logs=1 merge=false deltas_before=7 merge_ms=0 logs_ms=190 encode_ms=3 bytes_mb=3 chain_mb=232 whole_mb=305 given_up=false
+SNAP delta up_to=59 write_ms=4
+SAMPLE t_ms=75552 changes=30458864 rotations=59 snapshots=49 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4796
+SAMPLE t_ms=75802 changes=30649241 rotations=60 snapshots=49 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4798
+SNAP delta up_to=60 logs=1 merge=false deltas_before=8 merge_ms=0 logs_ms=155 encode_ms=3 bytes_mb=3 chain_mb=236 whole_mb=305 given_up=false
+SNAP delta up_to=60 write_ms=4
+SAMPLE t_ms=76052 changes=30864379 rotations=60 snapshots=50 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4800
+SAMPLE t_ms=76302 changes=31073841 rotations=60 snapshots=50 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4802
+SNAP delta up_to=61 logs=1 merge=false deltas_before=9 merge_ms=0 logs_ms=156 encode_ms=3 bytes_mb=3 chain_mb=239 whole_mb=305 given_up=false
+SNAP delta up_to=61 write_ms=4
+SAMPLE t_ms=76552 changes=31280476 rotations=61 snapshots=51 full_snapshots=6 stalls=3 stalled_ms=7701 rss_mb=4804
+RESULT system=dimedb scenario=spread-transfer accounts=10000000 contention=0 mode=group outstanding=1 transfers_s=4340 p50_us=222 p99_us=370 batch=1.0 reopen_ms=8999 fill_s=10 peak_rss_mb=5160 snapshot_ms=43 snapshot_mb=1 snapshots=13 full_snapshots=4 full_snapshot_ms=1916 snapshots_total_mb=544 rotations=2 whole_in_load=0 stalls=0 stalled_ms=0 majflt=0 pswpin=0 pswpout=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000000 contention=0 mode=group outstanding=1000 transfers_s=350993 p50_us=2613 p99_us=6060 batch=225.8 reopen_ms=8999 fill_s=10 peak_rss_mb=5160 snapshot_ms=364 snapshot_mb=16 snapshots=14 full_snapshots=4 full_snapshot_ms=1916 snapshots_total_mb=544 rotations=4 whole_in_load=0 stalls=0 stalled_ms=0 majflt=0 pswpin=0 pswpout=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000000 contention=0 mode=group outstanding=10000 transfers_s=363357 p50_us=25986 p99_us=57746 batch=236.0 reopen_ms=8999 fill_s=10 peak_rss_mb=5160 snapshot_ms=648 snapshot_mb=32 snapshots=19 full_snapshots=5 full_snapshot_ms=4075 snapshots_total_mb=544 rotations=4 whole_in_load=1 stalls=0 stalled_ms=0 majflt=0 pswpin=0 pswpout=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000000 contention=10 mode=group outstanding=1 transfers_s=4486 p50_us=216 p99_us=331 batch=1.0 reopen_ms=8999 fill_s=10 peak_rss_mb=5160 snapshot_ms=46 snapshot_mb=0 snapshots=21 full_snapshots=5 full_snapshot_ms=4075 snapshots_total_mb=544 rotations=2 whole_in_load=0 stalls=0 stalled_ms=0 majflt=0 pswpin=0 pswpout=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000000 contention=10 mode=group outstanding=1000 transfers_s=366286 p50_us=2578 p99_us=6034 batch=246.6 reopen_ms=8999 fill_s=10 peak_rss_mb=5160 snapshot_ms=687 snapshot_mb=28 snapshots=24 full_snapshots=5 full_snapshot_ms=4075 snapshots_total_mb=544 rotations=4 whole_in_load=0 stalls=0 stalled_ms=0 majflt=0 pswpin=0 pswpout=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000000 contention=10 mode=group outstanding=10000 transfers_s=289491 p50_us=24276 p99_us=111259 batch=256.7 reopen_ms=8999 fill_s=10 peak_rss_mb=5160 snapshot_ms=8189 snapshot_mb=305 snapshots=25 full_snapshots=6 full_snapshot_ms=8189 snapshots_total_mb=544 rotations=4 whole_in_load=1 stalls=1 stalled_ms=2647 majflt=0 pswpin=0 pswpout=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000000 contention=50 mode=group outstanding=1 transfers_s=4536 p50_us=212 p99_us=344 batch=1.0 reopen_ms=8999 fill_s=10 peak_rss_mb=5160 snapshot_ms=47 snapshot_mb=1 snapshots=27 full_snapshots=6 full_snapshot_ms=8189 snapshots_total_mb=544 rotations=1 whole_in_load=0 stalls=0 stalled_ms=0 majflt=0 pswpin=0 pswpout=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000000 contention=50 mode=group outstanding=1000 transfers_s=449685 p50_us=1860 p99_us=9560 batch=252.0 reopen_ms=8999 fill_s=10 peak_rss_mb=5160 snapshot_ms=444 snapshot_mb=16 snapshots=32 full_snapshots=6 full_snapshot_ms=8189 snapshots_total_mb=544 rotations=6 whole_in_load=0 stalls=0 stalled_ms=0 majflt=0 pswpin=0 pswpout=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000000 contention=50 mode=group outstanding=10000 transfers_s=432391 p50_us=20294 p99_us=94757 batch=211.0 reopen_ms=8999 fill_s=10 peak_rss_mb=5160 snapshot_ms=401 snapshot_mb=16 snapshots=37 full_snapshots=6 full_snapshot_ms=8189 snapshots_total_mb=544 rotations=5 whole_in_load=0 stalls=0 stalled_ms=0 majflt=0 pswpin=0 pswpout=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000000 contention=90 mode=group outstanding=1 transfers_s=4677 p50_us=207 p99_us=331 batch=1.0 reopen_ms=8999 fill_s=10 peak_rss_mb=5160 snapshot_ms=39 snapshot_mb=0 snapshots=40 full_snapshots=6 full_snapshot_ms=8189 snapshots_total_mb=544 rotations=2 whole_in_load=0 stalls=0 stalled_ms=0 majflt=0 pswpin=0 pswpout=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000000 contention=90 mode=group outstanding=1000 transfers_s=451697 p50_us=1147 p99_us=2116 batch=248.3 reopen_ms=8999 fill_s=10 peak_rss_mb=5160 snapshot_ms=6425 snapshot_mb=199 snapshots=42 full_snapshots=6 full_snapshot_ms=8189 snapshots_total_mb=544 rotations=6 whole_in_load=0 stalls=1 stalled_ms=4750 majflt=0 pswpin=0 pswpout=0 verified=yes
+RESULT system=dimedb scenario=spread-transfer accounts=10000000 contention=90 mode=group outstanding=10000 transfers_s=738074 p50_us=11758 p99_us=72232 batch=235.6 reopen_ms=8999 fill_s=10 peak_rss_mb=5160 snapshot_ms=173 snapshot_mb=3 snapshots=51 full_snapshots=6 full_snapshot_ms=8189 snapshots_total_mb=544 rotations=8 whole_in_load=0 stalls=1 stalled_ms=304 majflt=0 pswpin=0 pswpout=0 verified=yes

@@ -19,7 +19,10 @@
 # PG_CONNECTIONS, PG_BATCHERS, REDIS_CONNECTIONS, TB_CLIENTS and TB_WRITERS tune
 # the rivals. The first TB_WRITERS of the TB_CLIENTS TigerBeetle clients write,
 # in turn, and the others read; if all write, all read too. The defaults come
-# from sweeps (1 to 64, 1 to 4, 1 to 4 and 1 to 32); none was best at every load. TB_CACHE_GRID is TigerBeetle's block cache (4GiB):
+# from sweeps (1 to 64, 1 to 4, 1 to 4 and 1 to 32); none was best at every load.
+# TigerBeetle was swept again with transfers and 1 to 16 clients, all or one of
+# them writing (results/2026-11-27-tb-writers-raw.txt): one client stayed best
+# or close to it. TB_CACHE_GRID is TigerBeetle's block cache (4GiB):
 # it reads its file without the operating system's cache, which Postgres uses.
 # TB_CACHE_ACCOUNTS is its cache of accounts (2GiB, room for 16 million): by
 # default it holds about a million, while dimeDB holds every account in memory.

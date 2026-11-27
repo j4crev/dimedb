@@ -462,6 +462,12 @@ later ones find more transfers already stored.
 | `TB_WRITERS` | `compare-http.sh` | 1; how many of them write, the rest read |
 | `ACCOUNTS` | `compare-http.sh`, `long-run.sh` | 10000 |
 
+TigerBeetle is measured with one client: in a [sweep of 1 to 16
+clients](bench/results/2026-11-27-tb-writers-raw.txt), more of them did not make
+transfers meaningfully faster, and reads mixed with transfers got slower. Two
+writing clients did lower the 99th percentile of transfers, from about 31 to 21
+ms.
+
 At 10 million accounts, TigerBeetle as set up here reserves 8 GiB of memory.
 
 Every system does the same transfer, and each reports `transfers_s`. Over HTTP,
