@@ -24,8 +24,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::{self, Faults, Limits, Outcome, Publisher, Writer, key_time};
 use crate::disk::{Dir, FileDir};
+use crate::feed::{self, ChangeEvent, FeedSubscription};
 use crate::log::OpenError;
 use crate::program::Program;
+use crate::replication::{self, ReplicationReceiver, ReplicationServer, ShipBatch};
 use crate::store::{self, Copied, OpenTimes, Slicer, SnapshotPolicy, Store, Times};
 
 #[derive(Debug, Clone, Copy)]
@@ -349,10 +351,30 @@ struct Shared<P: Program> {
     open: OpenTimes,
     /// Searches the files for a request ID.
     find: Find<P>,
+    /// Live change-feed subscribers, guarded by `has_subscribers` for zero
+    /// overhead when unused.
+    has_subscribers: AtomicBool,
+    subscribers: Mutex<Vec<Sender<ChangeEvent<P>>>>,
+    /// Live replication shippers, guarded by `has_shippers` for zero overhead
+    /// when unused.
+    has_shippers: AtomicBool,
+    shippers: Mutex<Vec<Sender<ShipBatch>>>,
+    /// Backfills committed events from log files for `subscribe_from`.
+    read_feed_from: ReadFeed<P>,
+    /// Starts a TCP log-shipping server for this database's directory.
+    start_repl: StartRepl,
 }
 
 type Find<P> =
     Box<dyn Fn(u128) -> Result<Option<(u64, <P as Program>::Reply)>, OpenError> + Send + Sync>;
+
+type ReadFeed<P> = Box<dyn Fn(u64) -> Result<Vec<ChangeEvent<P>>, OpenError> + Send + Sync>;
+
+type StartRepl = Box<
+    dyn Fn(&str, Arc<dyn Fn() -> ReplicationReceiver + Send + Sync>) -> io::Result<ReplicationServer>
+        + Send
+        + Sync,
+>;
 
 /// What the housekeeper is told.
 struct House {
@@ -477,6 +499,18 @@ impl<P: Program> Engine<P> {
             find: {
                 let dir = dir.clone();
                 Box::new(move |id| store::find::<P, D>(&dir, id, Faults::default()))
+            },
+            has_subscribers: AtomicBool::new(false),
+            subscribers: Mutex::new(Vec::new()),
+            has_shippers: AtomicBool::new(false),
+            shippers: Mutex::new(Vec::new()),
+            read_feed_from: {
+                let dir = dir.clone();
+                Box::new(move |from_seq| feed::read_feed::<P, D>(&dir, from_seq))
+            },
+            start_repl: {
+                let dir = dir.clone();
+                Box::new(move |addr, sub| replication::start_tcp_server(addr, dir.clone(), sub))
             },
         });
         let housekeeper = {
@@ -762,6 +796,74 @@ impl<P: Program> Engine<P> {
     pub fn read<R>(&self, f: impl FnOnce(&P::State) -> R) -> R {
         let published = self.shared.published.read().expect("publish panicked");
         f(published.state())
+    }
+
+    /// The last sequence number committed and visible to readers.
+    pub fn published_seq(&self) -> u64 {
+        self.shared
+            .published
+            .read()
+            .expect("publish panicked")
+            .seq()
+    }
+
+    /// Hot-swaps the rule evaluator used for incoming commands without
+    /// restarting the database or reloading state. Pass `None` to restore
+    /// the compiled [`Program::check`].
+    pub fn set_checker(&self, checker: Option<core::Checker<P>>) -> Result<(), Stopped> {
+        if self.is_stopped() {
+            return Err(Stopped);
+        }
+        let mut front = self.shared.front.lock().map_err(|_| Stopped)?;
+        front.writer.set_checker(checker);
+        Ok(())
+    }
+
+    /// Subscribes to the live change feed of committed transactions.
+    /// Every event delivered is already flushed to disk.
+    pub fn subscribe(&self) -> FeedSubscription<P> {
+        let (tx, sub) = FeedSubscription::channel();
+        let mut subs = self
+            .shared
+            .subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        subs.push(tx);
+        self.shared.has_subscribers.store(true, Ordering::Release);
+        sub
+    }
+
+    /// Subscribes to the change feed starting at `from_seq`, backfilling any
+    /// committed events still in the logs before streaming live events.
+    pub fn subscribe_from(&self, from_seq: u64) -> Result<FeedSubscription<P>, OpenError> {
+        let (tx, sub) = FeedSubscription::channel();
+        // Register live channel before reading logs so no event is missed;
+        // FeedSubscription deduplicates any overlap by `seq`.
+        let backlog = (self.shared.read_feed_from)(from_seq)?;
+        for ev in backlog {
+            let _ = tx.send(ev);
+        }
+        let mut subs = self
+            .shared
+            .subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        subs.push(tx);
+        self.shared.has_subscribers.store(true, Ordering::Release);
+        Ok(sub)
+    }
+
+    /// Attaches an in-process log-shipping receiver for a [`crate::replication::Standby`].
+    pub fn attach_shipper(&self) -> ReplicationReceiver {
+        attach_shipper_shared(&self.shared)
+    }
+
+    /// Starts a TCP log-shipping server on `addr` (e.g. `"127.0.0.1:0"`) that
+    /// serves backfills and live committed batches to standby replicas.
+    pub fn listen_replication(&self, addr: &str) -> io::Result<ReplicationServer> {
+        let shared = self.shared.clone();
+        let subscribe = Arc::new(move || attach_shipper_shared(&shared));
+        (self.shared.start_repl)(addr, subscribe)
     }
 
     pub fn stats(&self) -> Stats {
@@ -1263,6 +1365,17 @@ fn flush_loop<P: Program, D: Dir>(
     }
 }
 
+fn attach_shipper_shared<P: Program>(shared: &Shared<P>) -> ReplicationReceiver {
+    let (tx, rx) = ReplicationReceiver::channel();
+    let mut shippers = shared
+        .shippers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    shippers.push(tx);
+    shared.has_shippers.store(true, Ordering::Release);
+    rx
+}
+
 /// Stores a batch, publishes it and answers it.
 fn commit<P: Program, D: Dir>(
     store: &mut Store<D>,
@@ -1273,6 +1386,14 @@ fn commit<P: Program, D: Dir>(
 ) {
     shared.room.notify_all();
     let count = batch.len() as u64;
+    let need_payload = shared.has_subscribers.load(Ordering::Relaxed)
+        || shared.has_shippers.load(Ordering::Relaxed);
+    let mut ship = (need_payload && !batch.is_empty()).then(|| ShipBatch {
+        first_seq: batch.first_seq(),
+        count: batch.count(),
+        time_ms: batch.time_ms(),
+        payload: batch.payload().to_vec(),
+    });
     let result: io::Result<()> = core::commit(
         store,
         batch,
@@ -1286,7 +1407,30 @@ fn commit<P: Program, D: Dir>(
                 .published
                 .write()
                 .expect("a reader panicked while publishing")
-                .publish(changes, seq)
+                .publish(changes, seq);
+            if let Some(batch) = ship.take() {
+                if shared.has_shippers.load(Ordering::Relaxed) {
+                    let mut shippers = shared
+                        .shippers
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    shippers.retain(|tx| tx.send(batch.clone()).is_ok());
+                    if shippers.is_empty() {
+                        shared.has_shippers.store(false, Ordering::Release);
+                    }
+                }
+                if shared.has_subscribers.load(Ordering::Relaxed) {
+                    let events = feed::decode_batch_events::<P>(batch.count, &batch.payload);
+                    let mut subs = shared
+                        .subscribers
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    subs.retain(|tx| events.iter().all(|ev| tx.send(ev.clone()).is_ok()));
+                    if subs.is_empty() {
+                        shared.has_subscribers.store(false, Ordering::Release);
+                    }
+                }
+            }
         },
         &mut |ticket: Ticket<P::Reply>, outcome| {
             // Marked before the caller hears of it, so that whatever it

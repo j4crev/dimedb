@@ -9,7 +9,9 @@ a prototype of that database as a library.
 | Folder | What it holds |
 |---|---|
 | [`src/`](src/lib.rs) | The database: the `dimedb` library |
-| [`derive/`](derive/src/lib.rs) | `#[derive(Encode, Decode)]`, which `dimedb` re-exports |
+| [`derive/`](derive/src/lib.rs) | `#[derive(Encode, Decode, Tables)]` with compile-time layout fingerprinting |
+| [`cli/`](cli/src/main.rs) | The `dimedb` CLI (`diff`, `plan`, `gen`, `export`, `feed`) and `dimedb.toml` schema tooling |
+| [`wasm/`](wasm/src/lib.rs) | Generic WebAssembly rule runtime (`dimedb-wasm`), hot-swap, and shadow mode |
 | [`http/`](http/src/lib.rs) | An HTTP server for the example application, for demos and benchmarks |
 | [`examples/axum/`](examples/axum/src/main.rs) | The database inside an ordinary web application |
 | [`bench/`](bench) | Benchmarks; `bench/rivals/` does the same work on other databases |
@@ -23,22 +25,22 @@ the CPUs.
 | Shines when | Don't use it when |
 |---|---|
 | All the data fits in memory, with room for 2 to 3 copies (10 million accounts peaked at 3.8 GiB in the in-process benchmark) | The data is, or will grow, larger than memory |
-| One application process owns the data | Several application servers must share it, or you need replication or failover |
-| Many small writes are guarded by business rules (no overspending, holds that expire), each decided against the newest state | You need ad-hoc queries, SQL, reporting or analytics |
+| One application process owns the data | Several application servers must write to it, or you need automatic failover with consensus |
+| Many small writes are guarded by business rules (no overspending, holds that expire), each decided against the newest state | You need ad-hoc queries or SQL inside the engine (offline export to SQLite/JSONL and a change feed are available instead) |
 | Clients retry, and a request ID must be applied at most once | The format will change without a clean close: a new version opens only [what the old one closed](#changing-the-program) |
-| Many writes arrive at once and share flushes: about 500,000 debits a second in-process, 100,000 to 115,000 over HTTP | Losing a disk must not lose anything since the last backup (`Engine::backup`): there is no replication. This is a prototype, so keep no real data in it |
-| Reads are frequent: about 147,000 a second over HTTP | The application must restart quickly with a lot of data: reopening 10 million accounts took 3.5 to 4.5 s, and 10 s with 1 GiB logs |
+| Many writes arrive at once and share flushes: about 500,000 debits a second in-process, 100,000 to 115,000 over HTTP | Synchronous replication or automatic failover is required (log shipping to a warm standby is asynchronous). This is a prototype, so keep no real data in it |
+| Reads are frequent: about 147,000 a second over HTTP | Cold-restarting a single instance with a lot of data must be instant: reopening 10 million accounts took 3.5 to 4.5 s, and 10 s with 1 GiB logs (rule-only deploys can hot-swap via [`dimedb-wasm`](wasm/src/lib.rs) without restarting, and process deploys can cut over to a warm `Standby`) |
 | Delay matters at moderate load: 99th percentile 1.1 ms for debits at 10,000 requests a second over HTTP | Writes come one at a time, each waiting for the last: every one pays for a flush, about 4,000 a second here |
-| You want no database server to install, run or talk to | Other processes or languages need the data directly, or you need authentication or TLS built in |
+| You want no database server to install, run or talk to | Multiple processes must write to the files directly, or you need authentication or TLS built in (rules in other languages can compile to Wasm via `dimedb-wasm`, and downstream consumers can use the change feed or SQLite/JSONL export) |
 
 ## What dimeDB will not become
 
 The constraints are the point. dimeDB will not get:
 
 - data larger than memory;
-- replication, failover or several application servers;
-- SQL, ad-hoc queries or reporting;
-- authentication, TLS, HTTP/2, or files that other processes or languages read.
+- multi-writer sharing or automatic failover with consensus (asynchronous log shipping to a warm standby is supported);
+- SQL, ad-hoc queries or reporting inside the engine (a change feed and export to SQLite/JSONL are supported);
+- authentication, TLS, or HTTP/2.
 
 [The roadmap](docs/roadmap.md) says why, and which weaknesses we do mean to fix.
 
@@ -101,9 +103,12 @@ or retyping fields, or changing a tag, does change the format: raise
 `Program::VERSION` when it does ([Changing the program](#changing-the-program)).
 Numbers, `bool`, `String`, `Option`, `Box`, `Vec`, `BTreeMap`, `BTreeSet` and
 small tuples are supported. A type can implement `Encode` and `Decode` by hand
-instead. Nothing checks that the format of a row stayed the same: a test that
-pins the bytes, as
-[`tests/file.rs`](tests/file.rs) does for the example, is the way to find out.
+instead. Derived implementations compute a compile-time layout fingerprint
+(`Encode::LAYOUT_HASH` and `Tables::TABLE_LAYOUTS`) that is stored in the
+database's `schema` file and verified on open: changing a row's or reply's
+layout or removing a table without raising `Program::VERSION` is refused with
+`OpenError::Schema`, while adding a new table or reordering enum variants with
+the same tags is allowed.
 
 ```
 request → checked against the newest copy → applied to it → batch
@@ -260,6 +265,7 @@ what it has, and only refuses what would add to it.
 | `slice-<generation>` | Some rows of the state, copied after the earlier logs were closed |
 | `whole-<generation>` | The whole state after every earlier log, written by `Engine::close` |
 | `manifest` | The slices and whole state that count, and where opening starts |
+| `schema` | Layout fingerprints for each table and reply, plus optional `dimedb.toml` text |
 | `spare` | Zeros, ready to become the next log |
 | `LOCK` | Keeps a second process out |
 
@@ -318,6 +324,113 @@ exist yet.
   and a lookup there can say it was never applied.
 - The copy is on whatever disk `path` is on. Getting it to another machine is up
   to you.
+
+### Schema config and CLI (`dimedb`)
+
+Instead of maintaining row structs, table tags, limits and invariants by hand,
+you can declare them in a `dimedb.toml` file and use the [`dimedb`](cli/src/main.rs) CLI:
+
+```sh
+cargo run --release -p dimedb-cli -- diff new.toml --old old.toml --fail-on-breaking
+cargo run --release -p dimedb-cli -- plan new.toml --db data/demo --out plan.md
+cargo run --release -p dimedb-cli -- gen dimedb.toml --lang rust --out src/schema.rs
+cargo run --release -p dimedb-cli -- gen dimedb.toml --lang ts --out client/schema.ts
+cargo run --release -p dimedb-cli -- export --config dimedb.toml --db data/demo --sqlite out.db --jsonl out.jsonl
+cargo run --release -p dimedb-cli -- feed --config dimedb.toml --db data/demo --from-seq 1
+```
+
+- `diff` and `plan` classify every change as `ADDITIVE`, `REVIEW` (invariants),
+  or `BREAKING` (requires raising `app.version` and implementing `upgrade_state`
+  / `upgrade_reply`), and can compare directly against the `schema` file stored
+  in a database directory (`--db`).
+- `gen` emits typed Rust (`State`, `Write`, `IndexBy`, `Command`, `Reply`,
+  `limits()`, `SCHEMA_TOML`, and `check_invariants()`) or TypeScript client
+  types.
+- `export` and `feed` decode a database's state files and logs directly from
+  `dimedb.toml` without compiling a custom Rust binary, writing SQLite tables
+  or NDJSON.
+
+### Built-in invariants
+
+[`src/invariants.rs`](src/invariants.rs) provides reusable checks and helpers for
+common transactional rules: non-negative and bounded fields
+(`check_non_negative`, `check_bounds`), balance debit/credit/transfer with
+conservation (`debit_balance`, `credit_balance`, `transfer_balances`), unique
+secondary keys (`check_unique_indexed`, `check_unique`), per-group active quotas
+(`check_quota_indexed`), and expiring reserve-then-confirm holds (`Hold<H>`,
+`reserve_hold`, `confirm_hold`, `cancel_hold`, `check_hold_transition`).
+
+A `Program` can also implement `Program::check_invariants(state, writes, now_ms)`:
+the engine runs it automatically on the writes returned by `check` before they
+are applied, rejecting violations with `Outcome::Rejected`.
+
+### Change feed
+
+Every committed transaction is available as an ordered stream of
+`ChangeEvent<P>`s ([`src/feed.rs`](src/feed.rs)):
+
+```rust
+let mut live = db.subscribe();            // live committed events after flush
+let mut replay = db.subscribe_from(1)?;   // backfill from logs, then live
+```
+
+Offline readers can scan a directory's logs directly with `feed::read_feed` or
+`feed::visit_feed`. When no subscribers are attached, publishing pays only a
+single relaxed atomic load.
+
+### Log shipping and warm standby
+
+Because logs store committed row writes rather than commands, a standby replica
+applies writes directly without running `Program::check`
+([`src/replication.rs`](src/replication.rs)):
+
+```rust
+let server = primary.listen_replication("127.0.0.1:9000")?;
+primary.backup("data/standby".as_ref())?;
+
+let mut standby = Standby::<App>::open("data/standby".as_ref(), Options::default())?;
+standby.follow_tcp(server.local_addr())?;
+let balance = standby.read(|s| s.accounts[&7].balance);
+
+// Promote to a writable Engine (e.g. for failover or zero-downtime deploy):
+let new_primary: Engine<App> = standby.promote(Options::default())?;
+```
+
+In-process log shipping (`Engine::attach_shipper` + `Standby::follow_channel`)
+is also available. Promoted standbys preserve committed request IDs so in-flight
+client retries continue to apply at most once. Replication is asynchronous and
+does not include automatic failover or consensus.
+
+### WebAssembly rules, hot-swap, and shadow mode
+
+[`dimedb-wasm`](wasm/src/lib.rs) runs `check` inside a persistent, sandboxed
+`wasmtime` instance for any `Program` whose state derives `Tables`, exposing
+`host_get`, `host_find` (secondary indexes), `host_emit_put`, and
+`host_emit_delete` over the wire encoding.
+
+```rust
+use dimedb_wasm::{CompiledRules, WasmConfig, WasmRuntime, shadow_checker};
+
+// Compile off-lock, then hot-swap into a running Engine without restarting:
+let compiled = CompiledRules::compile(&wasm_bytes, WasmConfig::default())?;
+let rt = WasmRuntime::<App>::from_compiled(&compiled, Reply::Invalid)?;
+db.set_checker(Some(rt.into_checker()))?;
+
+// Or shadow a candidate Wasm module against the live rules before cutting over:
+let candidate = WasmRuntime::<App>::new(&v2_bytes, WasmConfig::default(), Reply::Invalid)?;
+let (checker, report) = shadow_checker::<App>(None, candidate, 64);
+db.set_checker(Some(checker))?;
+```
+
+- **Sandboxed:** Wasmtime fuel metering (`WasmConfig::consume_fuel`) bounds each
+  `check` call; traps or fuel exhaustion reject cleanly without affecting the
+  writer.
+- **Zero-restart deploys:** Pre-compiling takes ~2.5 ms off-lock and swapping
+  into `Engine::set_checker` takes tens of microseconds with all state kept in
+  memory. Pass `db.set_checker(None)` to roll back to native `Program::check`.
+- **Shadowing:** `shadow_checker` evaluates the candidate module on live
+  commands alongside the active rules and records exact `Verdict` mismatches in
+  `ShadowReport` without affecting live writes or replies.
 
 ### From async code
 
@@ -439,8 +552,12 @@ the program, and changes or slices written by an earlier one
 
 ## Changing the program
 
-A release may change how the state, changes and replies are encoded. It says so
-by raising [`Program::VERSION`](src/program.rs):
+- **Rule-only changes (same wire format):** with [`dimedb-wasm`](wasm/src/lib.rs),
+  compile the new Wasm module off-lock (`CompiledRules::compile`) and hot-swap
+  it via `Engine::set_checker`—no restart, no `Engine::close`, and all state
+  stays in memory. Use `shadow_checker` beforehand to compare live verdicts.
+- **Wire-format / schema changes:** run `dimedb diff` / `dimedb plan` to check
+  compatibility, then raise [`Program::VERSION`](src/program.rs):
 
 1. Raise `VERSION`.
 2. Write `upgrade_state` and `upgrade_reply`, which read what the earlier version
@@ -531,6 +648,7 @@ bench/compare.sh          # in-process, with SQLite, Postgres and Redis; needs D
 bench/long-run.sh         # a minute of debits, then kill -9 and reopen
 cargo run --release --bin bench -- recover data/recover   # opening, saving the state
 cargo run --release --bin bench -- slice-cost 10000000    # copying and replaying in memory
+cargo run --release -p dimedb-wasm --bin wasm-bench -- /tmp/rules_v1.wasm /tmp/rules_v2.wasm 2  # native vs Wasm rules + hot-swap
 ```
 
 Results: [dimeDB against the others in one chart](bench/results/2026-11-26-dimedb-vs-rivals.html)
@@ -584,15 +702,15 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
 - **State must be tables.** Anything else, such as a counter or a list, is a
   table too: a counter is a table with one row, and a list one keyed by
   position.
-- Changing the format of a row, its fields or their order, without raising
-  `Program::VERSION` is not caught: old rows are read wrongly. Tables added,
-  and tags moved around, are harmless.
-- **One copy of the data.** Only the files the manifest needs are kept: if the disk damages any of them, the database cannot be opened. If the
-  disk damages the last batch before a reopen has copied it, that batch is
-  dropped. `Engine::backup` makes a second copy, which is only sure to hold what
-  was acknowledged before it was called: losing the disk loses what came after,
-  and everything if the copy was on the same disk. The HTTP server and the axum
-  example do not offer backups.
+- **Layout fingerprints catch derived format changes**, but hand-written
+  `Encode`/`Decode` implementations that leave `LAYOUT_HASH` at `0` are not
+  checked automatically. Tables added, and enum variants reordered with the same
+  tags, are harmless.
+- **Asynchronous replication only.** `Engine::backup` makes a point-in-time
+  copy, and log shipping to a `Standby` keeps a warm second copy and supports
+  explicit promotion (`Standby::promote`), but replication is asynchronous with
+  no automatic failover or consensus. The HTTP server and the axum example do
+  not expose backups or replication yet.
 - Every open appends a copy of the last batch, which uses space and can grow a
   log past its size. It also rewrites the unused part of that log, so large logs
   open slowly (about 1 s per GiB).
@@ -601,4 +719,4 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
 - Reads and publishing share one lock, so a slow read delays replies.
 - A full batch makes whoever submits wait for the disk, or the housekeeper. In
   the HTTP server that holds up reads too.
-- No authentication, TLS, HTTP/2, stored responses, replication or SQL.
+- No authentication, TLS, HTTP/2, stored responses, automatic consensus failover or in-engine SQL.

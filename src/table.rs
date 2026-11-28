@@ -60,6 +60,11 @@ impl<K, V> Row<K, V> {
 }
 
 impl<K: Encode, V: Encode> Encode for Row<K, V> {
+    const LAYOUT_HASH: u64 = wire::layout_hash_u64(
+        wire::layout_hash_u64(wire::layout_hash_init("Row"), K::LAYOUT_HASH),
+        V::LAYOUT_HASH,
+    );
+
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
             Row::Put(key, value) => {
@@ -89,7 +94,7 @@ impl<K: Decode, V: Decode> Decode for Row<K, V> {
 /// buyer. Kept up to date with the rows, and rebuilt from them when the state
 /// is read back: it is never stored.
 pub trait IndexBy<V> {
-    type Key: Ord + Clone + Debug + Send + Sync + 'static;
+    type Key: Ord + Clone + Debug + Send + Sync + Encode + Decode + 'static;
 
     /// The key a row is found under, if any.
     fn key(row: &V) -> Option<Self::Key>;
@@ -246,6 +251,12 @@ impl<K: Ord + Clone, V, I: IndexBy<V>> ops::Index<&K> for Table<K, V, I> {
 
 /// A count, then the keys and rows in key order.
 impl<K: Encode, V: Encode, I: IndexBy<V>> Encode for Table<K, V, I> {
+    // The secondary index is rebuilt on open and never stored, so it is excluded.
+    const LAYOUT_HASH: u64 = wire::layout_hash_u64(
+        wire::layout_hash_u64(wire::layout_hash_init("Table"), K::LAYOUT_HASH),
+        V::LAYOUT_HASH,
+    );
+
     fn encode(&self, out: &mut Vec<u8>) {
         (self.rows.len() as u64).encode(out);
         for (key, value) in &self.rows {
@@ -309,6 +320,22 @@ pub trait Rows {
 
     /// As [`Tables::key_cmp`].
     fn key_cmp(a: &[u8], b: &[u8]) -> Option<Ordering>;
+
+    /// Looks up a row by its wire-encoded key, encoding the value into `out`.
+    /// Returns `Some(true)` if found, `Some(false)` if absent, `None` if `key`
+    /// could not be decoded.
+    fn get_encoded(&self, key: &[u8], out: &mut Vec<u8>) -> Option<bool>;
+
+    /// Looks up all rows matching a wire-encoded secondary index key, writing
+    /// `[key_len: u32, key_bytes..., val_len: u32, val_bytes...]` for each row
+    /// into `out`, and returning the number of matching rows.
+    fn find_encoded(&self, index_key: &[u8], out: &mut Vec<u8>) -> Option<u32>;
+
+    /// Decodes a wire-encoded `(key, value)` into a `Row::Put`.
+    fn decode_put(key: &[u8], val: &[u8]) -> Option<Self::Row>;
+
+    /// Decodes a wire-encoded `key` into a `Row::Delete`.
+    fn decode_delete(key: &[u8]) -> Option<Self::Row>;
 }
 
 /// A key on its own, encoded.
@@ -392,6 +419,47 @@ where
     fn key_cmp(a: &[u8], b: &[u8]) -> Option<Ordering> {
         Some(decode_key::<K>(a)?.cmp(&decode_key::<K>(b)?))
     }
+
+    fn get_encoded(&self, key: &[u8], out: &mut Vec<u8>) -> Option<bool> {
+        let k = decode_key::<K>(key)?;
+        match self.rows.get(&k) {
+            Some(v) => {
+                v.encode(out);
+                Some(true)
+            }
+            None => Some(false),
+        }
+    }
+
+    fn find_encoded(&self, index_key: &[u8], out: &mut Vec<u8>) -> Option<u32> {
+        let ik = decode_key::<I::Key>(index_key)?;
+        let mut count = 0u32;
+        let mut kbuf = Vec::new();
+        let mut vbuf = Vec::new();
+        for (k, v) in self.find(&ik) {
+            kbuf.clear();
+            vbuf.clear();
+            k.encode(&mut kbuf);
+            v.encode(&mut vbuf);
+            wire::put_u32(out, kbuf.len() as u32);
+            out.extend_from_slice(&kbuf);
+            wire::put_u32(out, vbuf.len() as u32);
+            out.extend_from_slice(&vbuf);
+            count += 1;
+        }
+        Some(count)
+    }
+
+    fn decode_put(key: &[u8], val: &[u8]) -> Option<Row<K, V>> {
+        let k = decode_key::<K>(key)?;
+        let mut r = Reader::new(val);
+        let v = V::decode(&mut r)?;
+        r.is_empty().then_some(Row::Put(k, v))
+    }
+
+    fn decode_delete(key: &[u8]) -> Option<Row<K, V>> {
+        Some(Row::Delete(decode_key::<K>(key)?))
+    }
 }
 
 /// Some rows of one table, copied in key order.
@@ -419,6 +487,10 @@ pub trait Tables: Default + Clone + Eq + Debug + Send + Sync + Encode + Decode +
 
     /// The tags of the tables, lowest first.
     const TAGS: &'static [u8];
+
+    /// Per-table layout fingerprints `(tag, layout_hash)`, lowest tag first.
+    /// Empty for hand-written implementations that opt out of layout checking.
+    const TABLE_LAYOUTS: &'static [(u8, u64)] = &[];
 
     /// How many rows the table with this tag holds.
     fn rows_in(&self, table: u8) -> usize;
@@ -448,4 +520,26 @@ pub trait Tables: Default + Clone + Eq + Debug + Send + Sync + Encode + Decode +
 
     /// The order of two encoded keys of a table.
     fn key_cmp(table: u8, a: &[u8], b: &[u8]) -> Option<Ordering>;
+
+    /// Looks up a row by table tag and wire-encoded key, encoding the value
+    /// into `out`. Used by host-ABI rule runtimes such as WebAssembly.
+    fn get_encoded(&self, _table: u8, _key: &[u8], _out: &mut Vec<u8>) -> Option<bool> {
+        None
+    }
+
+    /// Looks up all rows matching a wire-encoded secondary index key, writing
+    /// length-prefixed `(key, value)` pairs into `out` and returning the count.
+    fn find_encoded(&self, _table: u8, _index_key: &[u8], _out: &mut Vec<u8>) -> Option<u32> {
+        None
+    }
+
+    /// Decodes a wire-encoded `(key, value)` into a `Put` write for `table`.
+    fn decode_put(_table: u8, _key: &[u8], _val: &[u8]) -> Option<Self::Write> {
+        None
+    }
+
+    /// Decodes a wire-encoded `key` into a `Delete` write for `table`.
+    fn decode_delete(_table: u8, _key: &[u8]) -> Option<Self::Write> {
+        None
+    }
 }

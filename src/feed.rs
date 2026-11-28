@@ -1,0 +1,149 @@
+//! Ordered change feed of committed writes.
+//!
+//! Every accepted change in dimeDB is written to the log in sequence order.
+//! This module exposes that stream in two ways:
+//! - Offline / log-based: [`visit_feed`] and [`read_feed`] read committed
+//!   entries directly from a database directory starting at `from_seq`.
+//! - Live: [`crate::Engine::subscribe`] and [`crate::Engine::subscribe_from`]
+//!   deliver [`ChangeEvent`]s to subscribers as soon as each batch is flushed
+//!   to disk.
+
+use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
+use std::time::Duration;
+
+use crate::core::Faults;
+use crate::disk::Dir;
+use crate::log::{self, Entry, Log, OpenError};
+use crate::program::{Program, Write};
+use crate::store;
+use crate::wire::Reader;
+
+/// One committed transaction from the log, in sequence order.
+#[derive(Debug)]
+pub struct ChangeEvent<P: Program> {
+    pub seq: u64,
+    pub now_ms: u64,
+    pub request_id: u128,
+    pub changes: Vec<Write<P>>,
+    pub reply: P::Reply,
+}
+
+impl<P: Program> Clone for ChangeEvent<P> {
+    fn clone(&self) -> Self {
+        ChangeEvent {
+            seq: self.seq,
+            now_ms: self.now_ms,
+            request_id: self.request_id,
+            changes: self.changes.clone(),
+            reply: self.reply.clone(),
+        }
+    }
+}
+
+impl<P: Program> From<Entry<P>> for ChangeEvent<P> {
+    fn from(e: Entry<P>) -> Self {
+        ChangeEvent {
+            seq: e.seq,
+            now_ms: e.now_ms,
+            request_id: e.request_id,
+            changes: e.changes,
+            reply: e.reply,
+        }
+    }
+}
+
+/// Decodes all [`ChangeEvent`]s from a committed batch payload.
+pub(crate) fn decode_batch_events<P: Program>(count: u32, payload: &[u8]) -> Vec<ChangeEvent<P>> {
+    let mut events = Vec::with_capacity(count as usize);
+    let mut r = Reader::new(payload);
+    for _ in 0..count {
+        if let Some(entry) = log::decode_entry::<P>(&mut r) {
+            events.push(ChangeEvent::from(entry));
+        }
+    }
+    events
+}
+
+/// Visits every committed change event in `dir` with `seq >= from_seq`, in
+/// strict sequence order.
+pub fn visit_feed<P: Program, D: Dir>(
+    dir: &D,
+    from_seq: u64,
+    mut on_event: impl FnMut(ChangeEvent<P>),
+) -> Result<(), OpenError> {
+    let gens = store::log_generations(dir)?;
+    for g in gens {
+        let mut file = dir.open(&store::log_file_name(g))?;
+        if log::version(&mut file)? != P::VERSION {
+            continue;
+        }
+        let first_seq = log::first_seq(&mut file)?;
+        Log::open::<P>(file, Faults::default(), g, first_seq, false, |entry| {
+            if entry.seq >= from_seq {
+                on_event(ChangeEvent::from(entry));
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// Reads all committed change events in `dir` with `seq >= from_seq`, in order.
+pub fn read_feed<P: Program, D: Dir>(
+    dir: &D,
+    from_seq: u64,
+) -> Result<Vec<ChangeEvent<P>>, OpenError> {
+    let mut out = Vec::new();
+    visit_feed::<P, D>(dir, from_seq, |ev| out.push(ev))?;
+    Ok(out)
+}
+
+/// A live subscription to committed [`ChangeEvent`]s from an [`crate::Engine`].
+pub struct FeedSubscription<P: Program> {
+    rx: Receiver<ChangeEvent<P>>,
+    last_seq: u64,
+}
+
+impl<P: Program> FeedSubscription<P> {
+    pub(crate) fn new(rx: Receiver<ChangeEvent<P>>) -> Self {
+        FeedSubscription { rx, last_seq: 0 }
+    }
+
+    pub(crate) fn channel() -> (Sender<ChangeEvent<P>>, Self) {
+        let (tx, rx) = mpsc::channel();
+        (tx, FeedSubscription::new(rx))
+    }
+
+    /// Receives the next committed change event, deduplicating any overlap
+    /// between backfill and live streaming.
+    pub fn recv(&mut self) -> Result<ChangeEvent<P>, RecvError> {
+        loop {
+            let ev = self.rx.recv()?;
+            if ev.seq > self.last_seq {
+                self.last_seq = ev.seq;
+                return Ok(ev);
+            }
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<ChangeEvent<P>, TryRecvError> {
+        loop {
+            let ev = self.rx.try_recv()?;
+            if ev.seq > self.last_seq {
+                self.last_seq = ev.seq;
+                return Ok(ev);
+            }
+        }
+    }
+
+    pub fn recv_timeout(&mut self, timeout: Duration) -> Result<ChangeEvent<P>, RecvTimeoutError> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            let ev = self.rx.recv_timeout(rem)?;
+            if ev.seq > self.last_seq {
+                self.last_seq = ev.seq;
+                return Ok(ev);
+            }
+        }
+    }
+}

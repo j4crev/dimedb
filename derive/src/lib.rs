@@ -182,12 +182,51 @@ fn encode(input: &DeriveInput) -> Result<Tokens> {
             }
         }
     });
+    let layout_hash = {
+        let mut sorted: Vec<&Shape<'_>> = shapes.iter().collect();
+        sorted.sort_by_key(|s| s.tag);
+        let kind = match &input.data {
+            Data::Struct(_) => "struct",
+            _ => "enum",
+        };
+        let steps = sorted.iter().map(|shape| {
+            let tag_mix = shape.tag.map(|t| {
+                let t64 = u64::from(t);
+                quote!(h = ::dimedb::wire::layout_hash_u64(h, #t64);)
+            });
+            let field_mix = shape.fields.iter().enumerate().map(|(i, f)| {
+                let ty = &f.ty;
+                let fname = f
+                    .ident
+                    .as_ref()
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| i.to_string());
+                quote! {
+                    h = ::dimedb::wire::layout_hash_bytes(h, #fname.as_bytes());
+                    h = ::dimedb::wire::layout_hash_u64(h, <#ty as ::dimedb::wire::Encode>::LAYOUT_HASH);
+                }
+            });
+            let count = shape.fields.len() as u64;
+            quote! {
+                #tag_mix
+                h = ::dimedb::wire::layout_hash_u64(h, #count);
+                #(#field_mix)*
+            }
+        });
+        quote! {{
+            let mut h = ::dimedb::wire::layout_hash_init(#kind);
+            #(#steps)*
+            h
+        }}
+    };
     let name = &input.ident;
     let generics = bounded(&input.generics, quote!(::dimedb::wire::Encode));
     let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
     Ok(quote! {
         #[automatically_derived]
         impl #impl_generics ::dimedb::wire::Encode for #name #type_generics #where_clause {
+            const LAYOUT_HASH: u64 = #layout_hash;
+
             fn encode(&self, __dimedb_out: &mut ::std::vec::Vec<u8>) {
                 match self {
                     #(#arms)*
@@ -401,6 +440,27 @@ fn tables(input: &DeriveInput) -> Result<Tokens> {
     let doc = format!("A write to one row of one table of [`{name}`].");
     let mut tags: Vec<u8> = tables.iter().map(|t| t.tag).collect();
     tags.sort_unstable();
+    let mut sorted_tables: Vec<&TableField<'_>> = tables.iter().collect();
+    sorted_tables.sort_by_key(|t| t.tag);
+    let table_layouts = sorted_tables.iter().map(|t| {
+        let (tag, ty) = (t.tag, t.ty);
+        quote!((#tag, <#ty as ::dimedb::wire::Encode>::LAYOUT_HASH))
+    });
+    let state_layout_hash = {
+        let steps = sorted_tables.iter().map(|t| {
+            let tag = u64::from(t.tag);
+            let ty = t.ty;
+            quote! {
+                h = ::dimedb::wire::layout_hash_u64(h, #tag);
+                h = ::dimedb::wire::layout_hash_u64(h, <#ty as ::dimedb::wire::Encode>::LAYOUT_HASH);
+            }
+        });
+        quote! {{
+            let mut h = ::dimedb::wire::layout_hash_init("Tables");
+            #(#steps)*
+            h
+        }}
+    };
     let count_arms = tables.iter().map(|t| {
         let (field, ty, tag) = (t.field, t.ty, t.tag);
         quote!(#tag => <#ty as ::dimedb::table::Rows>::row_count(&self.#field),)
@@ -420,6 +480,22 @@ fn tables(input: &DeriveInput) -> Result<Tokens> {
     let cmp_arms = tables.iter().map(|t| {
         let (ty, tag) = (t.ty, t.tag);
         quote!(#tag => <#ty as ::dimedb::table::Rows>::key_cmp(a, b),)
+    });
+    let get_enc_arms = tables.iter().map(|t| {
+        let (field, ty, tag) = (t.field, t.ty, t.tag);
+        quote!(#tag => <#ty as ::dimedb::table::Rows>::get_encoded(&self.#field, key, out),)
+    });
+    let find_enc_arms = tables.iter().map(|t| {
+        let (field, ty, tag) = (t.field, t.ty, t.tag);
+        quote!(#tag => <#ty as ::dimedb::table::Rows>::find_encoded(&self.#field, index_key, out),)
+    });
+    let dec_put_arms = tables.iter().map(|t| {
+        let (variant, ty, tag) = (&t.variant, t.ty, t.tag);
+        quote!(#tag => <#ty as ::dimedb::table::Rows>::decode_put(key, val).map(#writes::#variant),)
+    });
+    let dec_del_arms = tables.iter().map(|t| {
+        let (variant, ty, tag) = (&t.variant, t.ty, t.tag);
+        quote!(#tag => <#ty as ::dimedb::table::Rows>::decode_delete(key).map(#writes::#variant),)
     });
 
     Ok(quote! {
@@ -453,6 +529,8 @@ fn tables(input: &DeriveInput) -> Result<Tokens> {
         /// How many tables, then each with its tag.
         #[automatically_derived]
         impl ::dimedb::wire::Encode for #name {
+            const LAYOUT_HASH: u64 = #state_layout_hash;
+
             fn encode(&self, out: &mut ::std::vec::Vec<u8>) {
                 ::dimedb::wire::Encode::encode(&#count, out);
                 #(#encode_tables)*
@@ -507,6 +585,8 @@ fn tables(input: &DeriveInput) -> Result<Tokens> {
 
             const TAGS: &'static [u8] = &[#(#tags),*];
 
+            const TABLE_LAYOUTS: &'static [(u8, u64)] = &[#(#table_layouts),*];
+
             fn rows_in(&self, table: u8) -> usize {
                 match table {
                     #(#count_arms)*
@@ -559,6 +639,51 @@ fn tables(input: &DeriveInput) -> Result<Tokens> {
             ) -> ::std::option::Option<::std::cmp::Ordering> {
                 match table {
                     #(#cmp_arms)*
+                    _ => ::std::option::Option::None,
+                }
+            }
+
+            fn get_encoded(
+                &self,
+                table: u8,
+                key: &[u8],
+                out: &mut ::std::vec::Vec<u8>,
+            ) -> ::std::option::Option<bool> {
+                match table {
+                    #(#get_enc_arms)*
+                    _ => ::std::option::Option::None,
+                }
+            }
+
+            fn find_encoded(
+                &self,
+                table: u8,
+                index_key: &[u8],
+                out: &mut ::std::vec::Vec<u8>,
+            ) -> ::std::option::Option<u32> {
+                match table {
+                    #(#find_enc_arms)*
+                    _ => ::std::option::Option::None,
+                }
+            }
+
+            fn decode_put(
+                table: u8,
+                key: &[u8],
+                val: &[u8],
+            ) -> ::std::option::Option<#writes> {
+                match table {
+                    #(#dec_put_arms)*
+                    _ => ::std::option::Option::None,
+                }
+            }
+
+            fn decode_delete(
+                table: u8,
+                key: &[u8],
+            ) -> ::std::option::Option<#writes> {
+                match table {
+                    #(#dec_del_arms)*
                     _ => ::std::option::Option::None,
                 }
             }

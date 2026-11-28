@@ -116,8 +116,36 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// FNV-1a, 64 bits, usable in `const` contexts to fingerprint wire layouts.
+pub const fn layout_hash_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    const PRIME: u64 = 0x00000100000001b3;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(PRIME);
+        i += 1;
+    }
+    h
+}
+
+/// Starts a 64-bit FNV-1a layout fingerprint from a tag string.
+pub const fn layout_hash_init(tag: &str) -> u64 {
+    layout_hash_bytes(0xcbf29ce484222325, tag.as_bytes())
+}
+
+/// Mixes a 64-bit value into a layout fingerprint.
+pub const fn layout_hash_u64(h: u64, v: u64) -> u64 {
+    layout_hash_bytes(h, &v.to_le_bytes())
+}
+
 /// A value as dimeDB stores it. Usually derived: see the [module](self).
 pub trait Encode {
+    /// A deterministic fingerprint of this type's wire layout. `0` means
+    /// unspecified (for hand-written implementations). Derived implementations
+    /// compute it from the fields, types, and variant tags so format changes
+    /// are caught automatically.
+    const LAYOUT_HASH: u64 = 0;
+
     fn encode(&self, out: &mut Vec<u8>);
 }
 
@@ -132,6 +160,8 @@ pub trait Decode: Sized {
 macro_rules! numbers {
     ($($t:ty),*) => {$(
         impl Encode for $t {
+            const LAYOUT_HASH: u64 = layout_hash_init(stringify!($t));
+
             fn encode(&self, out: &mut Vec<u8>) {
                 out.extend_from_slice(&self.to_le_bytes());
             }
@@ -148,6 +178,8 @@ macro_rules! numbers {
 numbers!(u8, u16, u32, u64, u128, i8, i16, i32, i64, i128);
 
 impl Encode for bool {
+    const LAYOUT_HASH: u64 = layout_hash_init("bool");
+
     fn encode(&self, out: &mut Vec<u8>) {
         out.push(u8::from(*self));
     }
@@ -164,6 +196,8 @@ impl Decode for bool {
 }
 
 impl<T: Encode> Encode for Option<T> {
+    const LAYOUT_HASH: u64 = layout_hash_u64(layout_hash_init("Option"), T::LAYOUT_HASH);
+
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
             None => out.push(0),
@@ -186,12 +220,16 @@ impl<T: Decode> Decode for Option<T> {
 }
 
 impl<T: Encode + ?Sized> Encode for &T {
+    const LAYOUT_HASH: u64 = T::LAYOUT_HASH;
+
     fn encode(&self, out: &mut Vec<u8>) {
         (**self).encode(out);
     }
 }
 
 impl<T: Encode + ?Sized> Encode for Box<T> {
+    const LAYOUT_HASH: u64 = T::LAYOUT_HASH;
+
     fn encode(&self, out: &mut Vec<u8>) {
         (**self).encode(out);
     }
@@ -211,6 +249,8 @@ pub(crate) fn count(input: &mut Reader<'_>) -> Option<usize> {
 }
 
 impl Encode for str {
+    const LAYOUT_HASH: u64 = layout_hash_init("String");
+
     fn encode(&self, out: &mut Vec<u8>) {
         (self.len() as u64).encode(out);
         out.extend_from_slice(self.as_bytes());
@@ -218,6 +258,8 @@ impl Encode for str {
 }
 
 impl Encode for String {
+    const LAYOUT_HASH: u64 = layout_hash_init("String");
+
     fn encode(&self, out: &mut Vec<u8>) {
         self.as_str().encode(out);
     }
@@ -233,6 +275,8 @@ impl Decode for String {
 
 /// A count, then the items: each must encode to at least one byte.
 impl<T: Encode> Encode for [T] {
+    const LAYOUT_HASH: u64 = layout_hash_u64(layout_hash_init("Vec"), T::LAYOUT_HASH);
+
     fn encode(&self, out: &mut Vec<u8>) {
         (self.len() as u64).encode(out);
         for item in self {
@@ -242,6 +286,8 @@ impl<T: Encode> Encode for [T] {
 }
 
 impl<T: Encode> Encode for Vec<T> {
+    const LAYOUT_HASH: u64 = layout_hash_u64(layout_hash_init("Vec"), T::LAYOUT_HASH);
+
     fn encode(&self, out: &mut Vec<u8>) {
         self.as_slice().encode(out);
     }
@@ -261,6 +307,11 @@ impl<T: Decode> Decode for Vec<T> {
 /// A count, then the keys and values in order. Decoding refuses a key that
 /// comes twice: encoding never writes one.
 impl<K: Encode, V: Encode> Encode for BTreeMap<K, V> {
+    const LAYOUT_HASH: u64 = layout_hash_u64(
+        layout_hash_u64(layout_hash_init("BTreeMap"), K::LAYOUT_HASH),
+        V::LAYOUT_HASH,
+    );
+
     fn encode(&self, out: &mut Vec<u8>) {
         (self.len() as u64).encode(out);
         for (key, value) in self {
@@ -284,6 +335,8 @@ impl<K: Decode + Ord, V: Decode> Decode for BTreeMap<K, V> {
 }
 
 impl<T: Encode> Encode for BTreeSet<T> {
+    const LAYOUT_HASH: u64 = layout_hash_u64(layout_hash_init("BTreeSet"), T::LAYOUT_HASH);
+
     fn encode(&self, out: &mut Vec<u8>) {
         (self.len() as u64).encode(out);
         for item in self {
@@ -307,6 +360,12 @@ impl<T: Decode + Ord> Decode for BTreeSet<T> {
 macro_rules! tuples {
     ($(($($t:ident $i:tt),*)),*) => {$(
         impl<$($t: Encode),*> Encode for ($($t,)*) {
+            const LAYOUT_HASH: u64 = {
+                let mut h = layout_hash_init("tuple");
+                $(h = layout_hash_u64(h, $t::LAYOUT_HASH);)*
+                h
+            };
+
             fn encode(&self, out: &mut Vec<u8>) {
                 $(self.$i.encode(out);)*
             }
@@ -324,6 +383,8 @@ tuples!((A 0, B 1), (A 0, B 1, C 2), (A 0, B 1, C 2, D 3));
 
 /// Nothing: the key of a table with one row.
 impl Encode for () {
+    const LAYOUT_HASH: u64 = layout_hash_init("()");
+
     fn encode(&self, _out: &mut Vec<u8>) {}
 }
 

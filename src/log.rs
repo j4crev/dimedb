@@ -153,6 +153,63 @@ pub fn version(disk: &mut impl Disk) -> Result<u32, OpenError> {
     read_header(disk).map(|h| h.version)
 }
 
+/// One intact batch frame read from a log, without decoding program-specific
+/// types. Used by the change feed, log shipping, and schema-driven export.
+#[derive(Debug, Clone)]
+pub struct RawFrame {
+    pub batch: u64,
+    pub first_seq: u64,
+    pub time_ms: u64,
+    pub count: u32,
+    pub payload: Vec<u8>,
+}
+
+/// Reads all intact, non-duplicate frames from a log file in order without
+/// modifying the file or requiring a Rust [`Program`] type.
+pub fn read_raw_frames<D: Disk>(mut disk: D) -> Result<(u64, u32, Vec<RawFrame>), OpenError> {
+    let head = read_header(&mut disk)?;
+    let len = disk.len()?;
+    if len < head.capacity {
+        return Err(OpenError::Corrupt("a log shrank".into()));
+    }
+    let max_batch = head.max_batch.min(MAX_BATCH as u64) as usize;
+    let mut log = Log::fresh(
+        disk,
+        head.id,
+        head.capacity,
+        max_batch,
+        head.version,
+        Faults::default(),
+    );
+    let mut frames = Vec::new();
+    let mut next_seq = head.first_seq;
+    let mut last: Option<Frame> = None;
+    while let Some((at, frame)) = log.next_frame(log.end, len)? {
+        let copy = last.as_ref().is_some_and(|l| l.stored() == frame.stored());
+        if !copy {
+            if frame.batch != log.next_batch || frame.first_seq != next_seq {
+                return Err(OpenError::Corrupt(format!(
+                    "batch {} cannot be read, but batch {} follows at byte {at}",
+                    log.next_batch, frame.batch
+                )));
+            }
+            let payload = frame.stored()[FRAME_HEADER..].to_vec();
+            next_seq += u64::from(frame.count);
+            log.next_batch += 1;
+            frames.push(RawFrame {
+                batch: frame.batch,
+                first_seq: frame.first_seq,
+                time_ms: frame.time_ms,
+                count: frame.count,
+                payload,
+            });
+        }
+        log.end = at + frame.bytes.len() as u64;
+        last = Some(frame);
+    }
+    Ok((head.first_seq, head.version, frames))
+}
+
 /// One accepted change request, as stored.
 #[derive(Debug, Clone)]
 pub struct Entry<P: Program> {
@@ -207,6 +264,9 @@ pub enum OpenError {
     /// Made by another version of the program ([`Program::VERSION`]). Nothing
     /// was changed.
     Version(String),
+    /// The wire layout of a table or reply changed without raising
+    /// [`Program::VERSION`]. Nothing was changed.
+    Schema(String),
 }
 
 impl fmt::Display for OpenError {
@@ -214,7 +274,9 @@ impl fmt::Display for OpenError {
         match self {
             OpenError::Io(e) => write!(f, "disk error: {e}"),
             OpenError::Corrupt(why) => write!(f, "the database is corrupt: {why}"),
-            OpenError::Settings(why) | OpenError::Version(why) => f.write_str(why),
+            OpenError::Settings(why) | OpenError::Version(why) | OpenError::Schema(why) => {
+                f.write_str(why)
+            }
         }
     }
 }

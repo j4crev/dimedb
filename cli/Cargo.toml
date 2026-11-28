@@ -1,0 +1,19 @@
+[package]
+name = "dimedb-cli"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Schema config, plan/diff/gen, change feed, and export CLI for dimeDB"
+
+[[bin]]
+name = "dimedb"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.8", features = ["derive"] }
+crc32c = "0.6.9"
+dimedb = { path = ".." }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.1"

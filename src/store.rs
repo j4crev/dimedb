@@ -86,6 +86,7 @@ pub const MIN_LOG: u64 = 2 * BLOCK as u64;
 
 const STATE_MAGIC: u64 = u64::from_le_bytes(*b"dimesta1");
 const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"dimeman1");
+const SCHEMA_MAGIC: u64 = u64::from_le_bytes(*b"dimesch1");
 /// The magic and the length of the body, in front of it.
 const SEALED_HEADER: usize = 16;
 const IDS_MAGIC: u64 = u64::from_le_bytes(*b"dimeids2");
@@ -95,6 +96,7 @@ const OLD_IDS_MAGIC: u64 = u64::from_le_bytes(*b"dimeids1");
 /// version, and a checksum of those
 const IDS_HEADER: usize = 7 * 8 + 4;
 const MANIFEST: &str = "manifest";
+pub const SCHEMA_FILE: &str = "schema";
 const SPARE: &str = "spare";
 /// Request IDs held back while opening, to be put in their tables together.
 const LOAD_BATCH: usize = 1 << 20;
@@ -554,6 +556,90 @@ fn unseal(bytes: &[u8], magic: u64) -> Option<(&[u8], u32)> {
     let crc = Reader::new(bytes.get(end..)?).u32()?;
     let whole = bytes.len() == (end + 4).next_multiple_of(BLOCK);
     (whole && crc == crc32c::crc32c(&bytes[..end])).then(|| (&bytes[SEALED_HEADER..end], crc))
+}
+
+/// Layout fingerprints and optional `dimedb.toml` schema stored in the
+/// database directory so format changes are caught automatically on open.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub struct StoredSchema {
+    pub version: u32,
+    pub reply_layout: u64,
+    pub tables: Vec<(u8, u64)>,
+    pub schema_toml: Option<String>,
+}
+
+/// Reads the stored schema metadata file, if present.
+pub fn read_schema<D: Dir>(dir: &D) -> Result<Option<StoredSchema>, OpenError> {
+    let mut file = match dir.open(SCHEMA_FILE) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let bytes = read_whole(&mut file)?;
+    let damaged = || OpenError::Corrupt("the schema file is damaged".into());
+    let (body, _) = unseal(&bytes, SCHEMA_MAGIC).ok_or_else(damaged)?;
+    let mut r = Reader::new(body);
+    let schema = StoredSchema::decode(&mut r)
+        .filter(|_| r.is_empty())
+        .ok_or_else(damaged)?;
+    Ok(Some(schema))
+}
+
+fn current_schema<P: Program>() -> StoredSchema {
+    StoredSchema {
+        version: P::VERSION,
+        reply_layout: P::Reply::LAYOUT_HASH,
+        tables: P::State::TABLE_LAYOUTS.to_vec(),
+        schema_toml: P::SCHEMA.map(str::to_owned),
+    }
+}
+
+fn verify_schema<P: Program>(stored: &StoredSchema, current: &StoredSchema) -> Result<(), OpenError> {
+    if stored.version > current.version {
+        return Err(later::<P>("the schema", stored.version));
+    }
+    if stored.version < current.version {
+        // An upgrade will run through `upgrade_state` / `upgrade_reply`.
+        return Ok(());
+    }
+    if stored.reply_layout != 0
+        && current.reply_layout != 0
+        && stored.reply_layout != current.reply_layout
+    {
+        return Err(OpenError::Schema(format!(
+            "reply wire layout changed without raising Program::VERSION \
+             (stored {:#018x}, current {:#018x})",
+            stored.reply_layout, current.reply_layout
+        )));
+    }
+    for &(tag, stored_hash) in &stored.tables {
+        if stored_hash == 0 {
+            continue;
+        }
+        match current.tables.iter().find(|&&(t, _)| t == tag) {
+            None => {
+                return Err(OpenError::Schema(format!(
+                    "table {tag} was removed without raising Program::VERSION"
+                )));
+            }
+            Some(&(_, cur_hash)) if cur_hash != 0 && cur_hash != stored_hash => {
+                return Err(OpenError::Schema(format!(
+                    "table {tag} changed its wire layout without raising Program::VERSION \
+                     (stored {stored_hash:#018x}, current {cur_hash:#018x})"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn write_schema<D: Dir>(dir: &D, schema: &StoredSchema) -> io::Result<()> {
+    let mut bytes = sealed(SCHEMA_MAGIC);
+    schema.encode(&mut bytes);
+    seal(&mut bytes);
+    write_file(dir, "schema.tmp", SCHEMA_FILE, &bytes, true)?;
+    dir.sync()
 }
 
 /// The manifest, if there is one.
@@ -1076,6 +1162,11 @@ pub(crate) fn open<P: Program, D: Dir>(
     times.files_us = micros(begin);
 
     let at = Instant::now();
+    let stored_schema = read_schema(&dir)?;
+    let current = current_schema::<P>();
+    if let Some(stored) = &stored_schema {
+        verify_schema::<P>(stored, &current)?;
+    }
     let manifest = read_manifest(&dir)?;
     let mut image = Image::<P> {
         state: P::State::default(),
@@ -1152,7 +1243,7 @@ pub(crate) fn open<P: Program, D: Dir>(
         }
     }
 
-    let mut current = None;
+    let mut current_log = None;
     let mut at = Instant::now();
     let mut held: Vec<Write<P>> = Vec::new();
     image
@@ -1191,7 +1282,7 @@ pub(crate) fn open<P: Program, D: Dir>(
                     })?;
                 debug_assert_eq!(next_seq, image.seq + 1);
                 image.now_ms = image.now_ms.max(log.time_ms());
-                current = Some((g, log));
+                current_log = Some((g, log));
             }
             Ok(())
         })?;
@@ -1209,7 +1300,7 @@ pub(crate) fn open<P: Program, D: Dir>(
         image.ids.forget_before(image.now_ms.saturating_sub(window));
     }
 
-    let (generation, log, inline) = match current {
+    let (generation, log, inline) = match current_log {
         Some((g, log)) if log.version() == P::VERSION => (g, log, 0),
         // There is none yet, or the newest was left empty by an earlier
         // version, and stays as it is.
@@ -1227,6 +1318,9 @@ pub(crate) fn open<P: Program, D: Dir>(
             (g, log, u64::from(inline))
         }
     };
+    if stored_schema.as_ref() != Some(&current) {
+        write_schema(&dir, &current)?;
+    }
     times.newest_log_us = micros(at);
     times.total_us = micros(begin);
     // Without a window, everything is on record.
@@ -1886,6 +1980,91 @@ pub fn saved<D: Dir>(dir: &D) -> Result<Saved, OpenError> {
     }))
 }
 
+/// An unsealed state file (`whole-*` or `slice-*`) for schema-driven export.
+#[derive(Debug, Clone)]
+pub struct RawStateFile {
+    pub name: String,
+    pub whole: bool,
+    pub version: u32,
+    pub body: Vec<u8>,
+}
+
+/// A database's raw state files and log frames for schema-driven inspection
+/// and export without needing a compiled Rust [`Program`].
+#[derive(Debug, Clone)]
+pub struct RawDatabase {
+    pub cover_seq: u64,
+    pub logs_from: u64,
+    pub state_files: Vec<RawStateFile>,
+    pub logs: Vec<(u64, u64, Vec<log::RawFrame>)>,
+}
+
+/// Reads the manifest's state files and subsequent log frames without decoding
+/// program-specific types.
+pub fn read_raw_database<D: Dir>(dir: &D) -> Result<RawDatabase, OpenError> {
+    let manifest = read_manifest(dir)?;
+    let cover_seq = manifest.as_ref().map_or(0, Manifest::cover_seq);
+    let logs_from = manifest.as_ref().map_or(0, Manifest::logs_from);
+    let mut state_files = Vec::new();
+    if let Some(m) = &manifest {
+        let wholes = m.files.iter().filter(|f| f.whole);
+        let slices = m.files.iter().filter(|f| !f.whole);
+        for file in wholes.chain(slices) {
+            let name = file.name();
+            let mut f = dir.open(&name)?;
+            let bytes = read_whole(&mut f)?;
+            let (body, _) = unseal(&bytes, STATE_MAGIC)
+                .filter(|&(_, crc)| crc == file.crc && bytes.len() as u64 == file.len)
+                .ok_or_else(|| OpenError::Corrupt(format!("{name} is damaged")))?;
+            state_files.push(RawStateFile {
+                name,
+                whole: file.whole,
+                version: file.version,
+                body: body.to_vec(),
+            });
+        }
+    }
+    let mut gens: Vec<u64> = dir
+        .list()?
+        .iter()
+        .filter_map(|n| generation(n, "log-"))
+        .filter(|&g| g >= logs_from)
+        .collect();
+    gens.sort_unstable();
+    let mut logs = Vec::new();
+    for g in gens {
+        let file = dir.open(&log_name(g))?;
+        let (first_seq, _ver, frames) = log::read_raw_frames(file)?;
+        logs.push((g, first_seq, frames));
+    }
+    Ok(RawDatabase {
+        cover_seq,
+        logs_from,
+        state_files,
+        logs,
+    })
+}
+
+/// Sorted log generations present in `dir` at or after the manifest's
+/// `logs_from`.
+pub fn log_generations<D: Dir>(dir: &D) -> Result<Vec<u64>, OpenError> {
+    let manifest = read_manifest(dir)?;
+    let from = manifest.as_ref().map_or(0, Manifest::logs_from);
+    let mut gens: Vec<u64> = dir
+        .list()?
+        .iter()
+        .filter_map(|n| generation(n, "log-"))
+        .filter(|&g| g >= from)
+        .collect();
+    gens.sort_unstable();
+    Ok(gens)
+}
+
+/// Filename of log `generation`.
+pub fn log_file_name(generation: u64) -> String {
+    log_name(generation)
+}
+
 /// What [`backup`] copied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Copied {
@@ -1951,6 +2130,9 @@ pub fn backup<D: Dir, B: Dir>(
     copied.bytes += len;
 
     let mut names: Vec<String> = (from..up_to).map(log_name).collect();
+    if dir.list()?.iter().any(|n| n == SCHEMA_FILE) {
+        names.push(SCHEMA_FILE.into());
+    }
     if let Some(m) = &manifest {
         names.extend((m.ids_from..m.generation).map(ids_name));
         names.extend(m.files.iter().map(StateFile::name));

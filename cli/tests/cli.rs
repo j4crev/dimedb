@@ -1,0 +1,361 @@
+//! Tests for `dimedb-cli`: schema config, diff/plan, Rust & TS codegen,
+//! and schema-driven SQLite + JSONL export and change feed.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use dimedb::{Decode, Encode, Engine, Options, Outcome, Program, Row, Table, Tables, Verdict};
+use dimedb_cli::codegen;
+use dimedb_cli::diff::{self, Severity};
+use dimedb_cli::export;
+use dimedb_cli::schema::Schema;
+use rusqlite::Connection;
+
+const SCHEMA_V1: &str = r#"
+[app]
+name = "Ledger"
+version = 1
+
+[limits]
+max_batch_ops = 512
+retry_window_ms = 60000
+
+[[tables]]
+name = "accounts"
+tag = 1
+key = "u64"
+fields = [
+  { name = "owner", type = "String" },
+  { name = "balance", type = "u64", default = "0" },
+]
+
+[[invariants]]
+kind = "non_negative"
+table = "accounts"
+field = "balance"
+
+[[commands]]
+name = "Create"
+tag = 1
+fields = [
+  { name = "id", type = "u64" },
+  { name = "owner", type = "String" },
+  { name = "balance", type = "u64" },
+]
+
+[[commands]]
+name = "Delete"
+tag = 2
+fields = [
+  { name = "id", type = "u64" },
+]
+
+[[replies]]
+name = "Ok"
+tag = 1
+
+[[replies]]
+name = "Balance"
+tag = 2
+fields = [
+  { name = "amount", type = "u64" },
+]
+"#;
+
+const SCHEMA_V1_ADDITIVE: &str = r#"
+[app]
+name = "Ledger"
+version = 1
+
+[limits]
+max_batch_ops = 512
+retry_window_ms = 60000
+
+[[tables]]
+name = "accounts"
+tag = 1
+key = "u64"
+index = { name = "ByOwner", field = "owner", type = "String" }
+fields = [
+  { name = "owner", type = "String" },
+  { name = "balance", type = "u64", default = "0" },
+  { name = "note", type = "String", default = "\"\"" },
+]
+
+[[tables]]
+name = "audit"
+tag = 2
+key = "u64"
+fields = [
+  { name = "msg", type = "String" },
+]
+
+[[invariants]]
+kind = "non_negative"
+table = "accounts"
+field = "balance"
+
+[[commands]]
+name = "Create"
+tag = 1
+fields = [
+  { name = "id", type = "u64" },
+  { name = "owner", type = "String" },
+  { name = "balance", type = "u64" },
+]
+
+[[commands]]
+name = "Delete"
+tag = 2
+fields = [
+  { name = "id", type = "u64" },
+]
+
+[[replies]]
+name = "Ok"
+tag = 1
+
+[[replies]]
+name = "Balance"
+tag = 2
+fields = [
+  { name = "amount", type = "u64" },
+]
+"#;
+
+const SCHEMA_BREAKING: &str = r#"
+[app]
+name = "Ledger"
+version = 1
+
+[limits]
+max_batch_ops = 512
+
+[[tables]]
+name = "accounts"
+tag = 1
+key = "u64"
+fields = [
+  { name = "balance", type = "u64" },
+  { name = "owner", type = "String" },
+]
+
+[[commands]]
+name = "Create"
+tag = 1
+fields = [
+  { name = "id", type = "u64" },
+  { name = "owner", type = "String" },
+  { name = "balance", type = "u64" },
+]
+
+[[replies]]
+name = "Ok"
+tag = 1
+"#;
+
+fn tmp_dir(name: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "dimedb-cli-{name}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&d);
+    d
+}
+
+#[test]
+fn schema_diff_classifies_additive_and_breaking_changes() {
+    let v1 = Schema::from_toml(SCHEMA_V1).unwrap();
+    let v1_add = Schema::from_toml(SCHEMA_V1_ADDITIVE).unwrap();
+    let v1_brk = Schema::from_toml(SCHEMA_BREAKING).unwrap();
+
+    let d_same = diff::diff(&v1, &v1);
+    assert!(d_same.is_empty());
+
+    let d_add = diff::diff(&v1, &v1_add);
+    assert!(!d_add.has_breaking(), "additive diff was breaking: {d_add:?}");
+    assert!(d_add.changes.iter().any(|c| c.target == "table.audit" && c.severity == Severity::Additive));
+    assert!(d_add.changes.iter().any(|c| c.target == "table.accounts.note" && c.severity == Severity::Additive));
+    let plan_add = d_add.render_plan();
+    assert!(plan_add.contains("SAFE (additive changes only)"));
+
+    let d_brk = diff::diff(&v1, &v1_brk);
+    assert!(d_brk.has_breaking());
+    assert!(d_brk.changes.iter().any(|c| c.target == "limits.retry_window_ms" && c.severity == Severity::Breaking));
+    let plan_brk = d_brk.render_plan();
+    assert!(plan_brk.contains("BREAKING"));
+}
+
+#[test]
+fn codegen_emits_rust_and_typescript() {
+    let schema = Schema::from_toml(SCHEMA_V1_ADDITIVE).unwrap();
+    let rs = codegen::generate_rust(&schema, SCHEMA_V1_ADDITIVE);
+    assert!(rs.contains("pub struct Account"));
+    assert!(rs.contains("pub struct ByOwner"));
+    assert!(rs.contains("impl IndexBy<Account> for ByOwner"));
+    assert!(rs.contains("pub struct State"));
+    assert!(rs.contains("pub fn check_invariants"));
+    assert!(rs.contains("check_non_negative(\"accounts\", \"balance\""));
+    assert!(rs.contains("pub const SCHEMA_TOML: &str"));
+
+    let ts = codegen::generate_typescript(&schema);
+    assert!(ts.contains("export interface Account"));
+    assert!(ts.contains("balance: bigint;"));
+    assert!(ts.contains("export type Command ="));
+    assert!(ts.contains("export type Reply ="));
+}
+
+// Matching Rust Program for SCHEMA_V1 to test real binary DB export to SQLite & JSONL.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+struct AccountRow {
+    owner: String,
+    balance: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Tables)]
+#[dimedb(writes = LedgerWrite)]
+struct LedgerState {
+    #[dimedb(table = 1)]
+    accounts: Table<u64, AccountRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+enum LedgerCmd {
+    #[dimedb(tag = 1)]
+    Create { id: u64, owner: String, balance: u64 },
+    #[dimedb(tag = 2)]
+    Delete { id: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+enum LedgerReply {
+    #[dimedb(tag = 1)]
+    Ok,
+    #[dimedb(tag = 2)]
+    Balance { amount: u64 },
+}
+
+struct LedgerProg;
+impl Program for LedgerProg {
+    type State = LedgerState;
+    type Command = LedgerCmd;
+    type Reply = LedgerReply;
+    const VERSION: u32 = 1;
+    const SCHEMA: Option<&'static str> = Some(SCHEMA_V1);
+
+    fn check(_: &LedgerState, cmd: &LedgerCmd, _: u64) -> Verdict<LedgerWrite, LedgerReply> {
+        match cmd {
+            LedgerCmd::Create { id, owner, balance } => Verdict::Accept(
+                vec![LedgerWrite::Accounts(Row::Put(
+                    *id,
+                    AccountRow {
+                        owner: owner.clone(),
+                        balance: *balance,
+                    },
+                ))],
+                LedgerReply::Balance { amount: *balance },
+            ),
+            LedgerCmd::Delete { id } => {
+                Verdict::Accept(vec![LedgerWrite::Accounts(Row::Delete(*id))], LedgerReply::Ok)
+            }
+        }
+    }
+}
+
+#[test]
+fn export_to_sqlite_jsonl_and_feed_from_real_db() {
+    let dir = tmp_dir("export");
+    let db_dir = dir.join("db");
+    let sqlite_path = dir.join("out.sqlite");
+    let jsonl_path = dir.join("out.jsonl");
+
+    {
+        let db = Engine::<LedgerProg>::open(
+            &db_dir,
+            Options {
+                log_size: 1 << 16,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            db.call(
+                1,
+                LedgerCmd::Create {
+                    id: 1,
+                    owner: "Alice".into(),
+                    balance: 250,
+                }
+            ),
+            Ok(Outcome::Done(LedgerReply::Balance { amount: 250 }))
+        );
+        assert_eq!(
+            db.call(
+                2,
+                LedgerCmd::Create {
+                    id: 2,
+                    owner: "Bob".into(),
+                    balance: 700,
+                }
+            ),
+            Ok(Outcome::Done(LedgerReply::Balance { amount: 700 }))
+        );
+        // Update Alice, delete Bob.
+        assert_eq!(
+            db.call(
+                3,
+                LedgerCmd::Create {
+                    id: 1,
+                    owner: "Alice".into(),
+                    balance: 400,
+                }
+            ),
+            Ok(Outcome::Done(LedgerReply::Balance { amount: 400 }))
+        );
+        assert_eq!(
+            db.call(4, LedgerCmd::Delete { id: 2 }),
+            Ok(Outcome::Done(LedgerReply::Ok))
+        );
+        // Keep logs intact (drop without close) so both log replay and feed are exercised.
+    }
+
+    let schema = Schema::from_toml(SCHEMA_V1).unwrap();
+
+    // 1. Export to SQLite and query it via SQL.
+    let stats = export::export_to_sqlite(&schema, &db_dir, &sqlite_path).unwrap();
+    assert_eq!(stats.tables, 1);
+    assert_eq!(stats.rows, 1);
+    assert_eq!(stats.last_seq, 4);
+
+    let conn = Connection::open(&sqlite_path).unwrap();
+    let (id, owner, balance): (i64, String, i64) = conn
+        .query_row(
+            "SELECT _key, owner, balance FROM accounts",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((id, owner, balance), (1, "Alice".into(), 400));
+
+    // 2. Export to JSONL.
+    let jstats = export::export_to_jsonl(&schema, &db_dir, &jsonl_path).unwrap();
+    assert_eq!(jstats.rows, 1);
+    let jsonl = fs::read_to_string(&jsonl_path).unwrap();
+    let lines: Vec<&str> = jsonl.lines().collect();
+    assert_eq!(lines.len(), 1);
+    let parsed: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(parsed["table"], "accounts");
+    assert_eq!(parsed["key"], 1);
+    assert_eq!(parsed["row"]["owner"], "Alice");
+    assert_eq!(parsed["row"]["balance"], 400);
+
+    // 3. Export offline change feed as JSONL.
+    let mut feed_buf = Vec::new();
+    let ev_count = export::export_feed_jsonl(&schema, &db_dir, 1, &mut feed_buf).unwrap();
+    assert_eq!(ev_count, 4);
+    let feed_str = String::from_utf8(feed_buf).unwrap();
+    let last_ev: serde_json::Value = serde_json::from_str(feed_str.lines().last().unwrap()).unwrap();
+    assert_eq!(last_ev["seq"], 4);
+    assert_eq!(last_ev["changes"][0]["op"], "delete");
+    assert_eq!(last_ev["changes"][0]["key"], 2);
+}

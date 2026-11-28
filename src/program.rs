@@ -40,6 +40,11 @@ pub trait Program: 'static {
     /// [`Program::upgrade_state`] and [`Program::upgrade_reply`].
     const VERSION: u32;
 
+    /// Optional canonical `dimedb.toml` schema text for this program. When
+    /// present, it is stored in the database directory so `dimedb plan` /
+    /// `dimedb diff` / `dimedb export` can inspect the database directly.
+    const SCHEMA: Option<&'static str> = None;
+
     /// Reads anything, writes nothing: it says which rows to write. Time only
     /// enters here, through `now_ms`, so that anything time-dependent is
     /// already settled in the writes.
@@ -48,6 +53,18 @@ pub trait Program: 'static {
         command: &Self::Command,
         now_ms: u64,
     ) -> Verdict<Write<Self>, Self::Reply>;
+
+    /// Optional built-in or declared invariants checked on the writes returned
+    /// by [`Program::check`] before they are applied. Returning `Some(reply)`
+    /// rejects the command with [`crate::Outcome::Rejected`] and changes
+    /// nothing.
+    fn check_invariants(
+        _state: &Self::State,
+        _writes: &[Write<Self>],
+        _now_ms: u64,
+    ) -> Option<Self::Reply> {
+        None
+    }
 
     /// A whole state as the earlier version `from` encoded it. `None`, the
     /// default, refuses to open. The rules of [`Decode`] apply.

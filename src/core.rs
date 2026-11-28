@@ -156,6 +156,22 @@ impl<P: Program, T> Batch<P, T> {
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
+
+    pub(crate) fn first_seq(&self) -> u64 {
+        self.first_seq
+    }
+
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+
+    pub(crate) fn time_ms(&self) -> u64 {
+        self.time_ms
+    }
+
+    pub(crate) fn payload(&self) -> &[u8] {
+        &self.payload
+    }
 }
 
 /// When a request ID says it was made, in milliseconds since 1970: its top 48
@@ -191,6 +207,13 @@ fn over_rows<S: Tables>(state: &S, writes: &[S::Write], max: u64) -> bool {
     growth > 0 && now.saturating_add(growth as u64) > max
 }
 
+/// Dynamic rule evaluator that can replace [`Program::check`] at runtime
+/// (for example, a WebAssembly rule module or a shadow-mode wrapper).
+pub type Checker<P> = Box<
+    dyn FnMut(&<P as Program>::State, &<P as Program>::Command, u64) -> Verdict<Write<P>, <P as Program>::Reply>
+        + Send,
+>;
+
 /// The newest state, including changes that are not on disk yet.
 pub struct Writer<P: Program, T> {
     state: P::State,
@@ -205,6 +228,8 @@ pub struct Writer<P: Program, T> {
     scratch: Vec<u8>,
     /// New changes are refused.
     full: bool,
+    /// Optional dynamic rule checker (overrides `P::check` when `Some`).
+    checker: Option<Checker<P>>,
 }
 
 /// The state readers see: only changes that are on disk.
@@ -214,6 +239,10 @@ pub struct Publisher<P: Program> {
 }
 
 impl<P: Program> Publisher<P> {
+    pub(crate) fn from_state(state: P::State, seq: u64) -> Self {
+        Publisher { state, seq }
+    }
+
     pub fn state(&self) -> &P::State {
         &self.state
     }
@@ -265,6 +294,7 @@ pub fn open<P: Program, T, D: Dir>(
         batch: Batch::new(image.seq + 1),
         scratch: Vec::new(),
         full: false,
+        checker: None,
     };
     Ok(Opened {
         writer,
@@ -310,6 +340,12 @@ impl<P: Program, T> Writer<P, T> {
 
     pub fn is_full(&self) -> bool {
         self.full
+    }
+
+    /// Replaces the rule evaluator used by [`Writer::submit`]. `None` restores
+    /// the static [`Program::check`].
+    pub fn set_checker(&mut self, checker: Option<Checker<P>>) {
+        self.checker = checker;
     }
 
     /// Lets time pass, as a request would: with a window, IDs that are now too
@@ -408,7 +444,11 @@ impl<P: Program, T> Writer<P, T> {
             return Ok(());
         }
 
-        let (changes, reply) = match P::check(&self.state, command, now_ms) {
+        let verdict = match &mut self.checker {
+            Some(check) => check(&self.state, command, now_ms),
+            None => P::check(&self.state, command, now_ms),
+        };
+        let (changes, reply) = match verdict {
             Verdict::Accept(changes, reply) => (changes, reply),
             // A refusal may rest on changes still in flight, so it waits too.
             Verdict::Reject(reply) => {
@@ -417,6 +457,13 @@ impl<P: Program, T> Writer<P, T> {
                 return Ok(());
             }
         };
+        if let Some(rejection) = P::check_invariants(&self.state, &changes, now_ms) {
+            self.now_ms = now_ms;
+            self.batch
+                .waiters
+                .push((token, Outcome::Rejected(rejection)));
+            return Ok(());
+        }
         if self.full {
             self.now_ms = now_ms;
             self.batch.waiters.push((token, Outcome::DiskFull));

@@ -1,0 +1,560 @@
+//! Generic WebAssembly rule runtime, hot-swap, and shadow mode for dimeDB.
+//!
+//! Any [`dimedb::Program`] whose [`dimedb::Tables`] state derives `Tables` can
+//! evaluate `check` inside a persistent, sandboxed `wasmtime` instance and
+//! hot-swap rule modules at runtime via [`dimedb::Engine::set_checker`] without
+//! restarting or reloading state.
+//!
+//! # Host ABI (`env` module)
+//!
+//! - `host_get(table: u32, key_ptr: u32, key_len: u32, out_ptr: u32, out_cap: u32) -> i32`
+//!   Returns encoded value length (`>= 0`), `-1` if missing/invalid, `-2` if buffer too small.
+//! - `host_find(table: u32, idx_key_ptr: u32, idx_key_len: u32, out_ptr: u32, out_cap: u32) -> i32`
+//!   Writes `[count: u32, (key_len: u32, key_bytes..., val_len: u32, val_bytes...)*]` into
+//!   `out_ptr..out_ptr+out_cap` and returns total bytes written (`>= 4`), `-1` on invalid key/table,
+//!   or `-2` if buffer too small.
+//! - `host_emit_put(table: u32, key_ptr: u32, key_len: u32, val_ptr: u32, val_len: u32) -> i32`
+//!   Appends a decoded `Row::Put` write to the current command's write list. Returns `0` on success.
+//! - `host_emit_delete(table: u32, key_ptr: u32, key_len: u32) -> i32`
+//!   Appends a decoded `Row::Delete` write to the current command's write list. Returns `0` on success.
+//!
+//! # Guest exports
+//!
+//! - `memory`: linear memory
+//! - `scratch_ptr() -> u32`: base offset of a >= 8 KiB scratch region in linear memory
+//! - `check(cmd_ptr: u32, cmd_len: u32, now_ms: u64, reply_ptr: u32, reply_cap: u32) -> i64`
+//!   Returns `reply_len >= 0` for `Verdict::Accept`, or `-(reply_len + 1) < 0` for `Verdict::Reject`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use dimedb::table::Tables;
+use dimedb::wire::{Decode, Encode, Reader};
+use dimedb::{Checker, Program, Verdict, Write};
+use wasmtime::{Caller, Config, Engine, Linker, Memory, Module, Store, TypedFunc};
+
+const CMD_OFFSET: u32 = 0;
+const REPLY_OFFSET: u32 = 4096;
+const REPLY_CAP: u32 = 4096;
+
+#[derive(Debug, Clone, Copy)]
+pub struct WasmConfig {
+    /// Enable Wasmtime fuel metering to bound each `check` execution.
+    pub consume_fuel: bool,
+    /// Fuel budget per `check` call when `consume_fuel` is true.
+    pub fuel_per_check: u64,
+}
+
+impl Default for WasmConfig {
+    fn default() -> Self {
+        WasmConfig {
+            consume_fuel: true,
+            fuel_per_check: 200_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SwapStats {
+    pub compile_us: u64,
+    pub instantiate_us: u64,
+}
+
+/// A pre-compiled Wasm rule module ready for fast (~30 µs) instantiation.
+pub struct CompiledRules {
+    engine: Engine,
+    module: Module,
+    config: WasmConfig,
+    compile_us: u64,
+}
+
+impl CompiledRules {
+    /// Compiles `wasm_bytes` off the writer lock so hot-swapping only pays
+    /// instantiation time.
+    pub fn compile(wasm_bytes: &[u8], config: WasmConfig) -> Result<Self, String> {
+        let mut wt_cfg = Config::new();
+        wt_cfg.consume_fuel(config.consume_fuel);
+        let engine = Engine::new(&wt_cfg).map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        let module = Module::new(&engine, wasm_bytes).map_err(|e| e.to_string())?;
+        let compile_us = t0.elapsed().as_micros() as u64;
+        Ok(CompiledRules {
+            engine,
+            module,
+            config,
+            compile_us,
+        })
+    }
+
+    pub fn compile_us(&self) -> u64 {
+        self.compile_us
+    }
+}
+
+struct HostCtx<P: Program> {
+    /// Non-null only for the synchronous duration of `WasmRuntime::check`.
+    state_ptr: *const P::State,
+    writes: Vec<Write<P>>,
+    /// Reusable buffers to avoid per-call heap allocations in host functions.
+    key_buf: Vec<u8>,
+    val_buf: Vec<u8>,
+}
+
+// Safety: `WasmRuntime<P>` is owned exclusively by the single writer (or caller)
+// and `state_ptr` is cleared before `check` returns.
+unsafe impl<P: Program> Send for HostCtx<P> {}
+
+/// Persistent, pre-instantiated WebAssembly rule evaluator for any [`Program`].
+pub struct WasmRuntime<P: Program> {
+    engine: Engine,
+    linker: Linker<HostCtx<P>>,
+    config: WasmConfig,
+    store: Store<HostCtx<P>>,
+    memory: Memory,
+    check_fn: TypedFunc<(u32, u32, u64, u32, u32), i64>,
+    scratch_base: u32,
+    cmd_buf: Vec<u8>,
+    reply_buf: Vec<u8>,
+    reject_on_trap: P::Reply,
+}
+
+impl<P: Program> WasmRuntime<P> {
+    /// Compiles and instantiates `wasm_bytes` into a new runtime.
+    /// `reject_on_trap` is returned as `Verdict::Reject` if a Wasm rule traps
+    /// or exhausts its fuel budget.
+    pub fn new(
+        wasm_bytes: &[u8],
+        config: WasmConfig,
+        reject_on_trap: P::Reply,
+    ) -> Result<Self, String> {
+        let compiled = CompiledRules::compile(wasm_bytes, config)?;
+        Self::from_compiled(&compiled, reject_on_trap)
+    }
+
+    /// Instantiates a pre-compiled [`CompiledRules`] into a runtime.
+    pub fn from_compiled(
+        compiled: &CompiledRules,
+        reject_on_trap: P::Reply,
+    ) -> Result<Self, String> {
+        let linker = build_linker::<P>(&compiled.engine)?;
+        let (store, memory, check_fn, scratch_base, _) =
+            instantiate_module::<P>(&compiled.engine, &linker, &compiled.module, compiled.config)?;
+        Ok(WasmRuntime {
+            engine: compiled.engine.clone(),
+            linker,
+            config: compiled.config,
+            store,
+            memory,
+            check_fn,
+            scratch_base,
+            cmd_buf: Vec::with_capacity(128),
+            reply_buf: vec![0u8; 256],
+            reject_on_trap,
+        })
+    }
+
+    /// Compiles and hot-swaps a new Wasm module into this runtime in place.
+    pub fn swap(&mut self, wasm_bytes: &[u8]) -> Result<SwapStats, String> {
+        let t0 = Instant::now();
+        let module = Module::new(&self.engine, wasm_bytes).map_err(|e| e.to_string())?;
+        let compile_us = t0.elapsed().as_micros() as u64;
+        let (store, memory, check_fn, scratch_base, instantiate_us) =
+            instantiate_module::<P>(&self.engine, &self.linker, &module, self.config)?;
+        self.store = store;
+        self.memory = memory;
+        self.check_fn = check_fn;
+        self.scratch_base = scratch_base;
+        Ok(SwapStats {
+            compile_us,
+            instantiate_us,
+        })
+    }
+
+    /// Evaluates one command against `state` using the active Wasm module.
+    pub fn check(
+        &mut self,
+        state: &P::State,
+        command: &P::Command,
+        now_ms: u64,
+    ) -> Verdict<Write<P>, P::Reply> {
+        self.cmd_buf.clear();
+        command.encode(&mut self.cmd_buf);
+        if self.cmd_buf.len() > REPLY_OFFSET as usize {
+            return Verdict::Reject(self.reject_on_trap.clone());
+        }
+        let cmd_ptr = self.scratch_base + CMD_OFFSET;
+        let reply_ptr = self.scratch_base + REPLY_OFFSET;
+
+        if self
+            .memory
+            .write(&mut self.store, cmd_ptr as usize, &self.cmd_buf)
+            .is_err()
+        {
+            return Verdict::Reject(self.reject_on_trap.clone());
+        }
+
+        if self.config.consume_fuel {
+            let _ = self.store.set_fuel(self.config.fuel_per_check);
+        }
+        {
+            let ctx = self.store.data_mut();
+            ctx.state_ptr = state as *const P::State;
+            ctx.writes.clear();
+        }
+
+        let res = self.check_fn.call(
+            &mut self.store,
+            (
+                cmd_ptr,
+                self.cmd_buf.len() as u32,
+                now_ms,
+                reply_ptr,
+                REPLY_CAP,
+            ),
+        );
+
+        let writes = {
+            let ctx = self.store.data_mut();
+            ctx.state_ptr = std::ptr::null();
+            std::mem::take(&mut ctx.writes)
+        };
+
+        let Ok(code) = res else {
+            return Verdict::Reject(self.reject_on_trap.clone());
+        };
+        let (accepted, reply_len) = if code >= 0 {
+            (true, code as usize)
+        } else {
+            (false, (-(code + 1)) as usize)
+        };
+        if reply_len > REPLY_CAP as usize {
+            return Verdict::Reject(self.reject_on_trap.clone());
+        }
+        if self.reply_buf.len() < reply_len {
+            self.reply_buf.resize(reply_len, 0);
+        }
+        let slice = &mut self.reply_buf[..reply_len];
+        if self
+            .memory
+            .read(&self.store, reply_ptr as usize, slice)
+            .is_err()
+        {
+            return Verdict::Reject(self.reject_on_trap.clone());
+        }
+        let mut r = Reader::new(slice);
+        let Some(reply) = P::Reply::decode(&mut r).filter(|_| r.is_empty()) else {
+            return Verdict::Reject(self.reject_on_trap.clone());
+        };
+        if accepted {
+            Verdict::Accept(writes, reply)
+        } else {
+            Verdict::Reject(reply)
+        }
+    }
+
+    /// Converts this runtime into a [`Checker<P>`] that can be installed on any
+    /// [`dimedb::Engine<P>`] via [`dimedb::Engine::set_checker`].
+    pub fn into_checker(mut self) -> Checker<P> {
+        Box::new(move |state, command, now_ms| self.check(state, command, now_ms))
+    }
+}
+
+fn build_linker<P: Program>(engine: &Engine) -> Result<Linker<HostCtx<P>>, String> {
+    let mut linker: Linker<HostCtx<P>> = Linker::new(engine);
+
+    linker
+        .func_wrap(
+            "env",
+            "host_get",
+            |mut caller: Caller<'_, HostCtx<P>>,
+             table: u32,
+             key_ptr: u32,
+             key_len: u32,
+             out_ptr: u32,
+             out_cap: u32|
+             -> i32 {
+                let Ok(table) = u8::try_from(table) else {
+                    return -1;
+                };
+                let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return -1;
+                };
+                let key_len = key_len as usize;
+                let (data, store) = mem.data_and_store_mut(&mut caller);
+                let Some(key_slice) = data.get(key_ptr as usize..key_ptr as usize + key_len) else {
+                    return -1;
+                };
+                store.key_buf.clear();
+                store.key_buf.extend_from_slice(key_slice);
+                let state_ptr = store.state_ptr;
+                if state_ptr.is_null() {
+                    return -1;
+                }
+                store.val_buf.clear();
+                // Safety: `state_ptr` is valid for the duration of `check`.
+                let state = unsafe { &*state_ptr };
+                let found = match state.get_encoded(table, &store.key_buf, &mut store.val_buf) {
+                    Some(true) => true,
+                    Some(false) | None => false,
+                };
+                if !found {
+                    return -1;
+                }
+                let n = store.val_buf.len();
+                if n > out_cap as usize {
+                    return -2;
+                }
+                let Some(dst) = data.get_mut(out_ptr as usize..out_ptr as usize + n) else {
+                    return -2;
+                };
+                dst.copy_from_slice(&store.val_buf);
+                n as i32
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+    linker
+        .func_wrap(
+            "env",
+            "host_find",
+            |mut caller: Caller<'_, HostCtx<P>>,
+             table: u32,
+             idx_key_ptr: u32,
+             idx_key_len: u32,
+             out_ptr: u32,
+             out_cap: u32|
+             -> i32 {
+                let Ok(table) = u8::try_from(table) else {
+                    return -1;
+                };
+                let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return -1;
+                };
+                let idx_len = idx_key_len as usize;
+                let (data, store) = mem.data_and_store_mut(&mut caller);
+                let Some(key_slice) = data.get(idx_key_ptr as usize..idx_key_ptr as usize + idx_len)
+                else {
+                    return -1;
+                };
+                store.key_buf.clear();
+                store.key_buf.extend_from_slice(key_slice);
+                let state_ptr = store.state_ptr;
+                if state_ptr.is_null() {
+                    return -1;
+                }
+                store.val_buf.clear();
+                // Reserve 4 bytes for the row count prefix.
+                store.val_buf.extend_from_slice(&0u32.to_le_bytes());
+                // Safety: `state_ptr` is valid for the duration of `check`.
+                let state = unsafe { &*state_ptr };
+                let Some(count) = state.find_encoded(table, &store.key_buf, &mut store.val_buf)
+                else {
+                    return -1;
+                };
+                store.val_buf[0..4].copy_from_slice(&count.to_le_bytes());
+                let n = store.val_buf.len();
+                if n > out_cap as usize {
+                    return -2;
+                }
+                let Some(dst) = data.get_mut(out_ptr as usize..out_ptr as usize + n) else {
+                    return -2;
+                };
+                dst.copy_from_slice(&store.val_buf);
+                n as i32
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+    linker
+        .func_wrap(
+            "env",
+            "host_emit_put",
+            |mut caller: Caller<'_, HostCtx<P>>,
+             table: u32,
+             key_ptr: u32,
+             key_len: u32,
+             val_ptr: u32,
+             val_len: u32|
+             -> i32 {
+                let Ok(table) = u8::try_from(table) else {
+                    return -1;
+                };
+                let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return -1;
+                };
+                let (data, store) = mem.data_and_store_mut(&mut caller);
+                let Some(k) = data.get(key_ptr as usize..key_ptr as usize + key_len as usize)
+                else {
+                    return -1;
+                };
+                let Some(v) = data.get(val_ptr as usize..val_ptr as usize + val_len as usize)
+                else {
+                    return -1;
+                };
+                let Some(write) = P::State::decode_put(table, k, v) else {
+                    return -1;
+                };
+                store.writes.push(write);
+                0
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+    linker
+        .func_wrap(
+            "env",
+            "host_emit_delete",
+            |mut caller: Caller<'_, HostCtx<P>>, table: u32, key_ptr: u32, key_len: u32| -> i32 {
+                let Ok(table) = u8::try_from(table) else {
+                    return -1;
+                };
+                let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return -1;
+                };
+                let (data, store) = mem.data_and_store_mut(&mut caller);
+                let Some(k) = data.get(key_ptr as usize..key_ptr as usize + key_len as usize)
+                else {
+                    return -1;
+                };
+                let Some(write) = P::State::decode_delete(table, k) else {
+                    return -1;
+                };
+                store.writes.push(write);
+                0
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+    Ok(linker)
+}
+
+fn instantiate_module<P: Program>(
+    engine: &Engine,
+    linker: &Linker<HostCtx<P>>,
+    module: &Module,
+    config: WasmConfig,
+) -> Result<
+    (
+        Store<HostCtx<P>>,
+        Memory,
+        TypedFunc<(u32, u32, u64, u32, u32), i64>,
+        u32,
+        u64,
+    ),
+    String,
+> {
+    let t1 = Instant::now();
+    let mut store = Store::new(
+        engine,
+        HostCtx {
+            state_ptr: std::ptr::null(),
+            writes: Vec::with_capacity(4),
+            key_buf: Vec::with_capacity(32),
+            val_buf: Vec::with_capacity(128),
+        },
+    );
+    if config.consume_fuel {
+        store
+            .set_fuel(config.fuel_per_check.max(10_000))
+            .map_err(|e| e.to_string())?;
+    }
+    let instance = linker
+        .instantiate(&mut store, module)
+        .map_err(|e| e.to_string())?;
+    let memory = instance
+        .get_memory(&mut store, "memory")
+        .ok_or("wasm module missing `memory` export")?;
+    let scratch_fn = instance
+        .get_typed_func::<(), u32>(&mut store, "scratch_ptr")
+        .map_err(|e| e.to_string())?;
+    let scratch_base = scratch_fn.call(&mut store, ()).map_err(|e| e.to_string())?;
+    let check_fn = instance
+        .get_typed_func::<(u32, u32, u64, u32, u32), i64>(&mut store, "check")
+        .map_err(|e| e.to_string())?;
+    let instantiate_us = t1.elapsed().as_micros() as u64;
+
+    Ok((store, memory, check_fn, scratch_base, instantiate_us))
+}
+
+// ---------------------------------------------------------------------------
+// Shadow mode: compare live verdicts against a candidate Wasm rule module
+// ---------------------------------------------------------------------------
+
+/// One command whose primary and shadow verdicts differed.
+#[derive(Debug)]
+pub struct ShadowMismatch<P: Program> {
+    pub now_ms: u64,
+    pub primary: Verdict<Write<P>, P::Reply>,
+    pub shadow: Verdict<Write<P>, P::Reply>,
+}
+
+/// Live comparison counters and recent mismatches from a shadow rule module.
+pub struct ShadowReport<P: Program> {
+    matches: AtomicU64,
+    mismatches: AtomicU64,
+    max_recorded: usize,
+    recent: Mutex<Vec<ShadowMismatch<P>>>,
+}
+
+impl<P: Program> ShadowReport<P> {
+    pub fn matches(&self) -> u64 {
+        self.matches.load(Ordering::Relaxed)
+    }
+
+    pub fn mismatches(&self) -> u64 {
+        self.mismatches.load(Ordering::Relaxed)
+    }
+
+    /// Drains and returns the recorded mismatches since the last call.
+    pub fn take_mismatches(&self) -> Vec<ShadowMismatch<P>> {
+        let mut guard = self.recent.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+}
+
+/// Builds a [`Checker<P>`] that evaluates `primary` (or native `P::check` if
+/// `None`) AND `shadow` on every command, records any verdict differences in
+/// the returned [`ShadowReport`], and always returns the primary verdict so
+/// shadow rules never affect live state.
+pub fn shadow_checker<P>(
+    mut primary: Option<Checker<P>>,
+    mut shadow: WasmRuntime<P>,
+    max_recorded: usize,
+) -> (Checker<P>, Arc<ShadowReport<P>>)
+where
+    P: Program,
+    Write<P>: PartialEq,
+{
+    let report = Arc::new(ShadowReport {
+        matches: AtomicU64::new(0),
+        mismatches: AtomicU64::new(0),
+        max_recorded,
+        recent: Mutex::new(Vec::new()),
+    });
+    let rep = report.clone();
+    let checker: Checker<P> = Box::new(move |state, command, now_ms| {
+        let primary_verdict = match &mut primary {
+            Some(f) => f(state, command, now_ms),
+            None => P::check(state, command, now_ms),
+        };
+        let shadow_verdict = shadow.check(state, command, now_ms);
+        if primary_verdict == shadow_verdict {
+            rep.matches.fetch_add(1, Ordering::Relaxed);
+        } else {
+            rep.mismatches.fetch_add(1, Ordering::Relaxed);
+            if rep.max_recorded > 0 {
+                let mut recent = rep.recent.lock().unwrap();
+                if recent.len() < rep.max_recorded {
+                    recent.push(ShadowMismatch {
+                        now_ms,
+                        primary: primary_verdict.clone(),
+                        shadow: shadow_verdict,
+                    });
+                }
+            }
+        }
+        primary_verdict
+    });
+    (checker, report)
+}

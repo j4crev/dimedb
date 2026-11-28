@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "dimedb-wasm-guest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+min-balance-100 = []
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"

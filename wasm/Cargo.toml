@@ -1,0 +1,10 @@
+[package]
+name = "dimedb-wasm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "WebAssembly rule runtime prototype and benchmark for dimeDB"
+
+[dependencies]
+dimedb = { path = ".." }
+wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime"] }
