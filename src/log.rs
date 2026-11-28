@@ -164,6 +164,168 @@ pub struct RawFrame {
     pub payload: Vec<u8>,
 }
 
+const READ_CHUNK: usize = 256 * BLOCK;
+
+/// Fast zero check over a block, using 64-bit word loads so LLVM vectorizes it.
+fn is_zero_block(block: &[u8]) -> bool {
+    let (chunks, rem) = block.as_chunks::<8>();
+    chunks.iter().all(|c| u64::from_ne_bytes(*c) == 0) && rem.iter().all(|&b| b == 0)
+}
+
+struct FrameMeta {
+    batch: u64,
+    first_seq: u64,
+    time_ms: u64,
+    count: u32,
+    payload_len: usize,
+    size: usize,
+}
+
+/// Buffered sequential reader for scanning a log without per-frame syscalls or
+/// heap allocations. Also tracks the highest offset containing any non-zero
+/// byte past the last valid frame so repair only zeros dirty blocks.
+struct LogReader<'a, D> {
+    disk: &'a mut D,
+    len: u64,
+    id: u64,
+    max_batch: usize,
+    ignore_crc: bool,
+    buf: Vec<u8>,
+    buf_start: u64,
+    buf_len: usize,
+    dirty_until: u64,
+}
+
+impl<'a, D: Disk> LogReader<'a, D> {
+    fn new(disk: &'a mut D, len: u64, id: u64, max_batch: usize, ignore_crc: bool) -> Self {
+        LogReader {
+            disk,
+            len,
+            id,
+            max_batch,
+            ignore_crc,
+            buf: Vec::new(),
+            buf_start: 0,
+            buf_len: 0,
+            dirty_until: 0,
+        }
+    }
+
+    /// Ensures `[at .. at + need]` is resident in `self.buf` and returns that slice.
+    fn slice(&mut self, at: u64, need: usize) -> io::Result<&[u8]> {
+        let end = at + need as u64;
+        if at < self.buf_start || end > self.buf_start + self.buf_len as u64 {
+            let want = (self.len - at).min(READ_CHUNK.max(need) as u64) as usize;
+            if self.buf.len() < want {
+                self.buf.resize(want, 0);
+            }
+            self.disk.read_at(at, &mut self.buf[..want])?;
+            self.buf_start = at;
+            self.buf_len = want;
+        }
+        let off = (at - self.buf_start) as usize;
+        Ok(&self.buf[off..off + need])
+    }
+
+    /// Checks whether an intact frame of this log starts at `at`.
+    fn frame_at(&mut self, at: u64) -> io::Result<Option<FrameMeta>> {
+        if at + BLOCK as u64 > self.len {
+            return Ok(None);
+        }
+        let head = self.slice(at, BLOCK)?;
+        let mut r = Reader::new(head);
+        let (
+            Some(magic),
+            Some(id),
+            Some(batch),
+            Some(first_seq),
+            Some(time_ms),
+            Some(count),
+            Some(size_of),
+            Some(crc),
+        ) = (
+            r.u32(),
+            r.u64(),
+            r.u64(),
+            r.u64(),
+            r.u64(),
+            r.u32(),
+            r.u32(),
+            r.u32(),
+        )
+        else {
+            return Ok(None);
+        };
+        let payload_len = size_of as usize;
+        if magic != FRAME_MAGIC || id != self.id || payload_len > self.max_batch {
+            return Ok(None);
+        }
+        let size = frame_size(payload_len);
+        if size > self.max_batch || at + size as u64 > self.len {
+            return Ok(None);
+        }
+        let bytes = self.slice(at, size)?;
+        let actual = crc32c::crc32c_append(
+            crc32c::crc32c(&bytes[..CRC_AT]),
+            &bytes[FRAME_HEADER..FRAME_HEADER + payload_len],
+        );
+        if actual != crc && !self.ignore_crc {
+            return Ok(None);
+        }
+        Ok(Some(FrameMeta {
+            batch,
+            first_seq,
+            time_ms,
+            count,
+            payload_len,
+            size,
+        }))
+    }
+
+    /// Finds the next intact frame at or after `from`, recording any non-zero
+    /// trailing blocks in `self.dirty_until`.
+    fn next_frame(&mut self, from: u64) -> io::Result<Option<(u64, FrameMeta)>> {
+        // Frames are normally back to back.
+        if let Some(meta) = self.frame_at(from)? {
+            return Ok(Some((from, meta)));
+        }
+        let mut at = from;
+        while at + BLOCK as u64 <= self.len {
+            let blocks = ((self.len - at) / BLOCK as u64).min((READ_CHUNK / BLOCK) as u64) as usize;
+            let n = blocks * BLOCK;
+            let _ = self.slice(at, n)?;
+            let off_base = (at - self.buf_start) as usize;
+            for i in 0..blocks {
+                let start = off_base + i * BLOCK;
+                if is_zero_block(&self.buf[start..start + BLOCK]) {
+                    continue;
+                }
+                let offset = at + (i * BLOCK) as u64;
+                if let Some(meta) = self.frame_at(offset)? {
+                    return Ok(Some((offset, meta)));
+                }
+                self.dirty_until = self.dirty_until.max(offset + BLOCK as u64);
+                // Re-ensure chunk if `frame_at` refilled `self.buf` past `at + n`.
+                if at < self.buf_start || at + n as u64 > self.buf_start + self.buf_len as u64 {
+                    let _ = self.slice(at, n)?;
+                }
+            }
+            at += n as u64;
+        }
+        // Any unaligned trailing bytes must be zero-padded to the next block on repair.
+        if at < self.len {
+            self.dirty_until = self.dirty_until.max(self.len.next_multiple_of(BLOCK as u64));
+        }
+        Ok(None)
+    }
+
+    /// Borrowed slice of the frame just returned by `next_frame` at `at`.
+    fn frame_bytes(&self, at: u64, size: usize) -> &[u8] {
+        let off = (at - self.buf_start) as usize;
+        &self.buf[off..off + size]
+    }
+}
+
 /// Reads all intact, non-duplicate frames from a log file in order without
 /// modifying the file or requiring a Rust [`Program`] type.
 pub fn read_raw_frames<D: Disk>(mut disk: D) -> Result<(u64, u32, Vec<RawFrame>), OpenError> {
@@ -173,39 +335,38 @@ pub fn read_raw_frames<D: Disk>(mut disk: D) -> Result<(u64, u32, Vec<RawFrame>)
         return Err(OpenError::Corrupt("a log shrank".into()));
     }
     let max_batch = head.max_batch.min(MAX_BATCH as u64) as usize;
-    let mut log = Log::fresh(
-        disk,
-        head.id,
-        head.capacity,
-        max_batch,
-        head.version,
-        Faults::default(),
-    );
+    let mut reader = LogReader::new(&mut disk, len, head.id, max_batch, false);
     let mut frames = Vec::new();
     let mut next_seq = head.first_seq;
-    let mut last: Option<Frame> = None;
-    while let Some((at, frame)) = log.next_frame(log.end, len)? {
-        let copy = last.as_ref().is_some_and(|l| l.stored() == frame.stored());
+    let mut next_batch = 1u64;
+    let mut end = BLOCK as u64;
+    let mut last_stored: Vec<u8> = Vec::new();
+    let mut has_last = false;
+    while let Some((at, meta)) = reader.next_frame(end)? {
+        let stored = &reader.frame_bytes(at, meta.size)[..FRAME_HEADER + meta.payload_len];
+        let copy = has_last && last_stored.as_slice() == stored;
         if !copy {
-            if frame.batch != log.next_batch || frame.first_seq != next_seq {
+            if meta.batch != next_batch || meta.first_seq != next_seq {
                 return Err(OpenError::Corrupt(format!(
                     "batch {} cannot be read, but batch {} follows at byte {at}",
-                    log.next_batch, frame.batch
+                    next_batch, meta.batch
                 )));
             }
-            let payload = frame.stored()[FRAME_HEADER..].to_vec();
-            next_seq += u64::from(frame.count);
-            log.next_batch += 1;
+            let payload = stored[FRAME_HEADER..].to_vec();
+            next_seq += u64::from(meta.count);
+            next_batch += 1;
             frames.push(RawFrame {
-                batch: frame.batch,
-                first_seq: frame.first_seq,
-                time_ms: frame.time_ms,
-                count: frame.count,
+                batch: meta.batch,
+                first_seq: meta.first_seq,
+                time_ms: meta.time_ms,
+                count: meta.count,
                 payload,
             });
         }
-        log.end = at + frame.bytes.len() as u64;
-        last = Some(frame);
+        last_stored.clear();
+        last_stored.extend_from_slice(stored);
+        has_last = true;
+        end = at + meta.size as u64;
     }
     Ok((head.first_seq, head.version, frames))
 }
@@ -286,24 +447,6 @@ impl std::error::Error for OpenError {}
 impl From<io::Error> for OpenError {
     fn from(e: io::Error) -> Self {
         OpenError::Io(e)
-    }
-}
-
-struct Frame {
-    batch: u64,
-    first_seq: u64,
-    time_ms: u64,
-    count: u32,
-    /// The whole frame, padding included.
-    bytes: Vec<u8>,
-    payload_len: usize,
-}
-
-impl Frame {
-    /// The header and payload: what the checksum covers. The padding after
-    /// them may be torn without harm.
-    fn stored(&self) -> &[u8] {
-        &self.bytes[..FRAME_HEADER + self.payload_len]
     }
 }
 
@@ -394,164 +537,101 @@ impl<D: Disk> Log<D> {
         );
 
         let mut next_seq = first_seq;
-        let mut last: Option<Frame> = None;
-        while let Some((at, frame)) = log.next_frame(log.end, len)? {
-            let copy = last.as_ref().is_some_and(|l| l.stored() == frame.stored());
-            if !copy {
-                // Unreadable space may only be followed by the batch that was
-                // due, from a copy. Anything later means a flushed batch was
-                // damaged.
-                if frame.batch != log.next_batch || frame.first_seq != next_seq {
-                    return Err(OpenError::Corrupt(format!(
-                        "batch {} cannot be read, but batch {} follows at byte {at}",
-                        log.next_batch, frame.batch
-                    )));
-                }
-                // Another version's changes are never read. Its time is the
-                // same for every version.
-                if log.version != P::VERSION && frame.count > 0 {
-                    return Err(OpenError::Version(format!(
-                        "log {generation} holds changes made by version {0} of the program: \
-                         open it with version {0} and close it with `Engine::close` first",
-                        log.version
-                    )));
-                }
-                let payload = &frame.stored()[FRAME_HEADER..];
-                let mut input = Reader::new(payload);
-                for _ in 0..frame.count {
-                    match decode_entry::<P>(&mut input) {
-                        Some(entry) if entry.seq == next_seq => each(entry),
-                        _ => {
-                            return Err(OpenError::Corrupt(format!(
-                                "batch {} holds an unreadable entry",
-                                frame.batch
-                            )));
-                        }
+        let mut last_bytes: Vec<u8> = Vec::new();
+        let mut last_payload_len: usize = 0;
+        let mut has_last = false;
+        let dirty_until = {
+            let mut reader = LogReader::new(
+                &mut log.disk,
+                len,
+                log.id,
+                log.max_batch,
+                log.faults.ignore_crc,
+            );
+            while let Some((at, meta)) = reader.next_frame(log.end)? {
+                let raw = reader.frame_bytes(at, meta.size);
+                let stored = &raw[..FRAME_HEADER + meta.payload_len];
+                let copy = has_last
+                    && last_bytes[..FRAME_HEADER + last_payload_len] == *stored;
+                if !copy {
+                    // Unreadable space may only be followed by the batch that was
+                    // due, from a copy. Anything later means a flushed batch was
+                    // damaged.
+                    if meta.batch != log.next_batch || meta.first_seq != next_seq {
+                        return Err(OpenError::Corrupt(format!(
+                            "batch {} cannot be read, but batch {} follows at byte {at}",
+                            log.next_batch, meta.batch
+                        )));
                     }
-                    next_seq += 1;
+                    // Another version's changes are never read. Its time is the
+                    // same for every version.
+                    if log.version != P::VERSION && meta.count > 0 {
+                        return Err(OpenError::Version(format!(
+                            "log {generation} holds changes made by version {0} of the program: \
+                             open it with version {0} and close it with `Engine::close` first",
+                            log.version
+                        )));
+                    }
+                    let payload = &stored[FRAME_HEADER..];
+                    let mut input = Reader::new(payload);
+                    for _ in 0..meta.count {
+                        match decode_entry::<P>(&mut input) {
+                            Some(entry) if entry.seq == next_seq => each(entry),
+                            _ => {
+                                return Err(OpenError::Corrupt(format!(
+                                    "batch {} holds an unreadable entry",
+                                    meta.batch
+                                )));
+                            }
+                        }
+                        next_seq += 1;
+                    }
+                    if !input.is_empty() {
+                        return Err(OpenError::Corrupt(format!(
+                            "batch {} has bytes left over",
+                            meta.batch
+                        )));
+                    }
+                    log.next_batch += 1;
+                    log.time_ms = log.time_ms.max(meta.time_ms);
                 }
-                if !input.is_empty() {
-                    return Err(OpenError::Corrupt(format!(
-                        "batch {} has bytes left over",
-                        frame.batch
-                    )));
-                }
-                log.next_batch += 1;
-                log.time_ms = log.time_ms.max(frame.time_ms);
+                last_bytes.clear();
+                last_bytes.extend_from_slice(stored);
+                last_bytes.resize(meta.size, 0);
+                last_payload_len = meta.payload_len;
+                has_last = true;
+                log.end = at + meta.size as u64;
             }
-            log.end = at + frame.bytes.len() as u64;
-            last = Some(frame);
-        }
+            reader.dirty_until
+        };
 
         if !repair || log.version != P::VERSION {
             return Ok((log, next_seq));
         }
-        // The copy goes straight after the last good batch, and zeros fill the
-        // rest of the file, to the end of any partial block.
-        let copy = last.filter(|_| !log.faults.skip_copy);
-        let size = copy.as_ref().map_or(0, |f| f.bytes.len() as u64);
-        let zeros = vec![0u8; 256 * BLOCK];
+        // The copy goes straight after the last good batch, and any non-zero
+        // bytes past it are cleared. Clean trailing zeros are left untouched.
+        let write_copy = has_last && !log.faults.skip_copy;
+        let size = if write_copy { last_bytes.len() as u64 } else { 0 };
         let stop = len.next_multiple_of(BLOCK as u64);
-        let mut at = log.end + size;
-        while at < stop {
-            let n = (stop - at).min(zeros.len() as u64) as usize;
-            log.disk.write_at(at, &zeros[..n])?;
-            at += n as u64;
+        let zero_from = log.end + size;
+        let zero_to = dirty_until.min(stop);
+        if zero_from < zero_to {
+            let zeros = vec![0u8; (zero_to - zero_from).min(READ_CHUNK as u64) as usize];
+            let mut at = zero_from;
+            while at < zero_to {
+                let n = (zero_to - at).min(zeros.len() as u64) as usize;
+                log.disk.write_at(at, &zeros[..n])?;
+                at += n as u64;
+            }
         }
-        if let Some(frame) = &copy {
-            log.disk.write_at(log.end, &frame.bytes)?;
+        if write_copy {
+            log.disk.write_at(log.end, &last_bytes)?;
             log.end += size;
         }
-        log.disk.flush()?;
+        if write_copy || zero_from < zero_to {
+            log.disk.flush()?;
+        }
         Ok((log, next_seq))
-    }
-
-    /// The first intact frame of this log's at or after `from`.
-    fn next_frame(&mut self, from: u64, len: u64) -> io::Result<Option<(u64, Frame)>> {
-        // Frames are normally back to back.
-        if let Some(frame) = self.frame_at(from, len)? {
-            return Ok(Some((from, frame)));
-        }
-        let chunk_size = len.saturating_sub(from).min(256 * BLOCK as u64) as usize;
-        let mut chunk = vec![0u8; chunk_size];
-        let mut at = from;
-        while at + BLOCK as u64 <= len {
-            let blocks = ((len - at) / BLOCK as u64).min(256) as usize;
-            let n = blocks * BLOCK;
-            self.disk.read_at(at, &mut chunk[..n])?;
-            for (i, block) in chunk[..n].chunks(BLOCK).enumerate() {
-                if block.iter().all(|&b| b == 0) {
-                    continue;
-                }
-                let offset = at + (i * BLOCK) as u64;
-                if let Some(frame) = self.frame_at(offset, len)? {
-                    return Ok(Some((offset, frame)));
-                }
-            }
-            at += n as u64;
-        }
-        Ok(None)
-    }
-
-    /// The frame starting at `at`, if there is an intact one of this log's.
-    fn frame_at(&mut self, at: u64, len: u64) -> io::Result<Option<Frame>> {
-        if at + BLOCK as u64 > len {
-            return Ok(None);
-        }
-        let mut bytes = vec![0u8; BLOCK];
-        self.disk.read_at(at, &mut bytes)?;
-        let mut r = Reader::new(&bytes);
-        let (
-            Some(magic),
-            Some(id),
-            Some(batch),
-            Some(first_seq),
-            Some(time_ms),
-            Some(count),
-            Some(size_of),
-            Some(crc),
-        ) = (
-            r.u32(),
-            r.u64(),
-            r.u64(),
-            r.u64(),
-            r.u64(),
-            r.u32(),
-            r.u32(),
-            r.u32(),
-        )
-        else {
-            return Ok(None);
-        };
-        let payload_len = size_of as usize;
-        if magic != FRAME_MAGIC || id != self.id || payload_len > self.max_batch {
-            return Ok(None);
-        }
-        let size = frame_size(payload_len);
-        if size > self.max_batch || at + size as u64 > len {
-            return Ok(None);
-        }
-        bytes.resize(size, 0);
-        if size > BLOCK {
-            self.disk.read_at(at + BLOCK as u64, &mut bytes[BLOCK..])?;
-        }
-        let actual = crc32c::crc32c_append(
-            crc32c::crc32c(&bytes[..CRC_AT]),
-            &bytes[FRAME_HEADER..FRAME_HEADER + payload_len],
-        );
-        if actual != crc && !self.faults.ignore_crc {
-            return Ok(None);
-        }
-        // So that a copy of this frame is clean.
-        bytes[FRAME_HEADER + payload_len..].fill(0);
-        Ok(Some(Frame {
-            batch,
-            first_seq,
-            time_ms,
-            count,
-            bytes,
-            payload_len,
-        }))
     }
 
     /// The version of the program that wrote it.

@@ -1181,6 +1181,7 @@ impl<P: Program> Drop for Leaving<'_, P> {
 fn house_loop<P: Program, D: Dir>(dir: D, shared: Arc<Shared<P>>, options: Options) {
     let _leaving = Leaving(&shared);
     let mut handled = None;
+    let mut id_cache = store::IdFileCache::default();
     loop {
         let (generation, refresh, closing) = {
             let Ok(mut house) = shared.house.lock() else {
@@ -1233,9 +1234,9 @@ fn house_loop<P: Program, D: Dir>(dir: D, shared: Arc<Shared<P>>, options: Optio
         };
         handled = Some(generation);
         let result = if closing {
-            closing_chores::<P, D>(&dir, &shared, options, generation)
+            closing_chores::<P, D>(&dir, &shared, options, generation, &mut id_cache)
         } else {
-            chores::<P, D>(&dir, &shared, options, generation, refresh)
+            chores::<P, D>(&dir, &shared, options, generation, refresh, &mut id_cache)
         };
         if let Err(e) = result {
             // As after any failed flush, nothing more is accepted.
@@ -1260,6 +1261,7 @@ fn chores<P: Program, D: Dir>(
     options: Options,
     generation: u64,
     refresh: bool,
+    id_cache: &mut store::IdFileCache,
 ) -> Result<(), OpenError> {
     // First, since the next batch may need it.
     store::ensure_spare(dir, options.log_size)?;
@@ -1285,7 +1287,7 @@ fn chores<P: Program, D: Dir>(
             }
         }
         let times = times(shared)?;
-        let built = slicer.finish(dir, &options.limits, times)?;
+        let built = slicer.finish_with_cache(dir, &options.limits, times, Some(id_cache))?;
         let ms = begin.elapsed().as_millis() as u64;
         shared.slice_ms.store(ms, Ordering::Relaxed);
         shared.slice_bytes.store(built.bytes, Ordering::Relaxed);
@@ -1323,10 +1325,11 @@ fn closing_chores<P: Program, D: Dir>(
     shared: &Shared<P>,
     options: Options,
     generation: u64,
+    id_cache: &mut store::IdFileCache,
 ) -> Result<(), OpenError> {
     let times = times(shared)?;
     let published = shared.published.read().map_err(|_| publishing())?;
-    store::write_closed_whole::<P, D>(
+    store::write_closed_whole_with_cache::<P, D>(
         dir,
         generation,
         published.state(),
@@ -1334,6 +1337,7 @@ fn closing_chores<P: Program, D: Dir>(
         &options.limits,
         times,
         Faults::default(),
+        Some(id_cache),
     )?;
     drop(published);
     prune(dir, shared)

@@ -13,7 +13,7 @@ would make dimeDB something else.
 
 | Weakness | Why it fits the identity | Plan | Status |
 |---|---|---|---|
-| Parts of reopening and housekeeping are still slow | Every release restarts the database, so this is time out of service | Speed up replaying and clearing the newest log; stop housekeeping reading the header of every needed ID file at each save | Not started |
+| Parts of reopening and housekeeping are still slow | Every release restarts the database, so this is time out of service | Speed up replaying and clearing the newest log; stop housekeeping reading the header of every needed ID file at each save | Done |
 | Delay with 10 million accounts is measured only in 5 s runs | A short run may miss rare, slow work | Runs long enough to meet several passes | Not started |
 
 ## Will not become

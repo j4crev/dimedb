@@ -1548,9 +1548,34 @@ pub struct Built {
     pub kept_from: u64,
 }
 
+/// Cached newest-ID timestamps for `ids-*` files, keyed by log generation.
+/// Kept by the housekeeper so it does not re-read the header of every retained
+/// ID file on each save.
+#[derive(Debug, Default)]
+pub struct IdFileCache {
+    newest: BTreeMap<u64, u64>,
+}
+
 /// The ID files of these logs, each with when its newest ID was made.
-fn id_file_ranges<D: Dir>(dir: &D, logs: Range<u64>) -> Result<Vec<(u64, u64)>, OpenError> {
-    logs.map(|g| Ok((g, id_file_range(dir, g)?.1))).collect()
+fn id_file_ranges<D: Dir>(
+    dir: &D,
+    logs: Range<u64>,
+    mut cache: Option<&mut IdFileCache>,
+) -> Result<Vec<(u64, u64)>, OpenError> {
+    let mut out = Vec::with_capacity((logs.end - logs.start) as usize);
+    for g in logs {
+        let newest = if let Some(cached) = cache.as_ref().and_then(|c| c.newest.get(&g).copied()) {
+            cached
+        } else {
+            let newest = id_file_range(dir, g)?.1;
+            if let Some(c) = cache.as_deref_mut() {
+                c.newest.insert(g, newest);
+            }
+            newest
+        };
+        out.push((g, newest));
+    }
+    Ok(out)
 }
 
 /// Reads the closed logs `logs`, which follow change `seq`, and writes each
@@ -1598,16 +1623,23 @@ fn take_in<P: Program, D: Dir>(
     limits: &Limits,
     times: Times,
     faults: Faults,
+    mut cache: Option<&mut IdFileCache>,
 ) -> Result<Manifest, OpenError> {
     let window = limits.retry_window_ms;
     // With a window, the ID files it may rely on, and when the newest ID in each
     // was made.
     let mut files = match window {
-        Some(_) => id_file_ranges(dir, last.ids_from..last.generation)?,
+        Some(_) => id_file_ranges(dir, last.ids_from..last.generation, cache.as_deref_mut())?,
         None => Vec::new(),
     };
+    let existing = files.len();
     let logs = last.generation..up_to;
     let (seq, time_ms) = read_closed_logs::<P, D>(dir, logs, last.seq, faults, &mut files)?;
+    if let Some(c) = cache.as_deref_mut() {
+        for &(g, newest) in &files[existing..] {
+            c.newest.insert(g, newest);
+        }
+    }
     let now_ms = last.now_ms.max(time_ms);
     let mut next = Manifest {
         version: P::VERSION,
@@ -1644,6 +1676,9 @@ fn take_in<P: Program, D: Dir>(
         .iter()
         .find(|&&(_, newest)| newest >= needed)
         .map_or(up_to, |&(g, _)| g);
+    if let Some(c) = cache {
+        c.newest.retain(|&g, _| g >= next.ids_from);
+    }
     next.window = window;
     next.horizon = horizon;
     next.kept_from = kept_from;
@@ -1861,9 +1896,28 @@ impl<P: Program> Slicer<P> {
         limits: &Limits,
         times: Times,
     ) -> Result<Built, OpenError> {
+        self.finish_with_cache(dir, limits, times, None)
+    }
+
+    /// Like [`Self::finish`], reusing cached `ids-*` file timestamps across saves.
+    pub fn finish_with_cache<D: Dir>(
+        self,
+        dir: &D,
+        limits: &Limits,
+        times: Times,
+        id_cache: Option<&mut IdFileCache>,
+    ) -> Result<Built, OpenError> {
         assert!(self.done, "the step has not copied all it is to");
         let faults = self.faults;
-        let mut next = take_in::<P, D>(dir, &self.last, self.generation, limits, times, faults)?;
+        let mut next = take_in::<P, D>(
+            dir,
+            &self.last,
+            self.generation,
+            limits,
+            times,
+            faults,
+            id_cache,
+        )?;
         let mut built = Built::default();
         if self.chunks == 0 {
             // Only what it says about request IDs is new.
@@ -1930,13 +1984,28 @@ pub fn write_closed_whole<P: Program, D: Dir>(
     times: Times,
     faults: Faults,
 ) -> Result<Built, OpenError> {
+    write_closed_whole_with_cache::<P, D>(dir, generation, state, seq, limits, times, faults, None)
+}
+
+/// Like [`write_closed_whole`], reusing cached `ids-*` file timestamps.
+#[allow(clippy::too_many_arguments)]
+pub fn write_closed_whole_with_cache<P: Program, D: Dir>(
+    dir: &D,
+    generation: u64,
+    state: &P::State,
+    seq: u64,
+    limits: &Limits,
+    times: Times,
+    faults: Faults,
+    id_cache: Option<&mut IdFileCache>,
+) -> Result<Built, OpenError> {
     let last = read_manifest(dir)?.unwrap_or_default();
     if last.generation > generation {
         return Err(OpenError::Corrupt(format!(
             "log {generation} is older than what is saved"
         )));
     }
-    let mut next = take_in::<P, D>(dir, &last, generation, limits, times, faults)?;
+    let mut next = take_in::<P, D>(dir, &last, generation, limits, times, faults, id_cache)?;
     if next.seq != seq {
         return Err(OpenError::Corrupt(format!(
             "the state is at change {seq}, but the logs end at {}",
