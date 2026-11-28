@@ -2,9 +2,11 @@
 
 **D**urable **I**n-**M**emory **E**mbedded **D**ata**B**ase.
 
-A database compiled together with its application, so that
-there is no query language, protocol or process boundary between them. This is
-a prototype of that database as a library.
+A durable, in-memory transactional state machine that runs inside your process,
+with no query language, protocol, or database server boundary. Business rules
+can be compiled directly into a Rust binary or loaded from `dimedb.toml` and
+hot-swapped in-process as sandboxed WebAssembly modules (`dimedb-wasm`). This
+is a prototype.
 
 | Folder | What it holds |
 |---|---|

@@ -1,4 +1,4 @@
-//! dimeDB: a small database that is compiled together with its application.
+//! dimeDB: a durable, in-memory transactional state machine embedded in your process.
 //!
 //! The application implements [`Program`]: `check` judges a command and says
 //! which rows of its [`table`]s to write. The database makes the writes. The
