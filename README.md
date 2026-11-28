@@ -431,6 +431,11 @@ db.set_checker(Some(checker))?;
 - **Shadowing:** `shadow_checker` evaluates the candidate module on live
   commands alongside the active rules and records exact `Verdict` mismatches in
   `ShadowReport` without affecting live writes or replies.
+- **Schema-driven dynamic mode:** [`dimedb_wasm::dynamic::DynamicEngine`](wasm/src/dynamic.rs)
+  drives `Engine` directly from `dimedb.toml` + a `.wasm` rule module with a
+  JSON command/reply/read/lookup API (no compiled Rust row structs required),
+  enabling sealed hosts like Unsworn to embed dimeDB and expose commands as
+  at-most-once MCP tools.
 
 ### From async code
 

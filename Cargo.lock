@@ -626,6 +626,9 @@ name = "dimedb-wasm"
 version = "0.1.0"
 dependencies = [
  "dimedb",
+ "serde",
+ "serde_json",
+ "toml",
  "wasmtime",
 ]
 

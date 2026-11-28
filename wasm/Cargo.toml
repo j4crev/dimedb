@@ -7,4 +7,7 @@ description = "WebAssembly rule runtime prototype and benchmark for dimeDB"
 
 [dependencies]
 dimedb = { path = ".." }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.1"
 wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime"] }

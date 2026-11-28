@@ -34,6 +34,8 @@ use dimedb::wire::{Decode, Encode, Reader};
 use dimedb::{Checker, Program, Verdict, Write};
 use wasmtime::{Caller, Config, Engine, Linker, Memory, Module, Store, TypedFunc};
 
+pub mod dynamic;
+
 const CMD_OFFSET: u32 = 0;
 const REPLY_OFFSET: u32 = 4096;
 const REPLY_CAP: u32 = 4096;

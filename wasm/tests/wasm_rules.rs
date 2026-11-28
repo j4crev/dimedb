@@ -253,3 +253,96 @@ fn shadow_mode_compares_verdicts_without_affecting_primary() {
         Verdict::Reject(Reply::Insufficient { balance: 110 })
     );
 }
+
+#[test]
+fn dynamic_engine_executes_json_commands_reads_lookups_and_hotswaps() {
+    use dimedb_wasm::dynamic::{DynamicEngine, DynamicSchema, parse_request_id};
+    use serde_json::json;
+
+    const APP_SCHEMA: &str = r#"
+[app]
+name = "Demo"
+version = 1
+
+[[tables]]
+name = "accounts"
+tag = 3
+key = "u64"
+fields = [
+  { name = "balance", type = "u64" },
+  { name = "credited", type = "u64" },
+  { name = "debited", type = "u64" },
+]
+
+[[commands]]
+name = "CreateAccount"
+tag = 2
+fields = [
+  { name = "account", type = "u64" },
+  { name = "balance", type = "u64" },
+]
+
+[[commands]]
+name = "Debit"
+tag = 6
+fields = [
+  { name = "account", type = "u64" },
+  { name = "amount", type = "u64" },
+]
+
+[[replies]]
+name = "Ok"
+tag = 1
+
+[[replies]]
+name = "Balance"
+tag = 3
+fields = [{ name = "balance", type = "u64" }]
+
+[[replies]]
+name = "Insufficient"
+tag = 9
+fields = [{ name = "balance", type = "u64" }]
+"#;
+
+    let schema = DynamicSchema::from_toml(APP_SCHEMA).unwrap();
+    let dir = tmp_dir("dynamic");
+    let eng = DynamicEngine::open(&dir, schema, rules_v1(), small_opts(), WasmConfig::default())
+        .unwrap();
+
+    let id1 = parse_request_id(&json!("01937000-0000-7000-8000-000000000001")).unwrap();
+    let id2 = parse_request_id(&json!("01937000-0000-7000-8000-000000000002")).unwrap();
+
+    let r1 = eng
+        .call_json("CreateAccount", id1, &json!({ "account": 7, "balance": 150 }))
+        .unwrap();
+    assert_eq!(r1, json!({ "outcome": "done", "reply": { "kind": "Ok" } }));
+
+    let r2 = eng
+        .call_json("Debit", id2, &json!({ "account": 7, "amount": 30 }))
+        .unwrap();
+    assert_eq!(
+        r2,
+        json!({ "outcome": "done", "reply": { "kind": "Balance", "balance": 120 } })
+    );
+
+    // Retry same request_id -> idempotent cached reply!
+    let r2_retry = eng
+        .call_json("Debit", id2, &json!({ "account": 7, "amount": 30 }))
+        .unwrap();
+    assert_eq!(r2_retry, r2);
+
+    // Read row as JSON
+    let row = eng.get_json("accounts", &json!(7)).unwrap().unwrap();
+    assert_eq!(row, json!({ "balance": 120, "credited": 150, "debited": 30 }));
+
+    // Hot-swap to v2 (min-balance-100)
+    eng.hot_swap(rules_v2()).unwrap();
+    let r3 = eng
+        .call_json("Debit", 3, &json!({ "account": 7, "amount": 30 }))
+        .unwrap();
+    assert_eq!(
+        r3,
+        json!({ "outcome": "rejected", "reply": { "kind": "Insufficient", "balance": 120 } })
+    );
+}

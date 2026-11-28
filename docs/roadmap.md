@@ -64,6 +64,7 @@ would make dimeDB something else.
 9. Change feed and SQLite/JSONL export. Done.
 10. Log shipping to a warm standby with promotion. Done.
 11. WebAssembly rules, live hot-swap without restarting, and shadow-mode verdict comparison. Done.
+12. Schema-driven `DynamicEngine` and Unsworn + MCP integration (`[dimedb]` embedded & remote modes, `ctx.call`, and at-most-once MCP tools with `lookup`). Done.
 
 New features wait until 3 and 5 are done: together they decide whether dimeDB can
 hold data that matters. Both are. Longer runs have no place in this order yet.
