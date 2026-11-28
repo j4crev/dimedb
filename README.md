@@ -48,7 +48,44 @@ The constraints are the point. dimeDB will not get:
 
 ## How it works
 
-![dimeDB's architecture](docs/architecture.svg)
+```text
+  call / call_async / submit                   read(&state)
+              │                                      │
+              ▼                                      ▼
+  ┌───────────────────────────┐          ┌───────────────────────────┐
+  │ Writer (single lock)      │          │ Readers' published copy   │
+  │  1. request_id & window   │          │  (flushed state only)     │
+  │  2. check (Rust or Wasm)  │          └───────────────────────────┘
+  │  3. check_invariants      │                       ▲
+  │  4. apply to writer copy  │                       │ 2. publish writes
+  │  5. append to batch       │                       │
+  └─────────────┬─────────────┘                       │
+                │ batch (group commit)                │
+                ▼                                     │
+  ┌───────────────────────────┐   1. append + fsync   │
+  │ Flusher thread            ├───────────────────────┼──► WAL (log-*)
+  │  • wakes waiting callers  │                       │
+  │  • change feed (subscribe)├───────────────────────┴──► Subscribers /
+  │  • bounded shipper chan   │                            Standby replicas
+  └─────────────┬─────────────┘
+                │ on log rotation
+                ▼
+  ┌───────────────────────────┐          ┌───────────────────────────┐
+  │ Housekeeper thread        │          │ Lookup worker pool        │
+  │  • writes ids-* files     │          │  (max_concurrent_lookups) │
+  │  • copies state slices    │          │  searches logs & ids-*    │
+  │  • updates manifest       │          │  for expired request_ids  │
+  │  • enforces disk_limit    │          └───────────────────────────┘
+  └───────────────────────────┘
+```
+
+Every command passes through one serialized writer lock against the newest
+in-memory state (including changes currently being flushed), then group-commits
+to the WAL on a dedicated flusher thread. Once `fsync` returns, the committed
+row writes are applied to the readers' published copy, replies are sent, and
+live change-feed subscribers and standby shippers receive the committed batch.
+A background housekeeper turns closed logs into `ids-*` files, saves the state
+incrementally in `slice-*` files, updates `manifest`, and enforces `disk_limit`.
 
 The state is tables of rows ([`src/table.rs`](src/table.rs)), and an
 application implements [`Program`](src/program.rs): `check` judges a command and
@@ -203,8 +240,10 @@ A client therefore:
 | `{"state":"unknown"}` | Older than the lookup window: no longer on record |
 
 An expired key is searched for on disk: every log, then the ID files of its time.
-That took 33 to 43 ms with 4 million IDs on record. The HTTP server runs at
-most 4 such searches at once; more get `503 busy`. The library has no limit.
+That took 33 to 43 ms with 4 million IDs on record. `Engine::lookup_async` runs
+these searches on a bounded worker pool (`Options::max_concurrent_lookups`,
+default 4); the demo HTTP server also caps concurrent searches at 4 and answers
+excess requests with `503 busy`.
 
 ### What a window costs
 
@@ -271,7 +310,10 @@ what it has, and only refuses what would add to it.
 | `spare` | Zeros, ready to become the next log |
 | `LOCK` | Keeps a second process out |
 
-The log size is `Options::log_size`, or `--log-mb` (64). Every file records the
+The log size is `Options::log_size`, or `--log-mb` (64). On Unix, database and
+backup directories are created with mode `0700` and files (including CLI
+exports) with mode `0600`. Stray non-database entries or subdirectories (such as
+`lost+found`) are ignored by disk-usage accounting. Every file records the
 version of the program that wrote it
 ([Changing the program](#changing-the-program)). Directories made before the
 rename to dimeDB are refused, as are those made by earlier formats of dimeDB,
@@ -387,6 +429,9 @@ applies writes directly without running `Program::check`
 ([`src/replication.rs`](src/replication.rs)):
 
 ```rust
+use dimedb::{Options, ReplicationConfig, Standby};
+
+// Loopback (auth_token optional):
 let server = primary.listen_replication("127.0.0.1:9000")?;
 primary.backup("data/standby".as_ref())?;
 
@@ -397,6 +442,15 @@ let balance = standby.read(|s| s.accounts[&7].balance);
 // Promote to a writable Engine (e.g. for failover or zero-downtime deploy):
 let new_primary: Engine<App> = standby.promote(Options::default())?;
 ```
+
+For non-loopback binds, `Engine::listen_replication_with` requires a non-empty
+pre-shared `ReplicationConfig::auth_token` (matched in constant time via
+`Standby::follow_tcp_with_token`), enforces `max_connections` (default 16) and
+handshake/write timeouts, and ships live batches over a bounded channel so a
+stalled standby is disconnected (and backfills on reconnect) rather than
+stalling or exhausting memory on the primary. Because the TCP transport itself
+is unencrypted, run non-loopback replication over an encrypted tunnel
+(WireGuard, Tailscale, SSH, or a TLS proxy).
 
 In-process log shipping (`Engine::attach_shipper` + `Standby::follow_channel`)
 is also available. Promoted standbys preserve committed request IDs so in-flight
@@ -424,9 +478,11 @@ let (checker, report) = shadow_checker::<App>(None, candidate, 64);
 db.set_checker(Some(checker))?;
 ```
 
-- **Sandboxed:** Wasmtime fuel metering (`WasmConfig::consume_fuel`) bounds each
-  `check` call; traps or fuel exhaustion reject cleanly without affecting the
-  writer.
+- **Sandboxed:** `WasmConfig` bounds each `check` call with Wasmtime fuel
+  metering (`consume_fuel`, `fuel_per_check` default `200_000`), linear memory
+  limits (`max_memory_bytes` default 16 MiB), and per-call write caps
+  (`max_writes_per_check` default `1024`, `max_write_bytes_per_check` default
+  1 MiB). Traps or limit exhaustion reject cleanly without affecting the writer.
 - **Zero-restart deploys:** Pre-compiling takes ~2.5 ms off-lock and swapping
   into `Engine::set_checker` takes tens of microseconds with all state kept in
   memory. Pass `db.set_checker(None)` to roll back to native `Program::check`.
@@ -434,10 +490,10 @@ db.set_checker(Some(checker))?;
   commands alongside the active rules and records exact `Verdict` mismatches in
   `ShadowReport` without affecting live writes or replies.
 - **Schema-driven dynamic mode:** [`dimedb_wasm::dynamic::DynamicEngine`](wasm/src/dynamic.rs)
-  drives `Engine` directly from `dimedb.toml` + a `.wasm` rule module with a
-  JSON command/reply/read/lookup API (no compiled Rust row structs required),
-  enabling sealed hosts like Unsworn to embed dimeDB and expose commands as
-  at-most-once MCP tools.
+  drives `Engine` directly from `dimedb.toml` (validating unique table tags in
+  `1..=32`) + a `.wasm` rule module with a JSON command/reply/read/lookup API
+  (no compiled Rust row structs required), enabling sealed hosts like Unsworn to
+  embed dimeDB and expose commands as at-most-once MCP tools.
 
 ### From async code
 
@@ -455,8 +511,8 @@ These work on any async runtime; the library depends on none.
   is as long as a flush takes, or longer while the flusher waits for the
   housekeeper
   (`Options::max_pending_logs`).
-- `lookup_async` searches the files for an expired key on a thread of its own.
-  Nothing limits how many searches run at once.
+- `lookup_async` searches the files for an expired key on a bounded worker pool
+  of at most `Options::max_concurrent_lookups` threads (default 4).
 
 [`examples/axum`](examples/axum/src/main.rs) puts the database in an axum
 application: `cargo run --release -p dimedb-axum-example`.
@@ -726,4 +782,4 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
 - Reads and publishing share one lock, so a slow read delays replies.
 - A full batch makes whoever submits wait for the disk, or the housekeeper. In
   the HTTP server that holds up reads too.
-- No authentication, TLS, HTTP/2, stored responses, automatic consensus failover or in-engine SQL.
+- No built-in TLS, HTTP/2, HTTP authentication, stored responses, automatic consensus failover or in-engine SQL (TCP replication supports a pre-shared `auth_token`, mandatory off loopback, and should run over an encrypted tunnel).

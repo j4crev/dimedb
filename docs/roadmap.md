@@ -26,8 +26,8 @@ would make dimeDB something else.
 | Changing a row's format without raising `VERSION` silently corrupted data | Developers and AI agents routinely add or reorder fields; silent corruption rules it out for real use | Compile-time layout fingerprints stored in a `schema` file and verified on open, plus declarative `dimedb.toml` with `plan`/`diff`/`gen` | Done: `Encode::LAYOUT_HASH` and `Tables::TABLE_LAYOUTS` checked on open (`OpenError::Schema`), and `dimedb-cli` (`diff`, `plan`, `gen` for Rust & TypeScript) |
 | Common rules (non-negative balances, unique keys, expiring holds, quotas) had to be coded from scratch | Declarative invariants keep common rules bug-free without turning config into a language | Built-in invariant helpers and a `Program::check_invariants` hook enforced before writes are applied | Done: [`src/invariants.rs`](../src/invariants.rs), `Program::check_invariants`, and codegen from `[[invariants]]` in `dimedb.toml` |
 | No way to inspect, report on, or stream data out of a database | Ops and analytics need to read data without putting SQL inside the engine | A committed change feed and offline export to SQLite and JSONL | Done: [`src/feed.rs`](../src/feed.rs) (`Engine::subscribe`, `subscribe_from`, `feed::read_feed`) and `dimedb export` / `dimedb feed` in [`cli/`](../cli/src/export.rs) |
-| One copy of the data and deploy downtime on restart | A follower only applies row writes and never runs rules, giving a second copy, read scaling, and warm cutovers without consensus | Asynchronous log shipping over channel/TCP to a warm `Standby` with explicit `promote()` | Done: [`src/replication.rs`](../src/replication.rs) (`Engine::listen_replication`, `attach_shipper`, `Standby::follow_tcp`, `Standby::promote`) |
-| Rules required Rust and a full restart to change | Recovery never re-runs rules, so `check` can run in-process in a sandboxed WebAssembly module and be swapped without reloading state | Generic host ABI on `Tables` (`get_encoded`, `find_encoded`, `decode_put`, `decode_delete`), `Engine::set_checker`, `wasmtime` runtime with fuel metering, and live `shadow` verdict diffing | Done: [`wasm/`](../wasm/src/lib.rs) (`WasmRuntime`, `CompiledRules`, `shadow_checker`) and `Engine::set_checker`. Pure Wasm `check` is ~0.24–0.43 µs (up to 798k ops/s end-to-end with fuel metering on tmpfs); pre-compiled live hot-swap takes ~171 µs |
+| One copy of the data and deploy downtime on restart | A follower only applies row writes and never runs rules, giving a second copy, read scaling, and warm cutovers without consensus | Asynchronous log shipping over channel/TCP to a warm `Standby` with explicit `promote()` | Done: [`src/replication.rs`](../src/replication.rs) (`Engine::listen_replication_with`, `ReplicationConfig`, `attach_shipper`, `Standby::follow_tcp_with_token`, `Standby::promote`), with bounded shipper channels, connection/timeout caps, and required `auth_token` off loopback |
+| Rules required Rust and a full restart to change | Recovery never re-runs rules, so `check` can run in-process in a sandboxed WebAssembly module and be swapped without reloading state | Generic host ABI on `Tables` (`get_encoded`, `find_encoded`, `decode_put`, `decode_delete`), `Engine::set_checker`, `wasmtime` runtime with fuel/memory/write limits, and live `shadow` verdict diffing | Done: [`wasm/`](../wasm/src/lib.rs) (`WasmRuntime`, `CompiledRules`, `DynamicEngine`, `shadow_checker`) and `Engine::set_checker`. Pure Wasm `check` is ~0.24–0.43 µs (up to 798k ops/s end-to-end with fuel metering on tmpfs); pre-compiled live hot-swap takes ~171 µs |
 
 ## Will not become
 
@@ -46,9 +46,9 @@ would make dimeDB something else.
   many are held.
 - **Keep `read` closures short.** Reads and publishing share a lock, so a slow
   read delays replies.
-- **Looking up an expired key is slow**: it reads every log. It should be rare,
-  and the HTTP server runs at most 4 such searches at once. An application using
-  the library has to set its own limit.
+- **Looking up an expired key is slow**: it reads every log. It should be rare;
+  `Engine::lookup_async` bounds concurrent file searches with
+  `Options::max_concurrent_lookups` (default 4).
 
 ## Order
 
