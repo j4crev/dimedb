@@ -24,6 +24,7 @@ struct Cli {
 enum Lang {
     Rust,
     Ts,
+    WasmRust,
 }
 
 #[derive(Subcommand)]
@@ -86,7 +87,7 @@ enum Cmd {
 
 fn load_old_schema(old: Option<PathBuf>, db: Option<PathBuf>) -> Result<Schema, Box<dyn std::error::Error>> {
     match (old, db) {
-        (Some(p), None) => Ok(Schema::from_toml(&fs::read_to_string(p)?)?),
+        (Some(p), None) => Ok(Schema::from_file(&p, false)?.0),
         (None, Some(dir_path)) => {
             let dir = FileDir::open(&dir_path)?;
             let stored = store::read_schema(&dir)?
@@ -109,14 +110,14 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             fail_on_breaking,
         } => {
             let old_schema = load_old_schema(old, db)?;
-            let new_schema = Schema::from_toml(&fs::read_to_string(&new)?)?;
+            let (new_schema, _) = Schema::from_file(&new, false)?;
             let d = diff::diff(&old_schema, &new_schema);
             print!("{}", d.render_plan());
             Ok(fail_on_breaking && d.has_breaking())
         }
         Cmd::Plan { new, old, db, out } => {
             let old_schema = load_old_schema(old, db)?;
-            let new_schema = Schema::from_toml(&fs::read_to_string(&new)?)?;
+            let (new_schema, _) = Schema::from_file(&new, false)?;
             let plan = diff::diff(&old_schema, &new_schema).render_plan();
             if let Some(path) = out {
                 fs::write(path, plan)?;
@@ -126,11 +127,11 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             Ok(false)
         }
         Cmd::Gen { config, lang, out } => {
-            let raw = fs::read_to_string(&config)?;
-            let schema = Schema::from_toml(&raw)?;
+            let (schema, raw) = Schema::from_file(&config, true)?;
             let code = match lang {
                 Lang::Rust => codegen::generate_rust(&schema, &raw),
                 Lang::Ts => codegen::generate_typescript(&schema),
+                Lang::WasmRust => codegen::generate_wasm_rust(&schema),
             };
             if let Some(path) = out {
                 fs::write(path, code)?;
@@ -148,7 +149,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             if sqlite.is_none() && jsonl.is_none() {
                 return Err("specify at least one of --sqlite <file> or --jsonl <file>".into());
             }
-            let schema = Schema::from_toml(&fs::read_to_string(&config)?)?;
+            let (schema, _) = Schema::from_file(&config, false)?;
             if let Some(path) = sqlite {
                 let stats = export::export_to_sqlite(&schema, &db, &path)?;
                 eprintln!(
@@ -176,7 +177,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             db,
             from_seq,
         } => {
-            let schema = Schema::from_toml(&fs::read_to_string(&config)?)?;
+            let (schema, _) = Schema::from_file(&config, false)?;
             let stdout = io::stdout();
             let mut lock = stdout.lock();
             export::export_feed_jsonl(&schema, &db, from_seq, &mut lock)?;

@@ -359,3 +359,121 @@ fn export_to_sqlite_jsonl_and_feed_from_real_db() {
     assert_eq!(last_ev["changes"][0]["op"], "delete");
     assert_eq!(last_ev["changes"][0]["key"], 2);
 }
+
+#[test]
+fn tagless_schema_creates_lock_and_generates_compilable_wasm_rust_sdk() {
+    let dir = tmp_dir("wasm-rust-sdk");
+    fs::create_dir_all(&dir).unwrap();
+    let schema_path = dir.join("dimedb.toml");
+    let lock_path = dir.join("dimedb.lock");
+
+    let tagless_toml = r#"
+[app]
+name = "Wallet"
+version = 1
+
+[[tables]]
+name = "accounts"
+key = "String"
+fields = [
+  { name = "owner_id", type = "String" },
+  { name = "balance", type = "u64" },
+]
+indexes = ["owner_id"]
+
+[[commands]]
+name = "create_account"
+fields = [
+  { name = "id", type = "String" },
+  { name = "owner_id", type = "String" },
+  { name = "balance", type = "u64" },
+]
+
+[[commands]]
+name = "debit"
+fields = [
+  { name = "id", type = "String" },
+  { name = "amount", type = "u64" },
+]
+
+[[replies]]
+name = "Ok"
+
+[[replies]]
+name = "Balance"
+fields = [{ name = "balance", type = "u64" }]
+
+[[replies]]
+name = "Insufficient"
+fields = [{ name = "balance", type = "u64" }]
+
+[[replies]]
+name = "NotFound"
+"#;
+
+    fs::write(&schema_path, tagless_toml).unwrap();
+    let (schema, _) = Schema::from_file(&schema_path, true).unwrap();
+    assert!(lock_path.exists(), "dimedb.lock should be auto-created");
+    assert_eq!(schema.tables[0].tag, 1);
+    assert_eq!(schema.commands[0].tag, 1);
+    assert_eq!(schema.commands[1].tag, 2);
+
+    let generated = codegen::generate_wasm_rust(&schema);
+    assert!(generated.contains("pub struct Account"));
+    assert!(generated.contains("pub fn find_by_owner_id"));
+    assert!(generated.contains("Self::CreateAccount"));
+    assert!(generated.contains("Self::Debit"));
+    assert!(generated.contains("macro_rules! export_rules"));
+
+    // Compile a real wasm32-unknown-unknown guest module using the generated SDK.
+    let gen_path = dir.join("generated.rs");
+    let lib_path = dir.join("lib.rs");
+    let wasm_path = dir.join("rules.wasm");
+    fs::write(&gen_path, &generated).unwrap();
+    fs::write(
+        &lib_path,
+        r#"
+mod generated;
+use generated::{Account, Command, Db, Reply, Verdict};
+
+export_rules!(check);
+
+fn check(db: &mut Db, cmd: Command, _now_ms: u64) -> Verdict<Reply> {
+    match cmd {
+        Command::CreateAccount { id, owner_id, balance } => {
+            db.accounts.put(&id, &Account { owner_id, balance });
+            Verdict::Accept(Reply::Ok)
+        }
+        Command::Debit { id, amount } => {
+            let Some(mut acct) = db.accounts.get(&id) else {
+                return Verdict::Reject(Reply::NotFound);
+            };
+            if acct.balance < amount {
+                return Verdict::Reject(Reply::Insufficient { balance: acct.balance });
+            }
+            acct.balance -= amount;
+            db.accounts.put(&id, &acct);
+            Verdict::Accept(Reply::Balance { balance: acct.balance })
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let status = std::process::Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-type=cdylib",
+            "--target=wasm32-unknown-unknown",
+            "-C",
+            "opt-level=z",
+            "-o",
+        ])
+        .arg(&wasm_path)
+        .arg(&lib_path)
+        .status()
+        .expect("invoke rustc for wasm32-unknown-unknown");
+    assert!(status.success(), "generated wasm-rust SDK must compile cleanly to wasm32");
+    assert!(fs::metadata(&wasm_path).unwrap().len() > 0);
+}

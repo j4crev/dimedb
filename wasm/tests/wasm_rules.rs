@@ -363,16 +363,16 @@ key = "u64"
 "#;
     assert!(DynamicSchema::from_toml(tag_zero).is_err());
 
-    let tag_too_high = r#"
+    let tag_255 = r#"
 [app]
-name = "Bad"
+name = "Good"
 version = 1
 [[tables]]
 name = "t"
-tag = 33
+tag = 255
 key = "u64"
 "#;
-    assert!(DynamicSchema::from_toml(tag_too_high).is_err());
+    assert_eq!(DynamicSchema::from_toml(tag_255).unwrap().tables[0].tag, 255);
 
     let dup_tag = r#"
 [app]
@@ -426,4 +426,191 @@ fn wasm_memory_and_write_limits_are_enforced() {
     if let Verdict::Accept(writes, _) = verdict {
         assert!(writes.is_empty(), "host_emit_put must not record writes past max_writes_per_check");
     }
+}
+
+#[test]
+fn optional_tags_and_dimedb_lock_keep_tags_stable_across_reordering() {
+    use dimedb_wasm::dynamic::DynamicSchema;
+
+    let v1 = r#"
+[app]
+name = "Shop"
+version = 1
+
+[[tables]]
+name = "users"
+key = "String"
+fields = [{ name = "email", type = "String" }]
+indexes = ["email"]
+
+[[tables]]
+name = "orders"
+key = "u64"
+fields = [{ name = "total", type = "u64" }]
+
+[[commands]]
+name = "create_user"
+fields = [{ name = "id", type = "String" }, { name = "email", type = "String" }]
+
+[[commands]]
+name = "place_order"
+fields = [{ name = "id", type = "u64" }]
+
+[[replies]]
+name = "Ok"
+
+[[replies]]
+name = "NotFound"
+"#;
+
+    let (s1, lock1, dirty1) = DynamicSchema::from_toml_with_lock(v1, None).unwrap();
+    assert!(dirty1);
+    assert_eq!(s1.tables[0].tag, 1);
+    assert_eq!(s1.tables[1].tag, 2);
+    assert_eq!(s1.commands[0].tag, 1);
+    assert_eq!(s1.commands[1].tag, 2);
+    assert_eq!(s1.replies[0].tag, 1);
+    assert_eq!(s1.replies[1].tag, 2);
+
+    let lock1_toml = lock1.to_toml();
+
+    // Reorder tables, remove `place_order`, add `cancel_order`:
+    // Existing names keep their locked tags; new name gets tag 3 (never reuses 2).
+    let v2 = r#"
+[app]
+name = "Shop"
+version = 1
+
+[[tables]]
+name = "orders"
+key = "u64"
+fields = [{ name = "total", type = "u64" }]
+
+[[tables]]
+name = "users"
+key = "String"
+fields = [{ name = "email", type = "String" }]
+indexes = ["email"]
+
+[[commands]]
+name = "cancel_order"
+fields = [{ name = "id", type = "u64" }]
+
+[[commands]]
+name = "create_user"
+fields = [{ name = "id", type = "String" }, { name = "email", type = "String" }]
+
+[[replies]]
+name = "NotFound"
+
+[[replies]]
+name = "Ok"
+"#;
+
+    let (s2, lock2, dirty2) = DynamicSchema::from_toml_with_lock(v2, Some(&lock1_toml)).unwrap();
+    assert!(dirty2, "adding cancel_order should mark lock dirty");
+    assert_eq!(s2.tables[0].name, "orders");
+    assert_eq!(s2.tables[0].tag, 2);
+    assert_eq!(s2.tables[1].name, "users");
+    assert_eq!(s2.tables[1].tag, 1);
+    assert_eq!(s2.commands[0].name, "cancel_order");
+    assert_eq!(s2.commands[0].tag, 3);
+    assert_eq!(s2.commands[1].name, "create_user");
+    assert_eq!(s2.commands[1].tag, 1);
+    assert_eq!(s2.replies[0].name, "NotFound");
+    assert_eq!(s2.replies[0].tag, 2);
+    assert_eq!(s2.replies[1].name, "Ok");
+    assert_eq!(s2.replies[1].tag, 1);
+
+    // Re-parsing v2 with lock2 should NOT be dirty.
+    let (_, _, dirty3) = DynamicSchema::from_toml_with_lock(v2, Some(&lock2.to_toml())).unwrap();
+    assert!(!dirty3);
+
+    // Conflicting explicit tag must error.
+    let conflict = r#"
+[app]
+name = "Shop"
+version = 1
+[[tables]]
+name = "users"
+tag = 99
+key = "String"
+"#;
+    assert!(DynamicSchema::from_toml_with_lock(conflict, Some(&lock1_toml)).is_err());
+}
+
+#[test]
+fn dynamic_engine_list_and_secondary_index_find() {
+    use dimedb_wasm::dynamic::{DynamicEngine, DynamicSchema};
+    use serde_json::json;
+
+    let schema_toml = r#"
+[app]
+name = "Wallet"
+version = 1
+
+[[tables]]
+name = "accounts"
+tag = 3
+key = "u64"
+fields = [
+  { name = "balance", type = "u64" },
+  { name = "credited", type = "u64" },
+  { name = "debited", type = "u64" },
+]
+indexes = ["balance"]
+
+[[commands]]
+name = "CreateAccount"
+tag = 2
+fields = [
+  { name = "account", type = "u64" },
+  { name = "balance", type = "u64" },
+]
+
+[[replies]]
+name = "Ok"
+tag = 1
+"#;
+
+    let dir = tmp_dir("dynamic-list-find");
+    let schema = DynamicSchema::from_toml(schema_toml).unwrap();
+    let eng = DynamicEngine::open(&dir, schema, rules_v1(), Options::default(), WasmConfig::default())
+        .unwrap();
+
+    for (id, bal) in [(10u64, 500u64), (20, 250), (30, 500), (40, 100)] {
+        let res = eng
+            .call_json("CreateAccount", u128::from(id), &json!({ "account": id, "balance": bal }))
+            .unwrap();
+        assert_eq!(res["outcome"], "done");
+    }
+
+    // Paginated list (limit = 2)
+    let page1 = eng.list_json("accounts", None, 2).unwrap();
+    let rows1 = page1["rows"].as_array().unwrap();
+    assert_eq!(rows1.len(), 2);
+    assert_eq!(rows1[0]["key"], 10);
+    assert_eq!(rows1[1]["key"], 20);
+    assert_eq!(page1["next_cursor"], 20);
+
+    let page2 = eng
+        .list_json("accounts", Some(&page1["next_cursor"]), 2)
+        .unwrap();
+    let rows2 = page2["rows"].as_array().unwrap();
+    assert_eq!(rows2.len(), 2);
+    assert_eq!(rows2[0]["key"], 30);
+    assert_eq!(rows2[1]["key"], 40);
+    assert!(page2["next_cursor"].is_null());
+
+    // Secondary index find on `balance = 500`
+    let found = eng.find_json("accounts", "balance", &json!(500), 10).unwrap();
+    let found_rows = found["rows"].as_array().unwrap();
+    assert_eq!(found_rows.len(), 2);
+    assert_eq!(found_rows[0]["key"], 10);
+    assert_eq!(found_rows[1]["key"], 30);
+
+    // Unindexed field must be rejected
+    assert!(eng.find_json("accounts", "debited", &json!(0), 10).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
