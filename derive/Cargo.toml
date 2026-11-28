@@ -2,8 +2,9 @@
 name = "dimedb-derive"
 version = "0.1.1"
 edition = "2024"
-publish = false
-description = "Derives dimeDB's Encode and Decode, so that a program's encodings are not written by hand"
+description = "Derives dimeDB's Encode, Decode, and Tables traits"
+license = "MIT"
+repository = "https://github.com/j4crev/dimedb"
 
 [lib]
 proc-macro = true

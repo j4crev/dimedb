@@ -6,10 +6,15 @@ exclude = ["wasm/guest-rules"]
 name = "dimedb"
 version = "0.1.1"
 edition = "2024"
+description = "Durable in-memory embedded transactional state machine"
+license = "MIT"
+repository = "https://github.com/j4crev/dimedb"
+readme = "README.md"
+exclude = ["bench/", "data/", "docs/"]
 
 [dependencies]
 crc32c = "0.6.9"
-dimedb-derive = { path = "derive" }
+dimedb-derive = { version = "0.1.1", path = "derive" }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }
