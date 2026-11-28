@@ -1,5 +1,5 @@
 [workspace]
-members = ["derive", "replication", "http", "cli", "wasm", "bench/rivals", "examples/axum"]
+members = ["derive", "replication", "schema", "http", "cli", "wasm", "bench/rivals", "examples/axum"]
 exclude = ["wasm/guest-rules"]
 
 [package]

@@ -1,0 +1,11 @@
+[package]
+name = "dimedb-schema"
+version = "0.2.0"
+edition = "2024"
+description = "Shared dimedb.toml and dimedb.lock schema parser, validator, and wire types for dimedb-cli and dimedb-wasm"
+license = "MIT"
+repository = "https://github.com/j4crev/dimedb"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.1"

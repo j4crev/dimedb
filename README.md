@@ -22,6 +22,7 @@ dependencies into `dimedb`:
 | Folder | What it holds |
 |---|---|
 | [`replication/`](replication/src/lib.rs) | Asynchronous TCP log shipping and warm `Standby` replicas (`dimedb-replication`) |
+| [`schema/`](schema/src/lib.rs) | Shared `dimedb.toml` / `dimedb.lock` schema parser and validator (`dimedb-schema`) |
 | [`wasm/`](wasm/src/lib.rs) | Sandboxed WebAssembly rules, hot-swap, shadow mode, and schema-driven `DynamicEngine` (`dimedb-wasm`) |
 | [`cli/`](cli/src/main.rs) | The `dimedb` CLI (`diff`, `plan`, `gen`, `export`, `feed`) and `dimedb.toml` schema tooling (`dimedb-cli`) |
 | [`http/`](http/src/lib.rs) | An HTTP server for the example application, for demos and benchmarks (`dimedb-http`) |

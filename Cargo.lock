@@ -595,10 +595,10 @@ dependencies = [
  "clap",
  "crc32c",
  "dimedb",
+ "dimedb-schema",
  "rusqlite",
  "serde",
  "serde_json",
- "toml",
 ]
 
 [[package]]
@@ -630,13 +630,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dimedb-schema"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "dimedb-wasm"
 version = "0.2.0"
 dependencies = [
  "dimedb",
- "serde",
+ "dimedb-schema",
  "serde_json",
- "toml",
  "wasmtime",
 ]
 

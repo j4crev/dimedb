@@ -1,4 +1,8 @@
-//! Declarative `dimedb.toml` schema definition and validation.
+//! Declarative `dimedb.toml` and `dimedb.lock` schema parser, validator, and
+//! wire-type definitions shared by `dimedb-cli` and `dimedb-wasm`.
+//!
+//! This crate has no dependency on the core `dimedb` engine, `wasmtime`, or
+//! `rusqlite`, so schema parsing stays lightweight and consistent across tools.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -492,7 +496,10 @@ impl Schema {
     /// Loads `dimedb.toml` from `path`, resolving omitted tags via the sibling
     /// `dimedb.lock` file. When `write_lock` is true and the lock changed, writes
     /// the updated `dimedb.lock` next to `path`.
-    pub fn from_file(path: &Path, write_lock: bool) -> Result<(Self, String), Box<dyn std::error::Error>> {
+    pub fn from_file(
+        path: &Path,
+        write_lock: bool,
+    ) -> Result<(Self, String), Box<dyn std::error::Error>> {
         let raw = std::fs::read_to_string(path)?;
         let lock_path = TagLock::path_for(path);
         let existing_lock = match std::fs::read_to_string(&lock_path) {
@@ -523,6 +530,12 @@ impl Schema {
         let mut table_names = BTreeSet::new();
         let mut table_tags = BTreeSet::new();
         for t in &self.tables {
+            if t.tag == 0 {
+                return Err(SchemaError(format!(
+                    "table `{}` tag 0 is outside supported range 1..=255",
+                    t.name
+                )));
+            }
             if !table_names.insert(&t.name) {
                 return Err(SchemaError(format!("duplicate table name `{}`", t.name)));
             }
@@ -636,33 +649,52 @@ impl Schema {
             .ok_or_else(|| SchemaError(format!("unknown table `{name}`")))
     }
 
-    /// Deterministic 64-bit fingerprint of the schema's wire-relevant definitions.
+    /// Deterministic 64-bit FNV-1a fingerprint of the schema's wire-relevant definitions.
     pub fn fingerprint(&self) -> u64 {
-        let mut h = dimedb::wire::layout_hash_init("dimedb-schema-v1");
-        h = dimedb::wire::layout_hash_u64(h, u64::from(self.app.version));
+        let mut h = fnv1a_init("dimedb-schema-v1");
+        h = fnv1a_u64(h, u64::from(self.app.version));
         let mut tables: Vec<&TableDef> = self.tables.iter().collect();
         tables.sort_by_key(|t| t.tag);
         for t in tables {
-            h = dimedb::wire::layout_hash_u64(h, u64::from(t.tag));
-            h = dimedb::wire::layout_hash_bytes(h, t.name.as_bytes());
-            h = dimedb::wire::layout_hash_bytes(h, t.key.as_bytes());
+            h = fnv1a_u64(h, u64::from(t.tag));
+            h = fnv1a_bytes(h, t.name.as_bytes());
+            h = fnv1a_bytes(h, t.key.as_bytes());
             for f in &t.fields {
-                h = dimedb::wire::layout_hash_bytes(h, f.name.as_bytes());
-                h = dimedb::wire::layout_hash_bytes(h, f.ty.as_bytes());
+                h = fnv1a_bytes(h, f.name.as_bytes());
+                h = fnv1a_bytes(h, f.ty.as_bytes());
             }
         }
         let mut replies: Vec<&VariantDef> = self.replies.iter().collect();
         replies.sort_by_key(|v| v.tag);
         for v in replies {
-            h = dimedb::wire::layout_hash_u64(h, u64::from(v.tag));
-            h = dimedb::wire::layout_hash_bytes(h, v.name.as_bytes());
+            h = fnv1a_u64(h, u64::from(v.tag));
+            h = fnv1a_bytes(h, v.name.as_bytes());
             for f in &v.fields {
-                h = dimedb::wire::layout_hash_bytes(h, f.name.as_bytes());
-                h = dimedb::wire::layout_hash_bytes(h, f.ty.as_bytes());
+                h = fnv1a_bytes(h, f.name.as_bytes());
+                h = fnv1a_bytes(h, f.ty.as_bytes());
             }
         }
         h
     }
+}
+
+const fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    const PRIME: u64 = 0x00000100000001b3;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(PRIME);
+        i += 1;
+    }
+    h
+}
+
+const fn fnv1a_init(tag: &str) -> u64 {
+    fnv1a_bytes(0xcbf29ce484222325, tag.as_bytes())
+}
+
+const fn fnv1a_u64(h: u64, v: u64) -> u64 {
+    fnv1a_bytes(h, &v.to_le_bytes())
 }
 
 fn find_field<'a>(t: &'a TableDef, name: &str) -> Result<&'a FieldDef, SchemaError> {
