@@ -1133,6 +1133,363 @@ impl DynamicEngine {
     }
 }
 
+#[cfg(feature = "consensus")]
+pub use consensus_dynamic::{DynamicClusterConfig, DynamicClusterError, DynamicClusterNode};
+
+#[cfg(feature = "consensus")]
+mod consensus_dynamic {
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use dimedb::Options;
+    use dimedb::wire::Reader;
+    use dimedb_consensus::{
+        CallError, ClusterConfig, ConsensusNode, NodeId, ReadConsistency, Role,
+    };
+    use serde_json::{Value as JsonValue, json};
+
+    use super::{
+        DynamicCommand, DynamicProgram, DynamicSchema, DynamicState, decode_json_value,
+        decode_row_json, encode_command, encode_json_value, lookup_to_json, make_raw_wasm_checker,
+        outcome_to_json, row_field_matches,
+    };
+    use crate::{CompiledRules, WasmConfig};
+
+    /// Error returned by [`DynamicClusterNode`] operations.
+    #[derive(Debug, Clone)]
+    pub enum DynamicClusterError {
+        /// This node is not the leader; contains the best-known leader ID.
+        NotLeader(Option<NodeId>),
+        /// The node has stopped or lost quorum.
+        Stopped,
+        /// Invalid command, table, key, or Wasm rules error.
+        Invalid(String),
+    }
+
+    impl std::fmt::Display for DynamicClusterError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                DynamicClusterError::NotLeader(Some(id)) => {
+                    write!(f, "not leader (current leader is node {id})")
+                }
+                DynamicClusterError::NotLeader(None) => {
+                    write!(f, "not leader (no leader currently elected)")
+                }
+                DynamicClusterError::Stopped => write!(f, "consensus node has stopped"),
+                DynamicClusterError::Invalid(s) => f.write_str(s),
+            }
+        }
+    }
+
+    impl std::error::Error for DynamicClusterError {}
+
+    impl From<CallError> for DynamicClusterError {
+        fn from(e: CallError) -> Self {
+            match e {
+                CallError::NotLeader(id) => DynamicClusterError::NotLeader(id),
+                CallError::Stopped => DynamicClusterError::Stopped,
+                CallError::InvalidRules(s) => DynamicClusterError::Invalid(s),
+            }
+        }
+    }
+
+    /// Configuration for [`DynamicClusterNode::open`].
+    #[derive(Debug, Clone)]
+    pub struct DynamicClusterConfig {
+        pub node_id: NodeId,
+        pub listen_addr: String,
+        pub peers: HashMap<NodeId, String>,
+        pub auth_token: Option<String>,
+        pub tick_interval: Duration,
+        pub election_timeout_ticks: u64,
+        pub heartbeat_interval_ticks: u64,
+        pub read_consistency: ReadConsistency,
+    }
+
+    /// Schema-driven, consensus-replicated dimeDB node with JSON command/read/lookup
+    /// APIs and cluster-wide atomic Wasm rule hot-swap.
+    pub struct DynamicClusterNode {
+        node: ConsensusNode<DynamicProgram>,
+        schema: Arc<DynamicSchema>,
+        read_consistency: ReadConsistency,
+    }
+
+    impl DynamicClusterNode {
+        pub fn open(
+            dir: &Path,
+            schema: DynamicSchema,
+            wasm_bytes: &[u8],
+            options: Options,
+            wasm_config: WasmConfig,
+            cluster: DynamicClusterConfig,
+        ) -> Result<Self, String> {
+            // Validate initial Wasm module up front.
+            let _ = CompiledRules::compile(wasm_bytes, wasm_config)?;
+            let mut cfg = ClusterConfig::<DynamicProgram>::new(
+                cluster.node_id,
+                cluster.listen_addr,
+                cluster.peers,
+            );
+            cfg.auth_token = cluster.auth_token;
+            cfg.tick_interval = cluster.tick_interval;
+            cfg.election_timeout_ticks = cluster.election_timeout_ticks;
+            cfg.heartbeat_interval_ticks = cluster.heartbeat_interval_ticks;
+            cfg.options = options;
+            cfg.initial_rules_wasm = Some(wasm_bytes.to_vec());
+            cfg.rule_compiler = Some(Arc::new(move |bytes: &[u8]| {
+                let compiled = CompiledRules::compile(bytes, wasm_config)?;
+                make_raw_wasm_checker(&compiled)
+            }));
+            let node = ConsensusNode::open(dir, cfg).map_err(|e| e.to_string())?;
+            Ok(DynamicClusterNode {
+                node,
+                schema: Arc::new(schema),
+                read_consistency: cluster.read_consistency,
+            })
+        }
+
+        pub fn node_id(&self) -> NodeId {
+            self.node.node_id()
+        }
+
+        pub fn role(&self) -> Role {
+            self.node.role()
+        }
+
+        pub fn leader_id(&self) -> Option<NodeId> {
+            self.node.leader_id()
+        }
+
+        pub fn is_leader(&self) -> bool {
+            self.node.is_leader()
+        }
+
+        pub fn read_consistency(&self) -> ReadConsistency {
+            self.read_consistency
+        }
+
+        pub fn wait_for_leader(&self, timeout: Duration) -> Option<NodeId> {
+            self.node.wait_for_leader(timeout)
+        }
+
+        pub fn transfer_leadership(&self, target: Option<NodeId>) {
+            self.node.transfer_leadership(target);
+        }
+
+        /// Replicates a Wasm rule hot-swap atomically across the cluster.
+        pub async fn hot_swap_async(&self, wasm_bytes: Vec<u8>) -> Result<(), DynamicClusterError> {
+            self.node.swap_rules_async(wasm_bytes).await.map_err(Into::into)
+        }
+
+        /// Executes a named command through Raft consensus (RPO=0).
+        pub async fn call_json_async(
+            &self,
+            command_name: &str,
+            request_id: u128,
+            args: &JsonValue,
+        ) -> Result<JsonValue, DynamicClusterError> {
+            let cmd_bytes = encode_command(&self.schema, command_name, args)
+                .map_err(DynamicClusterError::Invalid)?;
+            let outcome = self
+                .node
+                .call_async(request_id, DynamicCommand(cmd_bytes))
+                .await?;
+            Ok(outcome_to_json(&self.schema, outcome))
+        }
+
+        /// Looks up what became of `request_id`.
+        pub async fn lookup_json_async(
+            &self,
+            request_id: u128,
+        ) -> Result<JsonValue, DynamicClusterError> {
+            let found = self
+                .node
+                .lookup_async(request_id)
+                .await
+                .map_err(|e| DynamicClusterError::Invalid(e.to_string()))?;
+            Ok(lookup_to_json(&self.schema, found))
+        }
+
+        async fn ensure_read_barrier(&self) -> Result<(), DynamicClusterError> {
+            if self.read_consistency == ReadConsistency::Linearizable {
+                self.node.read_index_async().await?;
+            }
+            Ok(())
+        }
+
+        /// Reads one row by JSON key from `table_name`.
+        pub async fn get_json_async(
+            &self,
+            table_name: &str,
+            key: &JsonValue,
+        ) -> Result<Option<JsonValue>, DynamicClusterError> {
+            self.ensure_read_barrier().await?;
+            let table = self
+                .schema
+                .tables
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(table_name))
+                .ok_or_else(|| {
+                    DynamicClusterError::Invalid(format!("unknown table `{table_name}`"))
+                })?;
+            let mut key_bytes = Vec::new();
+            encode_json_value(&table.key, key, &mut key_bytes)
+                .map_err(DynamicClusterError::Invalid)?;
+            let raw_val = self
+                .node
+                .read_local(|s: &DynamicState| s.get(table.tag, &key_bytes).map(|b| b.to_vec()));
+            let Some(bytes) = raw_val else {
+                return Ok(None);
+            };
+            let row = decode_row_json(table, &bytes).map_err(DynamicClusterError::Invalid)?;
+            Ok(Some(row))
+        }
+
+        /// Paginated scan over `table_name` in key order.
+        pub async fn list_json_async(
+            &self,
+            table_name: &str,
+            after_key: Option<&JsonValue>,
+            limit: usize,
+        ) -> Result<JsonValue, DynamicClusterError> {
+            self.ensure_read_barrier().await?;
+            const DEFAULT_LIMIT: usize = 50;
+            const MAX_LIMIT: usize = 1000;
+            let table = self
+                .schema
+                .tables
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(table_name))
+                .ok_or_else(|| {
+                    DynamicClusterError::Invalid(format!("unknown table `{table_name}`"))
+                })?;
+            let limit = if limit == 0 {
+                DEFAULT_LIMIT
+            } else {
+                limit.min(MAX_LIMIT)
+            };
+            let after_bytes = match after_key {
+                Some(v) if !v.is_null() => {
+                    let mut buf = Vec::new();
+                    encode_json_value(&table.key, v, &mut buf)
+                        .map_err(DynamicClusterError::Invalid)?;
+                    Some(buf)
+                }
+                _ => None,
+            };
+            let raw_entries: Vec<(Vec<u8>, Vec<u8>)> = self.node.read_local(|s: &DynamicState| {
+                let Some(t) = s.tables.get(&table.tag) else {
+                    return Vec::new();
+                };
+                let from = match &after_bytes {
+                    Some(k) => std::ops::Bound::Excluded(k.clone()),
+                    None => std::ops::Bound::Unbounded,
+                };
+                t.range((from, std::ops::Bound::Unbounded))
+                    .take(limit + 1)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            });
+            let has_more = raw_entries.len() > limit;
+            let mut rows = Vec::with_capacity(raw_entries.len().min(limit));
+            let mut last_key = JsonValue::Null;
+            for (k_bytes, v_bytes) in raw_entries.into_iter().take(limit) {
+                let mut kr = Reader::new(&k_bytes);
+                let key_json = decode_json_value(&table.key, &mut kr).ok_or_else(|| {
+                    DynamicClusterError::Invalid(format!("failed to decode key for `{}`", table.name))
+                })?;
+                let row_json =
+                    decode_row_json(table, &v_bytes).map_err(DynamicClusterError::Invalid)?;
+                last_key = key_json.clone();
+                rows.push(json!({ "key": key_json, "row": row_json }));
+            }
+            let next_cursor = if has_more { last_key } else { JsonValue::Null };
+            Ok(json!({
+                "rows": rows,
+                "next_cursor": next_cursor,
+            }))
+        }
+
+        /// Finds rows in `table_name` where indexed field `field_name` equals `value`.
+        pub async fn find_json_async(
+            &self,
+            table_name: &str,
+            field_name: &str,
+            value: &JsonValue,
+            limit: usize,
+        ) -> Result<JsonValue, DynamicClusterError> {
+            self.ensure_read_barrier().await?;
+            const DEFAULT_LIMIT: usize = 50;
+            const MAX_LIMIT: usize = 1000;
+            let table = self
+                .schema
+                .tables
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(table_name))
+                .ok_or_else(|| {
+                    DynamicClusterError::Invalid(format!("unknown table `{table_name}`"))
+                })?;
+            let idx = table
+                .resolved_indexes()
+                .into_iter()
+                .find(|i| i.field.eq_ignore_ascii_case(field_name))
+                .ok_or_else(|| {
+                    DynamicClusterError::Invalid(format!(
+                        "table `{}` has no declared index on field `{field_name}`",
+                        table.name
+                    ))
+                })?;
+            let field_pos = table
+                .fields
+                .iter()
+                .position(|f| f.name == idx.field)
+                .ok_or_else(|| {
+                    DynamicClusterError::Invalid(format!(
+                        "table `{}` index references unknown field `{}`",
+                        table.name, idx.field
+                    ))
+                })?;
+            let limit = if limit == 0 {
+                DEFAULT_LIMIT
+            } else {
+                limit.min(MAX_LIMIT)
+            };
+            let mut target_bytes = Vec::new();
+            encode_json_value(&idx.ty, value, &mut target_bytes)
+                .map_err(DynamicClusterError::Invalid)?;
+            let field_types: Vec<&str> = table.fields.iter().map(|f| f.ty.as_str()).collect();
+            let raw_matches: Vec<(Vec<u8>, Vec<u8>)> = self.node.read_local(|s: &DynamicState| {
+                let Some(t) = s.tables.get(&table.tag) else {
+                    return Vec::new();
+                };
+                let mut out = Vec::new();
+                for (k, v) in t {
+                    if row_field_matches(v, &field_types, field_pos, &target_bytes) {
+                        out.push((k.clone(), v.clone()));
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                out
+            });
+            let mut rows = Vec::with_capacity(raw_matches.len());
+            for (k_bytes, v_bytes) in raw_matches {
+                let mut kr = Reader::new(&k_bytes);
+                let key_json = decode_json_value(&table.key, &mut kr).ok_or_else(|| {
+                    DynamicClusterError::Invalid(format!("failed to decode key for `{}`", table.name))
+                })?;
+                let row_json =
+                    decode_row_json(table, &v_bytes).map_err(DynamicClusterError::Invalid)?;
+                rows.push(json!({ "key": key_json, "row": row_json }));
+            }
+            Ok(json!({ "rows": rows }))
+        }
+    }
+}
+
 fn decode_row_json(table: &TableSchema, bytes: &[u8]) -> Result<JsonValue, String> {
     let mut r = Reader::new(bytes);
     let mut obj = Map::new();

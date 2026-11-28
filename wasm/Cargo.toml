@@ -6,8 +6,13 @@ description = "Sandboxed WebAssembly rule runtime, hot-swap, and schema-driven D
 license = "MIT"
 repository = "https://github.com/j4crev/dimedb"
 
+[features]
+default = []
+consensus = ["dep:dimedb-consensus"]
+
 [dependencies]
 dimedb = { version = "0.2.0", path = ".." }
+dimedb-consensus = { version = "0.2.0", path = "../consensus", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 toml = "1.2.1"
