@@ -20,19 +20,21 @@ is a prototype.
 
 ## When dimeDB fits, and when it doesn't
 
-Figures are from 10 million accounts on 4 virtual CPUs, in short runs
-([deltas](bench/results/2026-11-26-deltas.md)). Over HTTP, the server had 2 of
-the CPUs.
+Figures are from [the suite](bench/results/2026-11-27-193351-slices-suite.rNTp5s/)
+on 4 virtual CPUs, in 5 s runs of transfers (one account debited, another
+credited): 10 million accounts in-process, and 10,000 over HTTP, where the
+server had 2 of the CPUs. Reopening is from
+[`bench recover`](bench/results/2026-11-27-slices-open-10m-raw.txt).
 
 | Shines when | Don't use it when |
 |---|---|
-| All the data fits in memory, with room for 2 to 3 copies (10 million accounts peaked at 3.8 GiB in the in-process benchmark) | The data is, or will grow, larger than memory |
+| All the data fits in memory, with room for 2 to 3 copies (10 million accounts peaked at 5.3 GiB in the suite, most of it request IDs: 1 million still peaked at 3.5 to 3.7 GiB) | The data is, or will grow, larger than memory |
 | One application process owns the data | Several application servers must write to it, or you need automatic failover with consensus |
 | Many small writes are guarded by business rules (no overspending, holds that expire), each decided against the newest state | You need ad-hoc queries or SQL inside the engine (offline export to SQLite/JSONL and a change feed are available instead) |
 | Clients retry, and a request ID must be applied at most once | The format will change without a clean close: a new version opens only [what the old one closed](#changing-the-program) |
-| Many writes arrive at once and share flushes: about 500,000 debits a second in-process, 100,000 to 115,000 over HTTP | Synchronous replication or automatic failover is required (log shipping to a warm standby is asynchronous). This is a prototype, so keep no real data in it |
-| Reads are frequent: about 147,000 a second over HTTP | Cold-restarting a single instance with a lot of data must be instant: reopening 10 million accounts took 3.5 to 4.5 s, and 10 s with 1 GiB logs (rule-only deploys can hot-swap via [`dimedb-wasm`](wasm/src/lib.rs) without restarting, and process deploys can cut over to a warm `Standby`) |
-| Delay matters at moderate load: 99th percentile 1.1 ms for debits at 10,000 requests a second over HTTP | Writes come one at a time, each waiting for the last: every one pays for a flush, about 4,000 a second here |
+| Many writes arrive at once and share flushes: about 345,000 to 400,000 transfers a second in-process between random accounts (up to 770,000 when most share two accounts), 113,000 to 128,000 over HTTP | Synchronous replication or automatic failover is required (log shipping to a warm standby is asynchronous). This is a prototype, so keep no real data in it |
+| Reads are frequent: 157,000 to 187,000 a second over HTTP | Cold-restarting a single instance with a lot of data must be instant: reopening 10 million accounts took 2.8 to 4 s with 64 MiB logs and 4.8 to 4.9 s with 1 GiB logs, or 5.3 to 5.5 s after the suite's loads, which leave more to read (rule-only deploys can hot-swap via [`dimedb-wasm`](wasm/src/lib.rs) without restarting, and process deploys can cut over to a warm `Standby`) |
+| Delay matters at moderate load: 99th percentile 1.2 to 1.4 ms for transfers at 10,000 a second over HTTP | Writes come one at a time, each waiting for the last: every one pays for a flush, about 4,300 to 4,800 a second in-process and 3,000 to 3,400 over HTTP |
 | You want no database server to install, run or talk to | Multiple processes must write to the files directly, or you need authentication or TLS built in (rules in other languages can compile to Wasm via `dimedb-wasm`, and downstream consumers can use the change feed or SQLite/JSONL export) |
 
 ## What dimeDB will not become
@@ -240,24 +242,15 @@ A client therefore:
 | `{"state":"unknown"}` | Older than the lookup window: no longer on record |
 
 An expired key is searched for on disk: every log, then the ID files of its time.
-That took 33 to 43 ms with 4 million IDs on record. `Engine::lookup_async` runs
-these searches on a bounded worker pool (`Options::max_concurrent_lookups`,
-default 4); the demo HTTP server also caps concurrent searches at 4 and answers
-excess requests with `503 busy`.
+`Engine::lookup_async` runs these searches on a bounded worker pool
+(`Options::max_concurrent_lookups`, default 4); the demo HTTP server also caps
+concurrent searches at 4 and answers excess requests with `503 busy`.
 
 ### What a window costs
 
-Memory, about 105 bytes for each change in the retry window, at peak. Disk,
-about 49 bytes for each change in the **lookup window**
-(`Limits::lookup_window_ms`; the server's `--lookup-window`, 1 hour), in ID
-files. Extrapolated from short runs:
-
-| Changes per second | Memory, 10 min retry window | ID files, 1 hour lookup window |
-|---:|---:|---:|
-| 100 | 6 MB | 18 MB |
-| 1,000 | 63 MB | 176 MB |
-| 10,000 | 630 MB | 1.8 GB |
-| 110,000 | 7 GB | 19 GB |
+Memory for each change in the retry window. Disk, in ID files, for each change
+in the **lookup window** (`Limits::lookup_window_ms`; the server's
+`--lookup-window`, 1 hour).
 
 Files are removed when a new log starts, or every second while the disk limit is
 reached, so a database that goes quiet keeps them. A client whose clock runs
@@ -698,11 +691,9 @@ At 10 million accounts, TigerBeetle as set up here reserves 8 GiB of memory.
 
 Every system does the same transfer, and each reports `transfers_s`. Over HTTP,
 balances are checked exactly for the first 100,000 accounts; with more, transfers
-among the others are checked by their replies only. Earlier comparisons are of
-single-account debits, so do not compare them with new ones. The debit numbers
-elsewhere in this file are not transfer results. The debit loads remain: `bench
-run-debit` and `spread-debit`, and `hot`, `spread`, `mixed` and `fee` for the
-HTTP load.
+among the others are checked by their replies only. The debit numbers elsewhere
+in this file are not transfer results. The debit loads remain: `bench run-debit`
+and `spread-debit`, and `hot`, `spread`, `mixed` and `fee` for the HTTP load.
 
 Not part of the suite:
 
@@ -714,24 +705,14 @@ cargo run --release --bin bench -- slice-cost 10000000    # copying and replayin
 cargo run --release -p dimedb-wasm --bin wasm-bench -- /tmp/rules_v1.wasm /tmp/rules_v2.wasm 2  # native vs Wasm rules + hot-swap
 ```
 
-Results: [dimeDB against the others in one chart](bench/results/2026-11-26-dimedb-vs-rivals.html)
-(synthetic, from the next two),
-[snapshots of what changed](bench/results/2026-11-26-deltas.md),
-[millions of accounts](bench/results/2026-11-26-scale.md),
-[SQLite, TigerBeetle and fees](bench/results/2026-11-26-rivals.md),
-[ID files, lookups and a disk limit](bench/results/2026-11-26-idfiles.md),
-[request IDs left out of snapshots](bench/results/2026-11-26-idlogs.md),
-[expiring request IDs, and what causes the cost of
-snapshots](bench/results/2026-11-26-expiry.md),
-[the first snapshots](bench/results/2026-11-26-snapshots.md),
-[reopening after a clean close](bench/results/2026-11-27-close-raw.txt) and
-[where its time goes](bench/results/2026-11-27-open-times-raw.txt)
-([after loading IDs in batches](bench/results/2026-11-27-open-times-after-raw.txt)),
-the same with 10 million accounts
-([before](bench/results/2026-11-27-open-times-10m-before-raw.txt),
-[after](bench/results/2026-11-27-open-times-10m-after-raw.txt)), the earlier
-comparison [over HTTP](bench/results/2026-11-25-http.md) (made
-without snapshots) and [in-process](bench/results/2026-11-25.md).
+Results, all since the state has been saved in slices:
+[the suite](bench/results/2026-11-27-193351-slices-suite.rNTp5s/) (dimeDB and
+TigerBeetle, with a [chart](bench/results/2026-11-27-193351-slices-suite.rNTp5s/comparison.html)),
+[opening and saving with 10 million accounts](bench/results/2026-11-27-slices-open-10m-raw.txt),
+[writers while slices are saved](bench/results/2026-11-27-slices-stall-raw.txt),
+[copying and replaying in memory](bench/results/2026-11-27-slice-cost-raw.txt) and
+[TigerBeetle with 1 to 16 clients](bench/results/2026-11-27-tb-writers-raw.txt).
+SQLite, Postgres and Redis have not been run again since.
 
 ## Missing, and known limits
 
@@ -741,15 +722,14 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
   window they grow for as long as it runs, in memory and as ID files, one for
   each log, all of which opening reads. `Limits::max_request_ids` stops that
   growth in memory by refusing new changes ([Capacity limits](#capacity-limits)).
-- **ID files grow with the lookup window**: about 19 GB for an hour at 110,000
-  changes a second. Without `--disk-limit-mb` nothing caps it.
+- **ID files grow with the lookup window** and the rate of changes. Without
+  `--disk-limit-mb` nothing caps it.
 - Looking up an expired key reads every log, and slows as ID files pile up.
 - With a retry window, each save reads the header of each ID file still needed,
   so housekeeping also slows as they pile up.
 - **Saving the state writes more than a log's changes**: after each log, one part
-  in `pass_logs` of all the rows, whether or not they changed.
-- The figures in the table above were measured before the state was saved in
-  slices.
+  in `pass_logs` of all the rows, whether or not they changed (76 MiB a log of
+  305 MiB with 10 million accounts).
 - If the server's clock jumps ahead by more than the window, keys are refused as
   expired until real time catches up with the newest time the database has
   stored. Accepting a change stores its time, and so does refusing a key as
@@ -776,10 +756,11 @@ without snapshots) and [in-process](bench/results/2026-11-25.md).
   not expose backups or replication yet.
 - Every open appends a copy of the last batch, which uses space and can grow a
   log past its size. It also rewrites the unused part of that log, so large logs
-  open slowly (about 1 s per GiB).
+  open slowly.
 - Closing waits for a save in progress. `Engine::close` also writes the whole
-  state, so it takes longer with more data.
+  state, so it takes longer with more data: 1.2 to 1.5 s with 10 million
+  accounts.
 - Reads and publishing share one lock, so a slow read delays replies.
 - A full batch makes whoever submits wait for the disk, or the housekeeper. In
   the HTTP server that holds up reads too.
-- No built-in TLS, HTTP/2, HTTP authentication, stored responses, automatic consensus failover or in-engine SQL (TCP replication supports a pre-shared `auth_token`, mandatory off loopback, and should run over an encrypted tunnel).
+- No built-in TLS, HTTP/2, HTTP authentication or in-engine SQL (TCP replication supports a pre-shared `auth_token`, mandatory off loopback, and should run over an encrypted tunnel).

@@ -1,7 +1,0 @@
-# 4 MiB logs, 600 s window, one account, 256 connections
-RESULT system=dimedb scenario=id-bytes rate=1000 records=40142 bytes=1978368 bytes_per_change=49
-RESULT system=dimedb scenario=id-bytes rate=0 records=1477713 bytes=72433664 bytes_per_change=49
-# 64 MiB logs, 10 s window, lookups for 600 s; 30 s of debits first
-RESULT system=dimedb scenario=lookup case=recent logs=1 id_records=4002997 id_bytes=196079616 ms_median=0.3 ms_max=10.2 answer={"state":"not_applied","retryable":true}
-RESULT system=dimedb scenario=lookup case=expired-20s logs=1 id_records=4002997 id_bytes=196079616 ms_median=43.1 ms_max=67.4 answer={"state":"not_applied","retryable":false}
-RESULT system=dimedb scenario=lookup case=expired-60s logs=1 id_records=4002997 id_bytes=196079616 ms_median=32.6 ms_max=33.6 answer={"state":"not_applied","retryable":false}

@@ -1,5 +1,0 @@
-RESULT system=dimedb scenario=recover mode=one-log open_ms=1676 stop_ms=40 disk_mb=2048 rotations=0 inline_logs=1 snapshots=0 last_snapshot_ms=0 last_snapshot_mb=0 verified=yes
-RESULT system=dimedb scenario=recover mode=snapshots open_ms=815 stop_ms=59 disk_mb=217 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=848 last_snapshot_mb=89 verified=yes
-RESULT system=dimedb scenario=recover mode=window open_ms=819 stop_ms=43 disk_mb=230 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=492 last_snapshot_mb=21 verified=yes
-RESULT system=dimedb scenario=recover mode=closed open_ms=837 stop_ms=1293 disk_mb=180 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=1127 last_snapshot_mb=89 verified=yes
-RESULT system=dimedb scenario=recover mode=window-closed open_ms=793 stop_ms=361 disk_mb=180 rotations=2 inline_logs=1 snapshots=2 last_snapshot_ms=419 last_snapshot_mb=21 verified=yes

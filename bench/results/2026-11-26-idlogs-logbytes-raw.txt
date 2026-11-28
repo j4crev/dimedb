@@ -1,5 +1,0 @@
-# 4 MiB logs, 600 s window, one account, 256 connections, 10 s after 1 s warm-up
-RESULT system=dimedb scenario=log-bytes rate=100 changes=1100 bytes_per_change=4100
-RESULT system=dimedb scenario=log-bytes rate=1000 changes=10999 bytes_per_change=4096
-RESULT system=dimedb scenario=log-bytes rate=10000 changes=109982 bytes_per_change=2253
-RESULT system=dimedb scenario=log-bytes rate=0 changes=1572099 bytes_per_change=136
