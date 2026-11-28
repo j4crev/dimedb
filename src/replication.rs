@@ -7,10 +7,10 @@
 //! writable [`Engine`] with [`Standby::promote`].
 
 use std::io::{self, Read, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -33,6 +33,62 @@ pub struct ShipBatch {
 }
 
 const SHIP_MAGIC: u32 = u32::from_le_bytes(*b"dshp");
+const AUTH_MAGIC: [u8; 4] = *b"daut";
+const MAX_AUTH_TOKEN_LEN: usize = 1024;
+/// Bounded per-standby channel capacity; slow standbys are disconnected so they
+/// cannot stall the primary or exhaust memory, and backfill on reconnect.
+const SHIPPER_CHANNEL_CAP: usize = 256;
+
+/// Constant-time byte slice equality for authentication tokens.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Reads exactly `buf.len()` bytes while retrying `WouldBlock`/`TimedOut` so a
+/// short read timeout used for shutdown polling never corrupts frame boundaries.
+/// Returns `Ok(false)` on clean EOF before any byte is read, or when `stop` is
+/// set before a frame starts.
+fn read_exact_interruptible(
+    r: &mut impl io::Read,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+    allow_eof_at_start: bool,
+) -> io::Result<bool> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => {
+                if filled == 0 && allow_eof_at_start {
+                    return Ok(false);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF mid-replication-frame",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
 
 impl ShipBatch {
     pub fn last_seq(&self) -> u64 {
@@ -63,11 +119,19 @@ impl ShipBatch {
 
     /// Reads one frame from `r`. Returns `Ok(None)` on clean EOF.
     pub fn read_from(r: &mut impl io::Read) -> io::Result<Option<Self>> {
+        let never_stop = AtomicBool::new(false);
+        Self::read_from_interruptible(r, &never_stop)
+    }
+
+    /// Reads one frame from `r`, tolerating `WouldBlock`/`TimedOut` without
+    /// losing frame alignment and stopping cleanly when `stop` is set.
+    fn read_from_interruptible(
+        r: &mut impl io::Read,
+        stop: &AtomicBool,
+    ) -> io::Result<Option<Self>> {
         let mut head = [0u8; 12];
-        match r.read_exact(&mut head) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e),
+        if !read_exact_interruptible(r, &mut head, stop, true)? {
+            return Ok(None);
         }
         let mut hr = Reader::new(&head);
         let magic = hr.u32().unwrap();
@@ -80,7 +144,9 @@ impl ShipBatch {
             ));
         }
         let mut body = vec![0u8; len];
-        r.read_exact(&mut body)?;
+        if !read_exact_interruptible(r, &mut body, stop, false)? {
+            return Ok(None);
+        }
         if crc32c::crc32c(&body) != crc {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -101,15 +167,40 @@ impl ShipBatch {
     }
 }
 
-/// Receives committed [`ShipBatch`]es from a primary engine over an in-process
-/// channel.
+/// Configuration for [`ReplicationServer`].
+#[derive(Debug, Clone)]
+pub struct ReplicationConfig {
+    /// Maximum simultaneous TCP standby connections. Default: 16.
+    pub max_connections: usize,
+    /// Timeout for the initial handshake from a standby. Default: 5s.
+    pub handshake_timeout: Duration,
+    /// Write timeout when streaming batches to a standby. Default: 10s.
+    pub write_timeout: Duration,
+    /// Optional shared authentication token required from standbys.
+    /// Mandatory when binding to a non-loopback address.
+    pub auth_token: Option<String>,
+}
+
+impl Default for ReplicationConfig {
+    fn default() -> Self {
+        ReplicationConfig {
+            max_connections: 16,
+            handshake_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(10),
+            auth_token: None,
+        }
+    }
+}
+
+/// Receives committed [`ShipBatch`]es from a primary engine over a bounded
+/// in-process channel.
 pub struct ReplicationReceiver {
     rx: Receiver<ShipBatch>,
 }
 
 impl ReplicationReceiver {
-    pub(crate) fn channel() -> (Sender<ShipBatch>, Self) {
-        let (tx, rx) = mpsc::channel();
+    pub(crate) fn channel() -> (SyncSender<ShipBatch>, Self) {
+        let (tx, rx) = mpsc::sync_channel(SHIPPER_CHANNEL_CAP);
         (tx, ReplicationReceiver { rx })
     }
 
@@ -150,7 +241,16 @@ impl ReplicationServer {
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
         // Poke the listener to wake accept().
-        let _ = TcpStream::connect(self.addr);
+        let wake_addr = match self.addr.ip() {
+            IpAddr::V4(v4) if v4.is_unspecified() => {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.addr.port())
+            }
+            IpAddr::V6(v6) if v6.is_unspecified() => {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), self.addr.port())
+            }
+            _ => self.addr,
+        };
+        let _ = TcpStream::connect(wake_addr);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -163,10 +263,19 @@ impl Drop for ReplicationServer {
     }
 }
 
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Starts a TCP log-shipping server serving `dir` and live batches from
 /// `subscribe`.
 pub(crate) fn start_tcp_server<D>(
     addr: &str,
+    config: ReplicationConfig,
     dir: D,
     subscribe: Arc<dyn Fn() -> ReplicationReceiver + Send + Sync>,
 ) -> io::Result<ReplicationServer>
@@ -175,8 +284,30 @@ where
 {
     let listener = TcpListener::bind(addr)?;
     let local_addr = listener.local_addr()?;
+    if !local_addr.ip().is_loopback()
+        && config.auth_token.as_deref().is_none_or(str::is_empty)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "replication on a non-loopback address requires a non-empty auth_token",
+        ));
+    }
+    if let Some(tok) = &config.auth_token
+        && (tok.is_empty() || tok.len() > MAX_AUTH_TOKEN_LEN)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("replication auth_token must be 1..={MAX_AUTH_TOKEN_LEN} bytes"),
+        ));
+    }
+    let max_conns = config.max_connections.max(1);
+    let auth_token = config.auth_token.map(|s| Arc::<[u8]>::from(s.into_bytes()));
+    let handshake_timeout = config.handshake_timeout;
+    let write_timeout = config.write_timeout;
+
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
+    let active_conns = Arc::new(AtomicUsize::new(0));
     let thread = thread::Builder::new()
         .name("dimedb-repl-srv".into())
         .spawn(move || {
@@ -190,14 +321,36 @@ where
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
+                // Enforce connection cap before spawning a thread or registering a shipper.
+                let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                if prev >= max_conns {
+                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                    drop(stream);
+                    continue;
+                }
+                let guard = ConnGuard(active_conns.clone());
                 let dir = dir.clone();
-                let rx = subscribe();
+                let subscribe = subscribe.clone();
+                let auth_token = auth_token.clone();
                 let stop_client = stop_flag.clone();
-                let _ = thread::Builder::new()
+                if thread::Builder::new()
                     .name("dimedb-repl-conn".into())
                     .spawn(move || {
-                        let _ = serve_client(&mut stream, &dir, rx, &stop_client);
-                    });
+                        let _guard = guard;
+                        let _ = serve_client(
+                            &mut stream,
+                            &dir,
+                            &subscribe,
+                            auth_token.as_deref(),
+                            handshake_timeout,
+                            write_timeout,
+                            &stop_client,
+                        );
+                    })
+                    .is_err()
+                {
+                    // `guard` was moved into the closure only if spawn succeeded; on Err it's dropped.
+                }
             }
         })?;
     Ok(ReplicationServer {
@@ -210,18 +363,55 @@ where
 fn serve_client<D: Dir>(
     stream: &mut TcpStream,
     dir: &D,
-    rx: ReplicationReceiver,
+    subscribe: &Arc<dyn Fn() -> ReplicationReceiver + Send + Sync>,
+    expected_token: Option<&[u8]>,
+    handshake_timeout: Duration,
+    write_timeout: Duration,
     stop: &AtomicBool,
 ) -> io::Result<()> {
+    stream.set_read_timeout(Some(handshake_timeout))?;
+    stream.set_write_timeout(Some(write_timeout))?;
+
+    if let Some(expected) = expected_token {
+        let mut hdr = [0u8; 6];
+        stream.read_exact(&mut hdr)?;
+        if hdr[0..4] != AUTH_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "missing replication authentication header",
+            ));
+        }
+        let tok_len = u16::from_le_bytes([hdr[4], hdr[5]]) as usize;
+        if tok_len == 0 || tok_len > MAX_AUTH_TOKEN_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid replication token length",
+            ));
+        }
+        let mut tok = vec![0u8; tok_len];
+        stream.read_exact(&mut tok)?;
+        if !ct_eq(&tok, expected) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid replication auth token",
+            ));
+        }
+    }
+
     let mut seq_buf = [0u8; 8];
     stream.read_exact(&mut seq_buf)?;
     let from_seq = u64::from_le_bytes(seq_buf);
 
-    // Backfill from logs on disk first (live rx was registered before this scan,
-    // so nothing committed in between can be missed; standby deduplicates overlap).
+    // Register live rx only after authentication succeeds, and before scanning
+    // logs on disk so nothing committed in between can be missed.
+    let rx = subscribe();
+
     if let Ok(raw) = store::read_raw_database(dir) {
         for (_gen, _first, frames) in raw.logs {
             for frame in frames {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 let batch = ShipBatch {
                     first_seq: frame.first_seq,
                     count: frame.count,
@@ -341,10 +531,34 @@ impl<P: Program> Standby<P> {
     /// Spawns a background thread that connects to a primary's
     /// [`ReplicationServer`] over TCP and applies batches as they arrive.
     pub fn follow_tcp(&mut self, addr: SocketAddr) -> io::Result<()> {
+        self.follow_tcp_with_token(addr, None)
+    }
+
+    /// Spawns a background thread that connects to a primary's
+    /// [`ReplicationServer`] over TCP, optionally authenticating with
+    /// `auth_token`, and applies batches as they arrive.
+    pub fn follow_tcp_with_token(
+        &mut self,
+        addr: SocketAddr,
+        auth_token: Option<&str>,
+    ) -> io::Result<()> {
         self.stop_follower();
         self.stop.store(false, Ordering::Release);
         let mut stream = TcpStream::connect(addr)?;
         stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        if let Some(tok) = auth_token {
+            let bytes = tok.as_bytes();
+            if bytes.is_empty() || bytes.len() > MAX_AUTH_TOKEN_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("replication auth_token must be 1..={MAX_AUTH_TOKEN_LEN} bytes"),
+                ));
+            }
+            stream.write_all(&AUTH_MAGIC)?;
+            stream.write_all(&(bytes.len() as u16).to_le_bytes())?;
+            stream.write_all(bytes)?;
+        }
         let start_seq = self.applied_seq();
         stream.write_all(&start_seq.to_le_bytes())?;
         stream.flush()?;
@@ -361,17 +575,11 @@ impl<P: Program> Standby<P> {
                         if stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
-                        match ShipBatch::read_from(&mut stream) {
+                        match ShipBatch::read_from_interruptible(&mut stream, &stop) {
                             Ok(Some(batch)) => {
                                 apply_batch_inner::<P>(&store, &published, &applied_seq, &batch)?;
                             }
                             Ok(None) => return Ok(()),
-                            Err(e)
-                                if e.kind() == io::ErrorKind::WouldBlock
-                                    || e.kind() == io::ErrorKind::TimedOut =>
-                            {
-                                continue;
-                            }
                             Err(e) => return Err(e.into()),
                         }
                     }

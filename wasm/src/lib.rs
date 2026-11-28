@@ -32,7 +32,10 @@ use std::time::Instant;
 use dimedb::table::Tables;
 use dimedb::wire::{Decode, Encode, Reader};
 use dimedb::{Checker, Program, Verdict, Write};
-use wasmtime::{Caller, Config, Engine, Linker, Memory, Module, Store, TypedFunc};
+use wasmtime::{
+    Caller, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
+    TypedFunc,
+};
 
 pub mod dynamic;
 
@@ -40,12 +43,20 @@ const CMD_OFFSET: u32 = 0;
 const REPLY_OFFSET: u32 = 4096;
 const REPLY_CAP: u32 = 4096;
 
+const MAX_VAL_BUF_RETAIN: usize = 64 * 1024;
+
 #[derive(Debug, Clone, Copy)]
 pub struct WasmConfig {
     /// Enable Wasmtime fuel metering to bound each `check` execution.
     pub consume_fuel: bool,
     /// Fuel budget per `check` call when `consume_fuel` is true.
     pub fuel_per_check: u64,
+    /// Maximum linear memory a guest Wasm instance may allocate (in bytes).
+    pub max_memory_bytes: usize,
+    /// Maximum number of row writes a single `check` call may emit.
+    pub max_writes_per_check: usize,
+    /// Maximum total key + value bytes a single `check` call may emit.
+    pub max_write_bytes_per_check: usize,
 }
 
 impl Default for WasmConfig {
@@ -53,6 +64,9 @@ impl Default for WasmConfig {
         WasmConfig {
             consume_fuel: true,
             fuel_per_check: 200_000,
+            max_memory_bytes: 16 * 1024 * 1024,
+            max_writes_per_check: 1024,
+            max_write_bytes_per_check: 1024 * 1024,
         }
     }
 }
@@ -94,18 +108,56 @@ impl CompiledRules {
     }
 }
 
-struct HostCtx<P: Program> {
+pub(crate) struct HostCtx<P: Program> {
     /// Non-null only for the synchronous duration of `WasmRuntime::check`.
     state_ptr: *const P::State,
     writes: Vec<Write<P>>,
+    write_bytes: usize,
+    max_writes: usize,
+    max_write_bytes: usize,
+    limits: StoreLimits,
     /// Reusable buffers to avoid per-call heap allocations in host functions.
     key_buf: Vec<u8>,
     val_buf: Vec<u8>,
 }
 
 // Safety: `WasmRuntime<P>` is owned exclusively by the single writer (or caller)
-// and `state_ptr` is cleared before `check` returns.
+// and `state_ptr` is cleared by `StateGuard` before `check` returns or unwinds.
 unsafe impl<P: Program> Send for HostCtx<P> {}
+
+/// RAII guard that binds `state_ptr` for the duration of one `check` call and
+/// unconditionally clears it (even if a host callback panics in an unwind build).
+pub(crate) struct StateGuard<'a, P: Program> {
+    pub(crate) store: &'a mut Store<HostCtx<P>>,
+}
+
+impl<P: Program> StateGuard<'_, P> {
+    pub(crate) fn enter<'a>(
+        store: &'a mut Store<HostCtx<P>>,
+        state: &P::State,
+    ) -> StateGuard<'a, P> {
+        let ctx = store.data_mut();
+        ctx.state_ptr = state as *const P::State;
+        ctx.writes.clear();
+        ctx.write_bytes = 0;
+        StateGuard { store }
+    }
+
+    pub(crate) fn take_writes(&mut self) -> Vec<Write<P>> {
+        std::mem::take(&mut self.store.data_mut().writes)
+    }
+}
+
+impl<P: Program> Drop for StateGuard<'_, P> {
+    fn drop(&mut self) {
+        let ctx = self.store.data_mut();
+        ctx.state_ptr = std::ptr::null();
+        ctx.write_bytes = 0;
+        if ctx.val_buf.capacity() > MAX_VAL_BUF_RETAIN {
+            ctx.val_buf = Vec::with_capacity(128);
+        }
+    }
+}
 
 /// Persistent, pre-instantiated WebAssembly rule evaluator for any [`Program`].
 pub struct WasmRuntime<P: Program> {
@@ -185,8 +237,12 @@ impl<P: Program> WasmRuntime<P> {
         if self.cmd_buf.len() > REPLY_OFFSET as usize {
             return Verdict::Reject(self.reject_on_trap.clone());
         }
-        let cmd_ptr = self.scratch_base + CMD_OFFSET;
-        let reply_ptr = self.scratch_base + REPLY_OFFSET;
+        let Some(cmd_ptr) = self.scratch_base.checked_add(CMD_OFFSET) else {
+            return Verdict::Reject(self.reject_on_trap.clone());
+        };
+        let Some(reply_ptr) = self.scratch_base.checked_add(REPLY_OFFSET) else {
+            return Verdict::Reject(self.reject_on_trap.clone());
+        };
 
         if self
             .memory
@@ -199,27 +255,20 @@ impl<P: Program> WasmRuntime<P> {
         if self.config.consume_fuel {
             let _ = self.store.set_fuel(self.config.fuel_per_check);
         }
-        {
-            let ctx = self.store.data_mut();
-            ctx.state_ptr = state as *const P::State;
-            ctx.writes.clear();
-        }
-
-        let res = self.check_fn.call(
-            &mut self.store,
-            (
-                cmd_ptr,
-                self.cmd_buf.len() as u32,
-                now_ms,
-                reply_ptr,
-                REPLY_CAP,
-            ),
-        );
-
-        let writes = {
-            let ctx = self.store.data_mut();
-            ctx.state_ptr = std::ptr::null();
-            std::mem::take(&mut ctx.writes)
+        let (res, writes) = {
+            let mut guard = StateGuard::enter(&mut self.store, state);
+            let res = self.check_fn.call(
+                &mut *guard.store,
+                (
+                    cmd_ptr,
+                    self.cmd_buf.len() as u32,
+                    now_ms,
+                    reply_ptr,
+                    REPLY_CAP,
+                ),
+            );
+            let writes = guard.take_writes();
+            (res, writes)
         };
 
         let Ok(code) = res else {
@@ -394,9 +443,20 @@ fn build_linker<P: Program>(engine: &Engine) -> Result<Linker<HostCtx<P>>, Strin
                 else {
                     return -1;
                 };
+                if store.writes.len() >= store.max_writes {
+                    return -3;
+                }
+                let entry_bytes = key_len as usize + val_len as usize;
+                let Some(next_bytes) = store.write_bytes.checked_add(entry_bytes) else {
+                    return -3;
+                };
+                if next_bytes > store.max_write_bytes {
+                    return -3;
+                }
                 let Some(write) = P::State::decode_put(table, k, v) else {
                     return -1;
                 };
+                store.write_bytes = next_bytes;
                 store.writes.push(write);
                 0
             },
@@ -419,9 +479,19 @@ fn build_linker<P: Program>(engine: &Engine) -> Result<Linker<HostCtx<P>>, Strin
                 else {
                     return -1;
                 };
+                if store.writes.len() >= store.max_writes {
+                    return -3;
+                }
+                let Some(next_bytes) = store.write_bytes.checked_add(key_len as usize) else {
+                    return -3;
+                };
+                if next_bytes > store.max_write_bytes {
+                    return -3;
+                }
                 let Some(write) = P::State::decode_delete(table, k) else {
                     return -1;
                 };
+                store.write_bytes = next_bytes;
                 store.writes.push(write);
                 0
             },
@@ -447,15 +517,26 @@ fn instantiate_module<P: Program>(
     String,
 > {
     let t1 = Instant::now();
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(config.max_memory_bytes)
+        .instances(1)
+        .tables(16)
+        .memories(1)
+        .build();
     let mut store = Store::new(
         engine,
         HostCtx {
             state_ptr: std::ptr::null(),
             writes: Vec::with_capacity(4),
+            write_bytes: 0,
+            max_writes: config.max_writes_per_check,
+            max_write_bytes: config.max_write_bytes_per_check,
+            limits,
             key_buf: Vec::with_capacity(32),
             val_buf: Vec::with_capacity(128),
         },
     );
+    store.limiter(|ctx| &mut ctx.limits);
     if config.consume_fuel {
         store
             .set_fuel(config.fuel_per_check.max(10_000))
@@ -471,6 +552,15 @@ fn instantiate_module<P: Program>(
         .get_typed_func::<(), u32>(&mut store, "scratch_ptr")
         .map_err(|e| e.to_string())?;
     let scratch_base = scratch_fn.call(&mut store, ()).map_err(|e| e.to_string())?;
+    let scratch_end = scratch_base
+        .checked_add(REPLY_OFFSET + REPLY_CAP)
+        .ok_or("wasm `scratch_ptr` overflows u32")?;
+    if (scratch_end as usize) > memory.data_size(&store) {
+        return Err(format!(
+            "wasm scratch region ({scratch_base}..{scratch_end}) exceeds linear memory ({})",
+            memory.data_size(&store)
+        ));
+    }
     let check_fn = instance
         .get_typed_func::<(u32, u32, u64, u32, u32), i64>(&mut store, "check")
         .map_err(|e| e.to_string())?;

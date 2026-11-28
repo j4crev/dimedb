@@ -33,6 +33,7 @@ fn main() {
         WasmConfig {
             consume_fuel: true,
             fuel_per_check: 200_000,
+            ..WasmConfig::default()
         },
     )
     .expect("compile v1");

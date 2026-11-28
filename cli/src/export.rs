@@ -2,7 +2,6 @@
 //! change-feed streaming, without requiring a compiled Rust `Program`.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{self, BufWriter, Write as _};
 use std::path::Path;
 
@@ -303,23 +302,29 @@ pub fn export_to_sqlite(
         std::fs::remove_file(sqlite_path)?;
     }
     let mut conn = Connection::open(sqlite_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(sqlite_path, std::fs::Permissions::from_mode(0o600))?;
+    }
     let tx = conn.transaction()?;
 
+    let quote_ident = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let mut total_rows = 0usize;
     for t in &schema.tables {
         let key_ty = WireType::parse(&t.key).map_err(io::Error::other)?;
         let mut cols = vec![format!("\"_key\" {} PRIMARY KEY", key_ty.sqlite_affinity())];
         for f in &t.fields {
             let fty = WireType::parse(&f.ty).map_err(io::Error::other)?;
-            cols.push(format!("\"{}\" {}", f.name, fty.sqlite_affinity()));
+            cols.push(format!("{} {}", quote_ident(&f.name), fty.sqlite_affinity()));
         }
-        let ddl = format!("CREATE TABLE \"{}\" ({})", t.name, cols.join(", "));
+        let ddl = format!("CREATE TABLE {} ({})", quote_ident(&t.name), cols.join(", "));
         tx.execute(&ddl, [])?;
 
         let placeholders: Vec<&str> = std::iter::repeat_n("?", 1 + t.fields.len()).collect();
         let insert_sql = format!(
-            "INSERT INTO \"{}\" VALUES ({})",
-            t.name,
+            "INSERT INTO {} VALUES ({})",
+            quote_ident(&t.name),
             placeholders.join(", ")
         );
         let mut stmt = tx.prepare(&insert_sql)?;
@@ -351,7 +356,17 @@ pub fn export_to_jsonl(
     out_path: &Path,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
     let snap = reconstruct_snapshot(schema, db_dir)?;
-    let mut writer = BufWriter::new(File::create(out_path)?);
+    let file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(out_path)?
+    };
+    let mut writer = BufWriter::new(file);
     let mut total_rows = 0usize;
     for t in &schema.tables {
         if let Some(rows) = snap.tables.get(&t.tag) {

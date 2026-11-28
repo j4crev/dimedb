@@ -855,13 +855,16 @@ fn read_id_file<P: Program, D: Dir>(
     let end = usize::try_from(len)
         .ok()
         .and_then(|len| IDS_HEADER.checked_add(len))
-        .filter(|&end| end + 4 <= bytes.len())
+        .filter(|&end| end.checked_add(4).is_some_and(|total| total <= bytes.len()))
         .ok_or_else(damaged)?;
     let crc = Reader::new(&bytes[end..]).u32();
+    let expected_len = end
+        .checked_add(4)
+        .and_then(|n| n.checked_next_multiple_of(BLOCK));
     if magic != Some(IDS_MAGIC)
         || g != Some(generation)
         || crc != Some(crc32c::crc32c(&bytes[..end]))
-        || bytes.len() != (end + 4).next_multiple_of(BLOCK)
+        || expected_len != Some(bytes.len())
     {
         return Err(damaged());
     }
@@ -1050,13 +1053,27 @@ pub fn find<P: Program, D: Dir>(
     Ok(None)
 }
 
+fn is_db_file(name: &str) -> bool {
+    matches!(name, "manifest" | "schema" | "spare" | "LOCK")
+        || name.starts_with("log-")
+        || name.starts_with("ids-")
+        || name.starts_with("slice-")
+        || name.starts_with("whole-")
+        || name.ends_with(".tmp")
+}
+
 /// Bytes in the database's files.
 pub fn disk_use<D: Dir>(dir: &D) -> io::Result<u64> {
     let mut total = 0;
     for name in dir.list()? {
+        if !is_db_file(&name) {
+            continue;
+        }
         match dir.open(&name) {
             Ok(mut file) => total += file.len()?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    || e.kind() == io::ErrorKind::IsADirectory => {}
             Err(e) => return Err(e),
         }
     }
@@ -1177,6 +1194,19 @@ pub(crate) fn open<P: Program, D: Dir>(
     if let Some(m) = &manifest {
         if m.version > P::VERSION {
             return Err(later::<P>("the manifest", m.version));
+        }
+        if !P::State::TAGS.is_empty() && !P::State::TAGS.contains(&m.cursor.table) {
+            return Err(OpenError::Corrupt(format!(
+                "manifest cursor has unknown table {}",
+                m.cursor.table
+            )));
+        }
+        if let Some(after) = &m.cursor.after
+            && P::State::key_cmp(m.cursor.table, after, after).is_none()
+        {
+            return Err(OpenError::Corrupt(
+                "manifest cursor has unreadable key".into(),
+            ));
         }
         check_window(m.window, window)?;
         load_state::<P, D>(&dir, m, &mut image.state)?;

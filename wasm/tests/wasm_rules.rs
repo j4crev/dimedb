@@ -199,6 +199,7 @@ fn fuel_exhaustion_rejects_cleanly_without_hanging() {
         WasmConfig {
             consume_fuel: true,
             fuel_per_check: 1,
+            ..WasmConfig::default()
         },
         Reply::Invalid,
     )
@@ -345,4 +346,84 @@ fields = [{ name = "balance", type = "u64" }]
         r3,
         json!({ "outcome": "rejected", "reply": { "kind": "Insufficient", "balance": 120 } })
     );
+}
+
+#[test]
+fn dynamic_schema_rejects_out_of_range_and_duplicate_table_tags() {
+    use dimedb_wasm::dynamic::DynamicSchema;
+
+    let tag_zero = r#"
+[app]
+name = "Bad"
+version = 1
+[[tables]]
+name = "t"
+tag = 0
+key = "u64"
+"#;
+    assert!(DynamicSchema::from_toml(tag_zero).is_err());
+
+    let tag_too_high = r#"
+[app]
+name = "Bad"
+version = 1
+[[tables]]
+name = "t"
+tag = 33
+key = "u64"
+"#;
+    assert!(DynamicSchema::from_toml(tag_too_high).is_err());
+
+    let dup_tag = r#"
+[app]
+name = "Bad"
+version = 1
+[[tables]]
+name = "a"
+tag = 1
+key = "u64"
+[[tables]]
+name = "b"
+tag = 1
+key = "u64"
+"#;
+    assert!(DynamicSchema::from_toml(dup_tag).is_err());
+}
+
+#[test]
+fn wasm_memory_and_write_limits_are_enforced() {
+    // A tiny memory limit (1 byte) must fail instantiation of any module with linear memory.
+    let err = WasmRuntime::<App>::new(
+        rules_v1(),
+        WasmConfig {
+            max_memory_bytes: 1,
+            ..WasmConfig::default()
+        },
+        Reply::Invalid,
+    );
+    assert!(err.is_err(), "expected instantiation to fail under 1-byte memory limit");
+
+    // Zero allowed writes: `host_emit_put` rejects with -3 so CreateAccount cannot emit writes.
+    let mut rt = WasmRuntime::<App>::new(
+        rules_v1(),
+        WasmConfig {
+            max_writes_per_check: 0,
+            ..WasmConfig::default()
+        },
+        Reply::Invalid,
+    )
+    .unwrap();
+    let state = State::default();
+    let verdict = rt.check(
+        &state,
+        &Command::CreateAccount {
+            account: 1,
+            balance: 100,
+        },
+        1000,
+    );
+    // Guest emits 0 writes (host_emit_put returns -3); ensure no writes were recorded.
+    if let Verdict::Accept(writes, _) = verdict {
+        assert!(writes.is_empty(), "host_emit_put must not record writes past max_writes_per_check");
+    }
 }

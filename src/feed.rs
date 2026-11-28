@@ -8,6 +8,7 @@
 //!   deliver [`ChangeEvent`]s to subscribers as soon as each batch is flushed
 //!   to disk.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
 use std::time::Duration;
 
@@ -99,13 +100,23 @@ pub fn read_feed<P: Program, D: Dir>(
 
 /// A live subscription to committed [`ChangeEvent`]s from an [`crate::Engine`].
 pub struct FeedSubscription<P: Program> {
+    backlog: VecDeque<ChangeEvent<P>>,
     rx: Receiver<ChangeEvent<P>>,
     last_seq: u64,
 }
 
 impl<P: Program> FeedSubscription<P> {
     pub(crate) fn new(rx: Receiver<ChangeEvent<P>>) -> Self {
-        FeedSubscription { rx, last_seq: 0 }
+        FeedSubscription {
+            backlog: VecDeque::new(),
+            rx,
+            last_seq: 0,
+        }
+    }
+
+    pub(crate) fn with_backlog(mut self, backlog: Vec<ChangeEvent<P>>) -> Self {
+        self.backlog = VecDeque::from(backlog);
+        self
     }
 
     pub(crate) fn channel() -> (Sender<ChangeEvent<P>>, Self) {
@@ -113,9 +124,22 @@ impl<P: Program> FeedSubscription<P> {
         (tx, FeedSubscription::new(rx))
     }
 
+    fn next_backlog(&mut self) -> Option<ChangeEvent<P>> {
+        while let Some(ev) = self.backlog.pop_front() {
+            if ev.seq > self.last_seq {
+                self.last_seq = ev.seq;
+                return Some(ev);
+            }
+        }
+        None
+    }
+
     /// Receives the next committed change event, deduplicating any overlap
     /// between backfill and live streaming.
     pub fn recv(&mut self) -> Result<ChangeEvent<P>, RecvError> {
+        if let Some(ev) = self.next_backlog() {
+            return Ok(ev);
+        }
         loop {
             let ev = self.rx.recv()?;
             if ev.seq > self.last_seq {
@@ -126,6 +150,9 @@ impl<P: Program> FeedSubscription<P> {
     }
 
     pub fn try_recv(&mut self) -> Result<ChangeEvent<P>, TryRecvError> {
+        if let Some(ev) = self.next_backlog() {
+            return Ok(ev);
+        }
         loop {
             let ev = self.rx.try_recv()?;
             if ev.seq > self.last_seq {
@@ -136,6 +163,9 @@ impl<P: Program> FeedSubscription<P> {
     }
 
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<ChangeEvent<P>, RecvTimeoutError> {
+        if let Some(ev) = self.next_backlog() {
+            return Ok(ev);
+        }
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let rem = deadline.saturating_duration_since(std::time::Instant::now());

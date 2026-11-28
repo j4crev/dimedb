@@ -67,7 +67,26 @@ pub struct VariantSchema {
 
 impl DynamicSchema {
     pub fn from_toml(src: &str) -> Result<Self, String> {
-        toml::from_str(src).map_err(|e| format!("invalid dimedb schema: {e}"))
+        let schema: Self =
+            toml::from_str(src).map_err(|e| format!("invalid dimedb schema: {e}"))?;
+        schema.validate()?;
+        Ok(schema)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let mut seen_tags = std::collections::BTreeSet::new();
+        for t in &self.tables {
+            if !DYNAMIC_TAGS.contains(&t.tag) {
+                return Err(format!(
+                    "table `{}` tag {} is outside supported dynamic range 1..=32",
+                    t.name, t.tag
+                ));
+            }
+            if !seen_tags.insert(t.tag) {
+                return Err(format!("duplicate table tag {} for `{}`", t.tag, t.name));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -293,11 +312,16 @@ impl Tables for DynamicState {
     }
 
     fn find_encoded(&self, table: u8, _index_key: &[u8], out: &mut Vec<u8>) -> Option<u32> {
+        const MAX_FIND_BYTES: usize = 1024 * 1024;
         let Some(t) = self.tables.get(&table) else {
             return Some(0);
         };
         let mut count = 0u32;
         for (k, v) in t {
+            let entry_len = 8usize.saturating_add(k.len()).saturating_add(v.len());
+            if out.len().saturating_add(entry_len) > MAX_FIND_BYTES {
+                return None;
+            }
             put_u32(out, k.len() as u32);
             out.extend_from_slice(k);
             put_u32(out, v.len() as u32);
@@ -694,33 +718,32 @@ fn make_raw_wasm_checker(compiled: &CompiledRules) -> Result<dimedb::Checker<Dyn
         if command.0.len() > crate::REPLY_OFFSET as usize {
             return Verdict::Reject(DynamicReply(vec![11]));
         }
-        let cmd_ptr = scratch_base + crate::CMD_OFFSET;
-        let reply_ptr = scratch_base + crate::REPLY_OFFSET;
+        let Some(cmd_ptr) = scratch_base.checked_add(crate::CMD_OFFSET) else {
+            return Verdict::Reject(DynamicReply(vec![11]));
+        };
+        let Some(reply_ptr) = scratch_base.checked_add(crate::REPLY_OFFSET) else {
+            return Verdict::Reject(DynamicReply(vec![11]));
+        };
         if memory.write(&mut store, cmd_ptr as usize, &command.0).is_err() {
             return Verdict::Reject(DynamicReply(vec![11]));
         }
         if config.consume_fuel {
             let _ = store.set_fuel(config.fuel_per_check);
         }
-        {
-            let ctx = store.data_mut();
-            ctx.state_ptr = state as *const DynamicState;
-            ctx.writes.clear();
-        }
-        let res = check_fn.call(
-            &mut store,
-            (
-                cmd_ptr,
-                command.0.len() as u32,
-                now_ms,
-                reply_ptr,
-                crate::REPLY_CAP,
-            ),
-        );
-        let writes = {
-            let ctx = store.data_mut();
-            ctx.state_ptr = std::ptr::null();
-            std::mem::take(&mut ctx.writes)
+        let (res, writes) = {
+            let mut guard = crate::StateGuard::enter(&mut store, state);
+            let res = check_fn.call(
+                &mut *guard.store,
+                (
+                    cmd_ptr,
+                    command.0.len() as u32,
+                    now_ms,
+                    reply_ptr,
+                    crate::REPLY_CAP,
+                ),
+            );
+            let writes = guard.take_writes();
+            (res, writes)
         };
         let Ok(code) = res else {
             return Verdict::Reject(DynamicReply(vec![11]));

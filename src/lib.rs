@@ -68,7 +68,9 @@ pub use crate::engine::{
 pub use crate::feed::{ChangeEvent, FeedSubscription};
 pub use crate::invariants::{Hold, InvariantError};
 pub use crate::program::{Program, Verdict, Write};
-pub use crate::replication::{ReplicationReceiver, ReplicationServer, ShipBatch, Standby};
+pub use crate::replication::{
+    ReplicationConfig, ReplicationReceiver, ReplicationServer, ShipBatch, Standby,
+};
 pub use crate::store::{Copied, OpenTimes, SnapshotPolicy, StoredSchema};
 pub use crate::table::{Chunk, IndexBy, Row, Table, Tables};
 pub use crate::wire::{Decode, Encode};

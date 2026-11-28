@@ -1,8 +1,8 @@
 //! The little that the database needs from storage.
 
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Read};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -65,7 +65,7 @@ impl FileDir {
             .take_while(|p| !p.as_os_str().is_empty() && !p.exists())
             .map(Path::to_path_buf)
             .collect();
-        fs::create_dir_all(path)?;
+        DirBuilder::new().recursive(true).mode(0o700).create(path)?;
         for created in &missing {
             sync_parent(created)?;
         }
@@ -76,6 +76,7 @@ impl FileDir {
             .create(true)
             .truncate(false)
             .write(true)
+            .mode(0o600)
             .open(path.join("LOCK"))?;
         lock.try_lock().map_err(|e| match e {
             TryLockError::WouldBlock => io::Error::new(
@@ -112,6 +113,7 @@ impl Dir for FileDir {
             .read(true)
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(self.path.join(name))?;
         Ok(FileDisk(file))
     }

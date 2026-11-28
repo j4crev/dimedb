@@ -690,3 +690,47 @@ fn standby_bootstraps_from_backup_and_replicates_over_tcp_for_cutover() {
     let stored = store::read_schema(&FileDir::open(&standby_dir).unwrap()).unwrap();
     assert!(stored.is_some());
 }
+
+#[test]
+fn tcp_replication_requires_token_off_loopback_and_enforces_auth() {
+    use dimedb::ReplicationConfig;
+
+    let primary_dir = tmp_dir("repl-auth-primary");
+    let standby_dir = tmp_dir("repl-auth-standby");
+
+    let primary = Engine::<App>::open(&primary_dir, small_opts()).unwrap();
+    primary
+        .call(1, Command::CreateAccount { account: 1, balance: 500 })
+        .unwrap();
+
+    // Non-loopback without auth_token is rejected.
+    let err = primary.listen_replication("0.0.0.0:0");
+    assert!(
+        matches!(err, Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "expected PermissionDenied for unauthenticated non-loopback replication"
+    );
+
+    // Token-authenticated server on loopback.
+    let cfg = ReplicationConfig {
+        auth_token: Some("super-secret-repl-token".into()),
+        max_connections: 2,
+        ..ReplicationConfig::default()
+    };
+    let server = primary.listen_replication_with("127.0.0.1:0", cfg).unwrap();
+
+    // Standby with wrong token must not receive any batches.
+    let mut bad_standby = Standby::<App>::open(&standby_dir, small_opts()).unwrap();
+    bad_standby
+        .follow_tcp_with_token(server.local_addr(), Some("wrong-token"))
+        .unwrap();
+    assert!(!bad_standby.wait_for_seq(1, Duration::from_millis(300)));
+
+    // Standby with correct token receives backfill + live batches.
+    bad_standby
+        .follow_tcp_with_token(server.local_addr(), Some("super-secret-repl-token"))
+        .unwrap();
+    assert!(bad_standby.wait_for_seq(1, Duration::from_secs(2)));
+    assert_eq!(bad_standby.read(|s| s.accounts[&1].balance), 500);
+
+    server.stop();
+}

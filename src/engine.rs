@@ -11,12 +11,13 @@
 //! housekeeper to catch up. On [`Engine::close`], the flusher starts an empty
 //! log, and the housekeeper's last job is to write the whole state before it.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
@@ -27,7 +28,9 @@ use crate::disk::{Dir, FileDir};
 use crate::feed::{self, ChangeEvent, FeedSubscription};
 use crate::log::OpenError;
 use crate::program::Program;
-use crate::replication::{self, ReplicationReceiver, ReplicationServer, ShipBatch};
+use crate::replication::{
+    self, ReplicationConfig, ReplicationReceiver, ReplicationServer, ShipBatch,
+};
 use crate::store::{self, Copied, OpenTimes, Slicer, SnapshotPolicy, Store, Times};
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +51,8 @@ pub struct Options {
     pub max_pending_logs: Option<u64>,
     /// How much of the state is saved after each closed log.
     pub snapshots: SnapshotPolicy,
+    /// Maximum number of concurrent file-searching workers for [`Engine::lookup_async`].
+    pub max_concurrent_lookups: usize,
 }
 
 impl Default for Options {
@@ -58,6 +63,7 @@ impl Default for Options {
             disk_limit: None,
             max_pending_logs: Some(4),
             snapshots: SnapshotPolicy::default(),
+            max_concurrent_lookups: 4,
         }
     }
 }
@@ -351,6 +357,9 @@ struct Shared<P: Program> {
     open: OpenTimes,
     /// Searches the files for a request ID.
     find: Find<P>,
+    /// Bounded worker pool for [`Engine::lookup_async`] file searches.
+    lookup_pool: Mutex<LookupPool<P>>,
+    lookup_work: Condvar,
     /// Live change-feed subscribers, guarded by `has_subscribers` for zero
     /// overhead when unused.
     has_subscribers: AtomicBool,
@@ -358,11 +367,25 @@ struct Shared<P: Program> {
     /// Live replication shippers, guarded by `has_shippers` for zero overhead
     /// when unused.
     has_shippers: AtomicBool,
-    shippers: Mutex<Vec<Sender<ShipBatch>>>,
+    shippers: Mutex<Vec<SyncSender<ShipBatch>>>,
     /// Backfills committed events from log files for `subscribe_from`.
     read_feed_from: ReadFeed<P>,
     /// Starts a TCP log-shipping server for this database's directory.
     start_repl: StartRepl,
+}
+
+struct LookupJob<P: Program> {
+    request_id: u128,
+    outcome: Outcome<P::Reply>,
+    searcher: Searcher<P::Reply>,
+}
+
+struct LookupPool<P: Program> {
+    max_workers: usize,
+    workers: usize,
+    idle_workers: usize,
+    closed: bool,
+    queue: VecDeque<LookupJob<P>>,
 }
 
 type Find<P> =
@@ -371,7 +394,11 @@ type Find<P> =
 type ReadFeed<P> = Box<dyn Fn(u64) -> Result<Vec<ChangeEvent<P>>, OpenError> + Send + Sync>;
 
 type StartRepl = Box<
-    dyn Fn(&str, Arc<dyn Fn() -> ReplicationReceiver + Send + Sync>) -> io::Result<ReplicationServer>
+    dyn Fn(
+            &str,
+            ReplicationConfig,
+            Arc<dyn Fn() -> ReplicationReceiver + Send + Sync>,
+        ) -> io::Result<ReplicationServer>
         + Send
         + Sync,
 >;
@@ -500,6 +527,14 @@ impl<P: Program> Engine<P> {
                 let dir = dir.clone();
                 Box::new(move |id| store::find::<P, D>(&dir, id, Faults::default()))
             },
+            lookup_pool: Mutex::new(LookupPool {
+                max_workers: options.max_concurrent_lookups.max(1),
+                workers: 0,
+                idle_workers: 0,
+                closed: false,
+                queue: VecDeque::new(),
+            }),
+            lookup_work: Condvar::new(),
             has_subscribers: AtomicBool::new(false),
             subscribers: Mutex::new(Vec::new()),
             has_shippers: AtomicBool::new(false),
@@ -510,7 +545,9 @@ impl<P: Program> Engine<P> {
             },
             start_repl: {
                 let dir = dir.clone();
-                Box::new(move |addr, sub| replication::start_tcp_server(addr, dir.clone(), sub))
+                Box::new(move |addr, cfg, sub| {
+                    replication::start_tcp_server(addr, cfg, dir.clone(), sub)
+                })
             },
         });
         let housekeeper = {
@@ -639,8 +676,8 @@ impl<P: Program> Engine<P> {
         lookup(&self.shared, request_id)
     }
 
-    /// [`Engine::lookup`], to be awaited. A search of the files runs on a
-    /// thread of its own; nothing here limits how many run at once.
+    /// [`Engine::lookup`], to be awaited. File searches run on a bounded pool
+    /// of at most [`Options::max_concurrent_lookups`] worker threads.
     pub async fn lookup_async(&self, request_id: u128) -> Result<Lookup<P::Reply>, LookupError> {
         lookup_async(&self.shared, request_id).await
     }
@@ -790,6 +827,16 @@ impl<P: Program> Engine<P> {
                 self.shared.stopped.store(true, Ordering::Release);
             }
         }
+        {
+            let mut pool = self
+                .shared
+                .lookup_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pool.closed = true;
+            pool.queue.clear();
+        }
+        self.shared.lookup_work.notify_all();
     }
 
     /// Reads the state as it is on disk. Keep `f` short: it delays publishing.
@@ -837,20 +884,20 @@ impl<P: Program> Engine<P> {
     /// committed events still in the logs before streaming live events.
     pub fn subscribe_from(&self, from_seq: u64) -> Result<FeedSubscription<P>, OpenError> {
         let (tx, sub) = FeedSubscription::channel();
-        // Register live channel before reading logs so no event is missed;
-        // FeedSubscription deduplicates any overlap by `seq`.
-        let backlog = (self.shared.read_feed_from)(from_seq)?;
-        for ev in backlog {
-            let _ = tx.send(ev);
+        // Register live channel before reading logs so no event committed in
+        // between can be missed; `FeedSubscription` drains `backlog` first and
+        // deduplicates any overlap by `seq`.
+        {
+            let mut subs = self
+                .shared
+                .subscribers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            subs.push(tx);
+            self.shared.has_subscribers.store(true, Ordering::Release);
         }
-        let mut subs = self
-            .shared
-            .subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        subs.push(tx);
-        self.shared.has_subscribers.store(true, Ordering::Release);
-        Ok(sub)
+        let backlog = (self.shared.read_feed_from)(from_seq)?;
+        Ok(sub.with_backlog(backlog))
     }
 
     /// Attaches an in-process log-shipping receiver for a [`crate::replication::Standby`].
@@ -858,12 +905,23 @@ impl<P: Program> Engine<P> {
         attach_shipper_shared(&self.shared)
     }
 
-    /// Starts a TCP log-shipping server on `addr` (e.g. `"127.0.0.1:0"`) that
-    /// serves backfills and live committed batches to standby replicas.
+    /// Starts a TCP log-shipping server on `addr` (e.g. `"127.0.0.1:0"`) with
+    /// default [`ReplicationConfig`]. Non-loopback addresses require
+    /// [`Engine::listen_replication_with`] with an `auth_token`.
     pub fn listen_replication(&self, addr: &str) -> io::Result<ReplicationServer> {
+        self.listen_replication_with(addr, ReplicationConfig::default())
+    }
+
+    /// Starts a TCP log-shipping server on `addr` with the given
+    /// [`ReplicationConfig`].
+    pub fn listen_replication_with(
+        &self,
+        addr: &str,
+        config: ReplicationConfig,
+    ) -> io::Result<ReplicationServer> {
         let shared = self.shared.clone();
         let subscribe = Arc::new(move || attach_shipper_shared(&shared));
-        (self.shared.start_repl)(addr, subscribe)
+        (self.shared.start_repl)(addr, config, subscribe)
     }
 
     pub fn stats(&self) -> Stats {
@@ -933,18 +991,86 @@ async fn lookup_async<P: Program>(
         return conclude(shared, request_id, outcome);
     }
     // Searching reads files, which an async runtime's threads should not wait
-    // for.
+    // for. Dispatch onto a bounded worker pool to prevent unbounded thread
+    // creation under concurrent lookups.
     let found = Slot::new();
     let searcher = Searcher(found.clone());
-    let shared = shared.clone();
-    thread::Builder::new()
-        .name("dimedb-lookup".into())
-        .spawn(move || {
-            let answer = conclude(&shared, request_id, outcome);
-            searcher.0.put(answer);
-        })
-        .map_err(|e| LookupError::Files(e.into()))?;
+    {
+        let mut pool = shared
+            .lookup_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pool.closed {
+            return Err(LookupError::Stopped);
+        }
+        pool.queue.push_back(LookupJob {
+            request_id,
+            outcome,
+            searcher,
+        });
+        if pool.idle_workers == 0 && pool.workers < pool.max_workers {
+            pool.workers += 1;
+            let shared_worker = shared.clone();
+            if let Err(e) = thread::Builder::new()
+                .name("dimedb-lookup".into())
+                .spawn(move || lookup_worker_loop(shared_worker))
+            {
+                pool.workers -= 1;
+                if pool.workers == 0 {
+                    // No worker can drain the job we just pushed.
+                    pool.queue.pop_back();
+                    return Err(LookupError::Files(e.into()));
+                }
+            }
+        }
+    }
+    shared.lookup_work.notify_one();
     std::future::poll_fn(|context| found.poll(context)).await
+}
+
+struct LookupWorkerGuard<P: Program>(Arc<Shared<P>>);
+
+impl<P: Program> Drop for LookupWorkerGuard<P> {
+    fn drop(&mut self) {
+        let mut pool = self
+            .0
+            .lookup_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pool.workers = pool.workers.saturating_sub(1);
+    }
+}
+
+fn lookup_worker_loop<P: Program>(shared: Arc<Shared<P>>) {
+    let _guard = LookupWorkerGuard(shared.clone());
+    loop {
+        let job = {
+            let mut pool = shared
+                .lookup_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some(job) = pool.queue.pop_front() {
+                    break job;
+                }
+                if pool.closed {
+                    return;
+                }
+                pool.idle_workers += 1;
+                let (next_pool, wait) = shared
+                    .lookup_work
+                    .wait_timeout(pool, Duration::from_secs(5))
+                    .unwrap_or_else(PoisonError::into_inner);
+                pool = next_pool;
+                pool.idle_workers = pool.idle_workers.saturating_sub(1);
+                if wait.timed_out() && pool.queue.is_empty() {
+                    return;
+                }
+            }
+        };
+        let answer = conclude(&shared, job.request_id, job.outcome);
+        job.searcher.0.put(answer);
+    }
 }
 
 /// Asks the writer about a request ID. False if it was never applied and still
@@ -1414,7 +1540,7 @@ fn commit<P: Program, D: Dir>(
                         .shippers
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    shippers.retain(|tx| tx.send(batch.clone()).is_ok());
+                    shippers.retain(|tx| tx.try_send(batch.clone()).is_ok());
                     if shippers.is_empty() {
                         shared.has_shippers.store(false, Ordering::Release);
                     }
