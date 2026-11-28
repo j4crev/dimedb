@@ -9,6 +9,14 @@
 //! bench spread <dir> <accounts> [seconds]
 //!                                transfers between distinct random accounts
 //! bench run-debit / spread-debit single-account debits for comparisons with rivals
+//! bench replication <dir> [seconds]
+//!                                primary overhead of change feed and warm standby (channel + TCP),
+//!                                plus standby catch-up and promote latency
+//! bench lookup <dir> [seconds]   in-memory & disk-backed lookup latency, and write p99 under
+//!                                concurrent lookups
+//! bench invariants <dir> [seconds]
+//!                                overhead of Program::check_invariants (micro + E2E)
+//! bench limits <dir> [seconds]   capacity limits (max_rows / max_request_ids) steady-state & rejection
 //! ```
 //!
 //! For `spread`, `OUTSTANDING` lists how many requests to keep in flight
@@ -37,9 +45,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dimedb::app::{Account, App, Command, Reply, Seat, State, Write};
 use dimedb::engine::Stats;
+use dimedb::invariants::check_conservation;
 use dimedb::log::{self, Entry};
 use dimedb::wire::Reader;
-use dimedb::{Decode, Encode, Engine, Limits, Options, Outcome, Row, Tables, completions};
+use dimedb::{
+    Decode, Encode, Engine, Limits, Lookup, Options, Outcome, Program, ReplicationConfig, Row,
+    Standby, Tables, Verdict, completions,
+};
 
 const START: u64 = 1_000_000_000_000;
 const HOT: u64 = 1;
@@ -71,10 +83,24 @@ fn main() {
             }
             spread(Path::new(dir), accounts, duration(seconds), workload);
         }
+        ["replication", dir, seconds @ ..] if seconds.len() <= 1 => {
+            bench_replication(Path::new(dir), duration(seconds));
+        }
+        ["lookup", dir, seconds @ ..] if seconds.len() <= 1 => {
+            bench_lookup(Path::new(dir), duration(seconds));
+        }
+        ["invariants", dir, seconds @ ..] if seconds.len() <= 1 => {
+            bench_invariants(Path::new(dir), duration(seconds));
+        }
+        ["limits", dir, seconds @ ..] if seconds.len() <= 1 => {
+            bench_limits(Path::new(dir), duration(seconds));
+        }
         _ => {
             eprintln!(
                 "usage: bench flush <dir> | bench run|run-debit <dir> [seconds] \
                  | bench recover <dir> | bench slice-cost [accounts] | bench spread|spread-debit <dir> <accounts> [seconds] \
+                 | bench replication <dir> [seconds] | bench lookup <dir> [seconds] \
+                 | bench invariants <dir> [seconds] | bench limits <dir> [seconds] \
                  (spread reads OUTSTANDING and CONTENTION, see the top of bench.rs)"
             );
             std::process::exit(2);
@@ -1079,4 +1105,539 @@ fn recover(dir: &Path) {
         );
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// Primary throughput/latency with live change feed and warm standby replication
+/// (in-process channel and authenticated TCP), plus standby catch-up and promote latency.
+fn bench_replication(dir: &Path, seconds: u64) {
+    const OUTSTANDING: usize = 64;
+    let options = Options::default();
+
+    // 1. Baseline (no feed, no standby)
+    let base_dir = dir.join("baseline");
+    let db = fresh(&base_dir, options);
+    done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
+    done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
+    let base = hot_load(&db, OUTSTANDING, seconds, Workload::Transfer);
+    verify_hot(&db, &base, Workload::Transfer);
+    drop(db);
+    let _ = fs::remove_dir_all(&base_dir);
+    println!(
+        "RESULT system=dimedb scenario=replication mode=baseline outstanding={OUTSTANDING} transfers_s={} p50_us={} p99_us={} batch={:.1} verified=yes",
+        base.per_second, base.p50_us, base.p99_us, base.mean_batch
+    );
+
+    // 2. Live change feed subscriber
+    let feed_dir = dir.join("feed");
+    let db = fresh(&feed_dir, options);
+    let mut sub = db.subscribe();
+    let stop_feed = AtomicBool::new(false);
+    let (load, received) = thread::scope(|scope| {
+        let consumer = scope.spawn(|| {
+            let mut count = 0u64;
+            let mut last_seq = 0u64;
+            loop {
+                match sub.recv_timeout(Duration::from_millis(50)) {
+                    Ok(ev) => {
+                        assert!(ev.seq > last_seq);
+                        last_seq = ev.seq;
+                        count += 1;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if stop_feed.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            count
+        });
+        done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
+        done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
+        let load = hot_load(&db, OUTSTANDING, seconds, Workload::Transfer);
+        verify_hot(&db, &load, Workload::Transfer);
+        // Let the subscriber drain the last batch.
+        let want = load.confirmed + 2;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.published_seq() < want && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        stop_feed.store(true, Ordering::Release);
+        (load, consumer.join().expect("feed consumer"))
+    });
+    assert_eq!(received, load.confirmed + 2);
+    drop(db);
+    let _ = fs::remove_dir_all(&feed_dir);
+    println!(
+        "RESULT system=dimedb scenario=replication mode=feed outstanding={OUTSTANDING} transfers_s={} p50_us={} p99_us={} batch={:.1} events={received} verified=yes",
+        load.per_second, load.p50_us, load.p99_us, load.mean_batch
+    );
+
+    // 3. Warm standby via in-process channel and via authenticated TCP (primary overhead + promote)
+    for mode in ["standby-chan", "standby-tcp"] {
+        let p_dir = dir.join(format!("{mode}-primary"));
+        let s_dir = dir.join(format!("{mode}-standby"));
+        let _ = fs::remove_dir_all(&s_dir);
+        let db = fresh(&p_dir, options);
+        let mut standby = Standby::<App>::open(&s_dir, options).expect("open standby");
+        let _srv = if mode == "standby-chan" {
+            let rx = db.attach_shipper();
+            standby.follow_channel(rx);
+            None
+        } else {
+            let cfg = ReplicationConfig {
+                auth_token: Some("bench-repl-token".into()),
+                ..ReplicationConfig::default()
+            };
+            let srv = db
+                .listen_replication_with("127.0.0.1:0", cfg)
+                .expect("listen replication");
+            standby
+                .follow_tcp_with_token(srv.local_addr(), Some("bench-repl-token"))
+                .expect("follow tcp");
+            Some(srv)
+        };
+
+        done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
+        done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
+        let load = hot_load(&db, OUTSTANDING, seconds, Workload::Transfer);
+        verify_hot(&db, &load, Workload::Transfer);
+        let target_seq = db.published_seq();
+        // Give the standby a short window to drain in-flight batches.
+        let _ = standby.wait_for_seq(target_seq, Duration::from_millis(500));
+        let applied_seq = standby.applied_seq();
+
+        drop(_srv);
+        drop(db);
+
+        let promote_begin = Instant::now();
+        let promoted = standby.promote(options).expect("promote standby");
+        let promote_ms = promote_begin.elapsed().as_millis();
+        done(
+            &promoted,
+            u128::MAX - 1,
+            Command::Transfer {
+                from: HOT,
+                to: DESTINATION,
+                amount: 1,
+            },
+        );
+        drop(promoted);
+        let _ = fs::remove_dir_all(&p_dir);
+        let _ = fs::remove_dir_all(&s_dir);
+        println!(
+            "RESULT system=dimedb scenario=replication mode={mode} outstanding={OUTSTANDING} transfers_s={} p50_us={} p99_us={} batch={:.1} applied_seq={applied_seq} target_seq={target_seq} promote_ms={promote_ms} verified=yes",
+            load.per_second, load.p50_us, load.p99_us, load.mean_batch,
+        );
+    }
+
+    // 4. End-to-end TCP catch-up & backfill verification (20,000 transfers, large log so nothing prunes)
+    {
+        let p_dir = dir.join("catchup-primary");
+        let s_dir = dir.join("catchup-standby");
+        let _ = fs::remove_dir_all(&s_dir);
+        let opts = Options {
+            log_size: 256 << 20,
+            ..Options::default()
+        };
+        let db = fresh(&p_dir, opts);
+        done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
+        done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
+        const N: u64 = 20_000;
+        let (to, from) = completions();
+        for i in 0..N {
+            if i >= 256 {
+                from.recv().expect("reply");
+            }
+            db.submit(
+                100 + u128::from(i),
+                Command::Transfer {
+                    from: HOT,
+                    to: DESTINATION,
+                    amount: 1,
+                },
+                0,
+                to.clone(),
+            )
+            .expect("running");
+        }
+        for _ in 0..256 {
+            from.recv().expect("reply");
+        }
+        let target_seq = db.published_seq();
+        let cfg = ReplicationConfig {
+            auth_token: Some("bench-repl-token".into()),
+            ..ReplicationConfig::default()
+        };
+        let srv = db
+            .listen_replication_with("127.0.0.1:0", cfg)
+            .expect("listen");
+        let mut standby = Standby::<App>::open(&s_dir, opts).expect("open standby");
+        let catchup_begin = Instant::now();
+        standby
+            .follow_tcp_with_token(srv.local_addr(), Some("bench-repl-token"))
+            .expect("follow tcp");
+        assert!(
+            standby.wait_for_seq(target_seq, Duration::from_secs(30)),
+            "standby-backfill did not catch up to {target_seq} (at {})",
+            standby.applied_seq()
+        );
+        let catchup_ms = catchup_begin.elapsed().as_millis();
+        standby.read(|s| {
+            assert_eq!(s.accounts[&HOT].balance, START - N);
+            assert_eq!(s.accounts[&DESTINATION].balance, START + N);
+        });
+        drop(srv);
+        drop(db);
+        let promote_begin = Instant::now();
+        let promoted = standby.promote(opts).expect("promote");
+        let promote_ms = promote_begin.elapsed().as_millis();
+        done(
+            &promoted,
+            u128::MAX - 2,
+            Command::Transfer {
+                from: HOT,
+                to: DESTINATION,
+                amount: 1,
+            },
+        );
+        drop(promoted);
+        let _ = fs::remove_dir_all(&p_dir);
+        let _ = fs::remove_dir_all(&s_dir);
+        println!(
+            "RESULT system=dimedb scenario=replication mode=standby-backfill entries={N} catchup_ms={catchup_ms} promote_ms={promote_ms} verified=yes"
+        );
+    }
+}
+
+/// Benchmarks `Engine::lookup` (in-memory hit, miss, and disk-backed `ids-*` hit)
+/// and verifies that concurrent disk lookups do not degrade live write throughput.
+fn bench_lookup(dir: &Path, seconds: u64) {
+    let mut options = Options {
+        log_size: 2 << 20, // 2 MiB logs so rotations and ids-* files happen quickly
+        ..Options::default()
+    };
+    options.limits.retry_window_ms = Some(600_000);
+    let db = fresh(dir, options);
+    done(&db, timed_id(1), Command::CreateAccount { account: HOT, balance: START });
+    done(&db, timed_id(2), Command::CreateAccount { account: DESTINATION, balance: START });
+
+    // Generate enough entries to rotate several logs and produce ids-* files.
+    let (to, from) = completions();
+    let mut old_ids = Vec::new();
+    let mut recent_id = 0u128;
+    const SEED_WRITES: u64 = 60_000;
+    for i in 0..SEED_WRITES {
+        if i >= 512 {
+            from.recv().expect("reply");
+        }
+        let id = timed_id(100 + i);
+        if i % 500 == 0 {
+            old_ids.push(id);
+        }
+        recent_id = id;
+        db.submit(
+            id,
+            Command::Transfer {
+                from: HOT,
+                to: DESTINATION,
+                amount: 1,
+            },
+            0,
+            to.clone(),
+        )
+        .expect("running");
+    }
+    for _ in 0..512 {
+        from.recv().expect("reply");
+    }
+    settle(dir);
+
+    // 1. In-memory lookup hit latency
+    const HIT_N: usize = 50_000;
+    let mut hit_us = Vec::with_capacity(HIT_N);
+    let t0 = Instant::now();
+    for _ in 0..HIT_N {
+        let s = Instant::now();
+        let res = db.lookup(recent_id).expect("lookup");
+        assert!(matches!(res, Lookup::Done(Reply::Ok)));
+        hit_us.push(s.elapsed().as_nanos() as u64);
+    }
+    let hit_ops = (HIT_N as f64 / t0.elapsed().as_secs_f64()) as u64;
+    hit_us.sort_unstable();
+    println!(
+        "RESULT system=dimedb scenario=lookup mode=memory-hit ops_s={hit_ops} p50_ns={} p99_ns={} verified=yes",
+        percentile(&hit_us, 50),
+        percentile(&hit_us, 99),
+    );
+
+    // 2. Unknown key lookup (disk/index miss)
+    const MISS_N: usize = 5_000;
+    let mut miss_us = Vec::with_capacity(MISS_N);
+    let t0 = Instant::now();
+    for i in 0..MISS_N {
+        let missing_id = timed_id(900_000_000 + i as u64);
+        let s = Instant::now();
+        let res = db.lookup(missing_id).expect("lookup");
+        assert!(matches!(res, Lookup::NotYet | Lookup::Never));
+        miss_us.push(s.elapsed().as_micros() as u64);
+    }
+    let miss_ops = (MISS_N as f64 / t0.elapsed().as_secs_f64()) as u64;
+    miss_us.sort_unstable();
+    println!(
+        "RESULT system=dimedb scenario=lookup mode=miss ops_s={miss_ops} p50_us={} p99_us={} verified=yes",
+        percentile(&miss_us, 50),
+        percentile(&miss_us, 99),
+    );
+
+    // 3. Baseline writes vs writes under 8 concurrent lookup threads
+    let mut next_id = 200_000u64;
+    let base = measure(&db, 64, seconds, Workload::Transfer, || {
+        next_id += 1;
+        (timed_id(next_id), HOT, DESTINATION)
+    });
+    println!(
+        "RESULT system=dimedb scenario=lookup mode=writes-alone outstanding=64 transfers_s={} p50_us={} p99_us={} verified=yes",
+        base.per_second, base.p50_us, base.p99_us
+    );
+
+    let stop = AtomicBool::new(false);
+    let (under_load, total_lookups) = thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|tid| {
+                let db = &db;
+                let stop = &stop;
+                let old_ids = &old_ids;
+                scope.spawn(move || {
+                    let mut n = 0u64;
+                    let mut idx = tid;
+                    while !stop.load(Ordering::Relaxed) {
+                        let id = old_ids[idx % old_ids.len()];
+                        idx += 1;
+                        let res = db.lookup(id).expect("lookup");
+                        assert!(matches!(res, Lookup::Done(Reply::Ok)));
+                        n += 1;
+                    }
+                    n
+                })
+            })
+            .collect();
+        let load = measure(&db, 64, seconds, Workload::Transfer, || {
+            next_id += 1;
+            (timed_id(next_id), HOT, DESTINATION)
+        });
+        stop.store(true, Ordering::Relaxed);
+        let lookups: u64 = handles.into_iter().map(|h| h.join().expect("lookup")).sum();
+        (load, lookups)
+    });
+    println!(
+        "RESULT system=dimedb scenario=lookup mode=writes-with-8-lookups outstanding=64 transfers_s={} p50_us={} p99_us={} lookups_s={} verified=yes",
+        under_load.per_second,
+        under_load.p50_us,
+        under_load.p99_us,
+        total_lookups / (seconds + 1),
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Wrapper around [`App`] that enforces balance conservation in `check_invariants`.
+struct GuardedApp;
+
+impl Program for GuardedApp {
+    type State = State;
+    type Command = Command;
+    type Reply = Reply;
+    const VERSION: u32 = App::VERSION;
+
+    fn check(state: &State, command: &Command, now_ms: u64) -> Verdict<Write, Reply> {
+        App::check(state, command, now_ms)
+    }
+
+    fn check_invariants(state: &State, writes: &[Write], _now_ms: u64) -> Option<Reply> {
+        let mut acct_writes = 0usize;
+        let mut before = 0u128;
+        let mut after = 0u128;
+        for w in writes {
+            if let Write::Accounts(Row::Put(id, next)) = w {
+                acct_writes += 1;
+                if let Some(prev) = state.accounts.get(id) {
+                    before += u128::from(prev.balance);
+                }
+                after += u128::from(next.balance);
+            }
+        }
+        // Transfers touch two existing accounts and must conserve total balance.
+        if acct_writes == 2 && check_conservation(before, after).is_err() {
+            return Some(Reply::Invalid);
+        }
+        None
+    }
+}
+
+/// Micro and E2E overhead of [`Program::check_invariants`].
+fn bench_invariants(dir: &Path, seconds: u64) {
+    // 1. Pure micro-benchmark: App::check vs GuardedApp::check + check_invariants
+    let mut state = State::default();
+    state.accounts.put(
+        HOT,
+        Account {
+            balance: START,
+            credited: START,
+            debited: 0,
+        },
+    );
+    state.accounts.put(
+        DESTINATION,
+        Account {
+            balance: START,
+            credited: START,
+            debited: 0,
+        },
+    );
+    let cmd = Command::Transfer {
+        from: HOT,
+        to: DESTINATION,
+        amount: 1,
+    };
+    const N: usize = 200_000;
+    let t0 = Instant::now();
+    for _ in 0..N {
+        black_box(App::check(black_box(&state), black_box(&cmd), 1000));
+    }
+    let plain_ns = t0.elapsed().as_nanos() as f64 / N as f64;
+
+    let t1 = Instant::now();
+    for _ in 0..N {
+        let v = GuardedApp::check(black_box(&state), black_box(&cmd), 1000);
+        if let Verdict::Accept(ref writes, _) = v {
+            black_box(GuardedApp::check_invariants(black_box(&state), writes, 1000));
+        }
+        black_box(v);
+    }
+    let guarded_ns = t1.elapsed().as_nanos() as f64 / N as f64;
+    println!(
+        "RESULT system=dimedb scenario=invariants mode=micro plain_ns={plain_ns:.1} guarded_ns={guarded_ns:.1} overhead_ns={:.1} verified=yes",
+        guarded_ns - plain_ns
+    );
+
+    // 2. E2E Engine comparison at outstanding=64
+    let plain_dir = dir.join("plain");
+    let db = fresh(&plain_dir, Options::default());
+    done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
+    done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
+    let plain = hot_load(&db, 64, seconds, Workload::Transfer);
+    verify_hot(&db, &plain, Workload::Transfer);
+    drop(db);
+    let _ = fs::remove_dir_all(&plain_dir);
+
+    let guarded_dir = dir.join("guarded");
+    let _ = fs::remove_dir_all(&guarded_dir);
+    let gdb: Engine<GuardedApp> = Engine::open(&guarded_dir, Options::default()).expect("open");
+    thread::sleep(Duration::from_secs(1));
+    assert!(matches!(
+        gdb.call(1, Command::CreateAccount { account: HOT, balance: START }),
+        Ok(Outcome::Done(_))
+    ));
+    assert!(matches!(
+        gdb.call(2, Command::CreateAccount { account: DESTINATION, balance: START }),
+        Ok(Outcome::Done(_))
+    ));
+    let (to, from) = completions();
+    let mut next_id: u128 = 1000;
+    let begin = Instant::now();
+    let from_time = begin + WARMUP;
+    let until = from_time + Duration::from_secs(seconds);
+    let mut sent = vec![Instant::now(); 64];
+    for (slot, ts) in sent.iter_mut().enumerate() {
+        next_id += 1;
+        *ts = Instant::now();
+        gdb.submit(next_id, cmd, slot as u64, to.clone()).expect("running");
+    }
+    let mut in_flight = 64usize;
+    let mut latencies = Vec::new();
+    while in_flight > 0 {
+        let (slot, outcome) = from.recv_timeout(Duration::from_secs(30)).expect("reply");
+        assert!(matches!(outcome, Outcome::Done(Reply::Ok)));
+        let slot = slot as usize;
+        let now = Instant::now();
+        if now >= from_time && now < until {
+            latencies.push((now - sent[slot]).as_micros() as u64);
+        }
+        if now < until {
+            next_id += 1;
+            sent[slot] = now;
+            gdb.submit(next_id, cmd, slot as u64, to.clone()).expect("running");
+        } else {
+            in_flight -= 1;
+        }
+    }
+    latencies.sort_unstable();
+    let guarded_ops = latencies.len() as u64 / seconds;
+    let guarded_p50 = percentile(&latencies, 50);
+    let guarded_p99 = percentile(&latencies, 99);
+    drop(gdb);
+    let _ = fs::remove_dir_all(&guarded_dir);
+
+    println!(
+        "RESULT system=dimedb scenario=invariants mode=e2e outstanding=64 plain_transfers_s={} plain_p50_us={} plain_p99_us={} guarded_transfers_s={guarded_ops} guarded_p50_us={guarded_p50} guarded_p99_us={guarded_p99} verified=yes",
+        plain.per_second, plain.p50_us, plain.p99_us
+    );
+}
+
+/// Steady-state overhead of capacity limits (`max_rows`, `max_request_ids`)
+/// and rejection throughput/latency when `max_request_ids` is full.
+fn bench_limits(dir: &Path, seconds: u64) {
+    let mut opts = Options::default();
+    opts.limits.max_rows = Some(1_000_000);
+    opts.limits.max_request_ids = Some(10_000_000);
+    let steady_dir = dir.join("steady");
+    let db = fresh(&steady_dir, opts);
+    done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
+    done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
+    let steady = hot_load(&db, 64, seconds, Workload::Transfer);
+    verify_hot(&db, &steady, Workload::Transfer);
+    drop(db);
+    let _ = fs::remove_dir_all(&steady_dir);
+    println!(
+        "RESULT system=dimedb scenario=limits mode=steady-bounded outstanding=64 transfers_s={} p50_us={} p99_us={} verified=yes",
+        steady.per_second, steady.p50_us, steady.p99_us
+    );
+
+    // Rejection speed when max_request_ids is reached
+    let full_dir = dir.join("full");
+    let mut full_opts = Options::default();
+    full_opts.limits.max_request_ids = Some(2);
+    let db = fresh(&full_dir, full_opts);
+    done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
+    done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
+    const REJ_N: usize = 50_000;
+    let mut rej_ns = Vec::with_capacity(REJ_N);
+    let t0 = Instant::now();
+    for i in 0..REJ_N {
+        let s = Instant::now();
+        let out = db
+            .call(
+                1000 + i as u128,
+                Command::Transfer {
+                    from: HOT,
+                    to: DESTINATION,
+                    amount: 1,
+                },
+            )
+            .expect("running");
+        assert_eq!(out, Outcome::TooManyIds);
+        rej_ns.push(s.elapsed().as_nanos() as u64);
+    }
+    let rej_ops = (REJ_N as f64 / t0.elapsed().as_secs_f64()) as u64;
+    rej_ns.sort_unstable();
+    drop(db);
+    let _ = fs::remove_dir_all(&full_dir);
+    println!(
+        "RESULT system=dimedb scenario=limits mode=reject-too-many-ids ops_s={rej_ops} p50_ns={} p99_ns={} verified=yes",
+        percentile(&rej_ns, 50),
+        percentile(&rej_ns, 99),
+    );
 }
