@@ -158,17 +158,21 @@ From `wasm/src/bin/wasm-bench.rs` (3 s per point). `DynamicEngine` is the schema
 ## Running the Benchmarks
 
 ```bash
-# Build core + wasm benchmarks
+# Build core + replication + wasm benchmarks
 cargo build --release --bin bench -p dimedb
+cargo build --release -p dimedb-replication --bin repl-bench
 cargo build --release -p dimedb-wasm --bin wasm-bench
 
 # Core & feature benchmarks
 ./target/release/bench run /tmp/dimedb-run 5
 ./target/release/bench recover /tmp/dimedb-recover
-./target/release/bench replication /tmp/dimedb-repl 5
+./target/release/bench feed /tmp/dimedb-feed 5
 ./target/release/bench lookup /tmp/dimedb-lookup 5
 ./target/release/bench invariants /tmp/dimedb-inv 5
 ./target/release/bench limits /tmp/dimedb-lim 5
+
+# Warm standby replication (channel + authenticated TCP + backfill)
+./target/release/repl-bench /tmp/dimedb-repl 5
 
 # Wasm, DynamicEngine, shadow mode & live hot-swap
 cargo build --manifest-path wasm/guest-rules/Cargo.toml --target wasm32-unknown-unknown --release

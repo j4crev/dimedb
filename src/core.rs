@@ -239,7 +239,7 @@ pub struct Publisher<P: Program> {
 }
 
 impl<P: Program> Publisher<P> {
-    pub(crate) fn from_state(state: P::State, seq: u64) -> Self {
+    pub fn from_state(state: P::State, seq: u64) -> Self {
         Publisher { state, seq }
     }
 

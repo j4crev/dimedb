@@ -1,43 +1,36 @@
-//! Log shipping and warm standby replication.
+//! Asynchronous log shipping and warm standby replication for dimeDB.
 //!
 //! Because dimeDB's log records committed row writes (results, not commands),
-//! a standby replica never runs [`Program::check`]: it persists the shipped
-//! log batches to its own directory, applies the decoded row writes directly
-//! to its in-memory state, serves reads, and can be promoted into a live
-//! writable [`Engine`] with [`Standby::promote`].
+//! a standby replica never runs [`Program::check`]: it persists shipped log
+//! batches to its own directory, applies decoded row writes directly to its
+//! in-memory state, serves reads, and can be promoted into a live writable
+//! [`Engine`] with [`Standby::promote`].
+//!
+//! This crate lives outside the core `dimedb` crate so that embedding `dimedb`
+//! locally pulls in zero networking or replication-server code.
 
 use std::io::{self, Read, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::core::{Faults, Publisher};
-use crate::disk::{Dir, FileDir};
-use crate::engine::{Engine, Options};
-use crate::log::{self, OpenError};
-use crate::program::Program;
-use crate::store::{self, Store};
-use crate::wire::{Reader, put_u32, put_u64};
+use dimedb::core::Publisher;
+use dimedb::disk::FileDir;
+use dimedb::engine::{Engine, Options};
+use dimedb::log::{self, OpenError};
+use dimedb::program::Program;
+use dimedb::store::{self, Store};
+use dimedb::wire::{Reader, put_u32, put_u64};
 
-/// One committed batch shipped from a primary to a standby.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShipBatch {
-    pub first_seq: u64,
-    pub count: u32,
-    pub time_ms: u64,
-    pub payload: Vec<u8>,
-}
+pub use dimedb::{BatchReceiver, LogShipper, ShipBatch};
 
 const SHIP_MAGIC: u32 = u32::from_le_bytes(*b"dshp");
 const AUTH_MAGIC: [u8; 4] = *b"daut";
 const MAX_AUTH_TOKEN_LEN: usize = 1024;
-/// Bounded per-standby channel capacity; slow standbys are disconnected so they
-/// cannot stall the primary or exhaust memory, and backfill on reconnect.
-const SHIPPER_CHANNEL_CAP: usize = 256;
 
 /// Constant-time byte slice equality for authentication tokens.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -90,81 +83,71 @@ fn read_exact_interruptible(
     Ok(true)
 }
 
-impl ShipBatch {
-    pub fn last_seq(&self) -> u64 {
-        if self.count == 0 {
-            self.first_seq.saturating_sub(1)
-        } else {
-            self.first_seq + u64::from(self.count) - 1
-        }
-    }
+/// Writes a length-prefixed, CRC32C-checked replication frame for `batch` to `w`.
+pub fn write_batch(batch: &ShipBatch, w: &mut impl io::Write) -> io::Result<()> {
+    let mut body = Vec::with_capacity(20 + batch.payload.len());
+    put_u64(&mut body, batch.first_seq);
+    put_u32(&mut body, batch.count);
+    put_u64(&mut body, batch.time_ms);
+    body.extend_from_slice(&batch.payload);
+    let crc = crc32c::crc32c(&body);
 
-    /// Writes a length-prefixed, CRC32C-checked frame to `w`.
-    pub fn write_to(&self, w: &mut impl io::Write) -> io::Result<()> {
-        let mut body = Vec::with_capacity(20 + self.payload.len());
-        put_u64(&mut body, self.first_seq);
-        put_u32(&mut body, self.count);
-        put_u64(&mut body, self.time_ms);
-        body.extend_from_slice(&self.payload);
-        let crc = crc32c::crc32c(&body);
+    let mut head = Vec::with_capacity(12);
+    put_u32(&mut head, SHIP_MAGIC);
+    put_u32(&mut head, body.len() as u32);
+    put_u32(&mut head, crc);
+    w.write_all(&head)?;
+    w.write_all(&body)?;
+    w.flush()
+}
 
-        let mut head = Vec::with_capacity(12);
-        put_u32(&mut head, SHIP_MAGIC);
-        put_u32(&mut head, body.len() as u32);
-        put_u32(&mut head, crc);
-        w.write_all(&head)?;
-        w.write_all(&body)?;
-        w.flush()
-    }
+/// Reads one replication frame from `r`. Returns `Ok(None)` on clean EOF.
+pub fn read_batch(r: &mut impl io::Read) -> io::Result<Option<ShipBatch>> {
+    let never_stop = AtomicBool::new(false);
+    read_batch_interruptible(r, &never_stop)
+}
 
-    /// Reads one frame from `r`. Returns `Ok(None)` on clean EOF.
-    pub fn read_from(r: &mut impl io::Read) -> io::Result<Option<Self>> {
-        let never_stop = AtomicBool::new(false);
-        Self::read_from_interruptible(r, &never_stop)
+/// Reads one frame from `r`, tolerating `WouldBlock`/`TimedOut` without
+/// losing frame alignment and stopping cleanly when `stop` is set.
+fn read_batch_interruptible(
+    r: &mut impl io::Read,
+    stop: &AtomicBool,
+) -> io::Result<Option<ShipBatch>> {
+    let mut head = [0u8; 12];
+    if !read_exact_interruptible(r, &mut head, stop, true)? {
+        return Ok(None);
     }
-
-    /// Reads one frame from `r`, tolerating `WouldBlock`/`TimedOut` without
-    /// losing frame alignment and stopping cleanly when `stop` is set.
-    fn read_from_interruptible(
-        r: &mut impl io::Read,
-        stop: &AtomicBool,
-    ) -> io::Result<Option<Self>> {
-        let mut head = [0u8; 12];
-        if !read_exact_interruptible(r, &mut head, stop, true)? {
-            return Ok(None);
-        }
-        let mut hr = Reader::new(&head);
-        let magic = hr.u32().unwrap();
-        let len = hr.u32().unwrap() as usize;
-        let crc = hr.u32().unwrap();
-        if magic != SHIP_MAGIC || len < 20 || len > log::MAX_BATCH + 64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid replication frame header",
-            ));
-        }
-        let mut body = vec![0u8; len];
-        if !read_exact_interruptible(r, &mut body, stop, false)? {
-            return Ok(None);
-        }
-        if crc32c::crc32c(&body) != crc {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "replication frame checksum mismatch",
-            ));
-        }
-        let mut br = Reader::new(&body);
-        let first_seq = br.u64().unwrap();
-        let count = br.u32().unwrap();
-        let time_ms = br.u64().unwrap();
-        let payload = body[20..].to_vec();
-        Ok(Some(ShipBatch {
-            first_seq,
-            count,
-            time_ms,
-            payload,
-        }))
+    let mut hr = Reader::new(&head);
+    let magic = hr.u32().unwrap();
+    let len = hr.u32().unwrap() as usize;
+    let crc = hr.u32().unwrap();
+    if magic != SHIP_MAGIC || !(20..=log::MAX_BATCH + 64).contains(&len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid replication frame header",
+        ));
     }
+    let mut body = vec![0u8; len];
+    if !read_exact_interruptible(r, &mut body, stop, false)? {
+        return Ok(None);
+    }
+    if crc32c::crc32c(&body) != crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "replication frame checksum mismatch",
+        ));
+    }
+    let mut br = Reader::new(&body);
+    let first_seq = br.u64().unwrap();
+    let count = br.u32().unwrap();
+    let time_ms = br.u64().unwrap();
+    let payload = body[20..].to_vec();
+    Ok(Some(ShipBatch {
+        first_seq,
+        count,
+        time_ms,
+        payload,
+    }))
 }
 
 /// Configuration for [`ReplicationServer`].
@@ -192,36 +175,13 @@ impl Default for ReplicationConfig {
     }
 }
 
-/// Receives committed [`ShipBatch`]es from a primary engine over a bounded
-/// in-process channel.
-pub struct ReplicationReceiver {
-    rx: Receiver<ShipBatch>,
-}
-
-impl ReplicationReceiver {
-    pub(crate) fn channel() -> (SyncSender<ShipBatch>, Self) {
-        let (tx, rx) = mpsc::sync_channel(SHIPPER_CHANNEL_CAP);
-        (tx, ReplicationReceiver { rx })
-    }
-
-    pub fn recv(&self) -> Result<ShipBatch, mpsc::RecvError> {
-        self.rx.recv()
-    }
-
-    pub fn try_recv(&self) -> Result<ShipBatch, mpsc::TryRecvError> {
-        self.rx.try_recv()
-    }
-
-    pub fn recv_timeout(&self, timeout: Duration) -> Result<ShipBatch, mpsc::RecvTimeoutError> {
-        self.rx.recv_timeout(timeout)
-    }
-}
-
 /// A TCP log-shipping server attached to a primary [`Engine`].
 ///
 /// Protocol (per connected standby):
-/// 1. Standby sends its current `applied_seq: u64` (8 bytes LE).
-/// 2. Server backfills any committed batches from its logs with
+/// 1. If `auth_token` is configured, standby sends `b"daut"`, 2-byte LE token
+///    length, and token bytes.
+/// 2. Standby sends its current `applied_seq: u64` (8 bytes LE).
+/// 3. Server backfills any committed batches from its logs with
 ///    `last_seq > applied_seq`, then streams live batches as they flush.
 pub struct ReplicationServer {
     addr: SocketAddr,
@@ -230,6 +190,32 @@ pub struct ReplicationServer {
 }
 
 impl ReplicationServer {
+    /// Starts a TCP log-shipping server for `engine` on `addr` (e.g.
+    /// `"127.0.0.1:0"`) with default [`ReplicationConfig`]. Non-loopback
+    /// addresses require [`ReplicationServer::bind_with`] with an `auth_token`.
+    pub fn bind<P: Program>(engine: &Engine<P>, addr: &str) -> io::Result<Self> {
+        Self::bind_with(engine, addr, ReplicationConfig::default())
+    }
+
+    /// Starts a TCP log-shipping server for `engine` on `addr` with the given
+    /// [`ReplicationConfig`].
+    pub fn bind_with<P: Program>(
+        engine: &Engine<P>,
+        addr: &str,
+        config: ReplicationConfig,
+    ) -> io::Result<Self> {
+        Self::from_shipper(engine.log_shipper(), addr, config)
+    }
+
+    /// Starts a TCP log-shipping server from an existing [`LogShipper`] handle.
+    pub fn from_shipper(
+        shipper: LogShipper,
+        addr: &str,
+        config: ReplicationConfig,
+    ) -> io::Result<Self> {
+        start_tcp_server(addr, config, shipper)
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
@@ -271,17 +257,11 @@ impl Drop for ConnGuard {
     }
 }
 
-/// Starts a TCP log-shipping server serving `dir` and live batches from
-/// `subscribe`.
-pub(crate) fn start_tcp_server<D>(
+fn start_tcp_server(
     addr: &str,
     config: ReplicationConfig,
-    dir: D,
-    subscribe: Arc<dyn Fn() -> ReplicationReceiver + Send + Sync>,
-) -> io::Result<ReplicationServer>
-where
-    D: Dir + Clone + Send + Sync + 'static,
-{
+    shipper: LogShipper,
+) -> io::Result<ReplicationServer> {
     let listener = TcpListener::bind(addr)?;
     let local_addr = listener.local_addr()?;
     if !local_addr.ip().is_loopback()
@@ -329,8 +309,7 @@ where
                     continue;
                 }
                 let guard = ConnGuard(active_conns.clone());
-                let dir = dir.clone();
-                let subscribe = subscribe.clone();
+                let shipper = shipper.clone();
                 let auth_token = auth_token.clone();
                 let stop_client = stop_flag.clone();
                 if thread::Builder::new()
@@ -339,8 +318,7 @@ where
                         let _guard = guard;
                         let _ = serve_client(
                             &mut stream,
-                            &dir,
-                            &subscribe,
+                            &shipper,
                             auth_token.as_deref(),
                             handshake_timeout,
                             write_timeout,
@@ -360,10 +338,9 @@ where
     })
 }
 
-fn serve_client<D: Dir>(
+fn serve_client(
     stream: &mut TcpStream,
-    dir: &D,
-    subscribe: &Arc<dyn Fn() -> ReplicationReceiver + Send + Sync>,
+    shipper: &LogShipper,
     expected_token: Option<&[u8]>,
     handshake_timeout: Duration,
     write_timeout: Duration,
@@ -404,24 +381,14 @@ fn serve_client<D: Dir>(
 
     // Register live rx only after authentication succeeds, and before scanning
     // logs on disk so nothing committed in between can be missed.
-    let rx = subscribe();
+    let rx = shipper.subscribe();
 
-    if let Ok(raw) = store::read_raw_database(dir) {
-        for (_gen, _first, frames) in raw.logs {
-            for frame in frames {
-                if stop.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                let batch = ShipBatch {
-                    first_seq: frame.first_seq,
-                    count: frame.count,
-                    time_ms: frame.time_ms,
-                    payload: frame.payload,
-                };
-                if batch.count > 0 && batch.last_seq() > from_seq {
-                    batch.write_to(stream)?;
-                }
+    if let Ok(batches) = shipper.backfill(from_seq) {
+        for batch in batches {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
             }
+            write_batch(&batch, stream)?;
         }
     }
 
@@ -432,7 +399,7 @@ fn serve_client<D: Dir>(
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(batch) => {
                 if batch.count > 0 && batch.last_seq() > from_seq {
-                    batch.write_to(stream)?;
+                    write_batch(&batch, stream)?;
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -457,18 +424,15 @@ impl<P: Program> Standby<P> {
     /// Opens (or creates) a standby database in `dir`.
     ///
     /// To bootstrap a standby from a running primary with existing history,
-    /// first take a [`Engine::backup`] to `dir`, then open `Standby::open(dir, options)`.
+    /// first take an [`Engine::backup`] to `dir`, then open `Standby::open(dir, options)`.
     pub fn open(dir: &Path, options: Options) -> Result<Self, OpenError> {
         let file_dir = FileDir::open(dir)?;
-        let store::Recovered { store, image } = store::open::<P, FileDir>(
+        let store::ReplayStore { store, state, seq } = store::open_for_replay::<P, FileDir>(
             file_dir,
             options.log_size,
             options.limits.retry_window_ms,
-            Faults::default(),
         )?;
-        let seq = image.seq;
-        let mut publisher = Publisher::from_state(image.state, seq);
-        let _ = &mut publisher;
+        let publisher = Publisher::from_state(state, seq);
         Ok(Standby {
             dir_path: dir.to_path_buf(),
             store: Arc::new(Mutex::new(Some(store))),
@@ -498,9 +462,8 @@ impl<P: Program> Standby<P> {
         apply_batch_inner::<P>(&self.store, &self.published, &self.applied_seq, batch)
     }
 
-    /// Spawns a background thread that follows an in-process
-    /// [`ReplicationReceiver`].
-    pub fn follow_channel(&mut self, rx: ReplicationReceiver) {
+    /// Spawns a background thread that follows an in-process [`BatchReceiver`].
+    pub fn follow_channel(&mut self, rx: BatchReceiver) {
         self.stop_follower();
         self.stop.store(false, Ordering::Release);
         let store = self.store.clone();
@@ -575,7 +538,7 @@ impl<P: Program> Standby<P> {
                         if stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
-                        match ShipBatch::read_from_interruptible(&mut stream, &stop) {
+                        match read_batch_interruptible(&mut stream, &stop) {
                             Ok(Some(batch)) => {
                                 apply_batch_inner::<P>(&store, &published, &applied_seq, &batch)?;
                             }
@@ -652,8 +615,7 @@ fn apply_batch_inner<P: Program>(
     // Decode all writes first so we never persist an unreadable batch.
     let mut r = Reader::new(&batch.payload);
     let mut changes = Vec::new();
-    let mut expected_seq = batch.first_seq;
-    for _ in 0..batch.count {
+    for expected_seq in (batch.first_seq..).take(batch.count as usize) {
         let entry = log::decode_entry::<P>(&mut r).ok_or_else(|| {
             OpenError::Corrupt(format!(
                 "unreadable replicated entry at seq {expected_seq}"
@@ -666,7 +628,6 @@ fn apply_batch_inner<P: Program>(
             )));
         }
         changes.extend(entry.changes);
-        expected_seq += 1;
     }
     if !r.is_empty() {
         return Err(OpenError::Corrupt(

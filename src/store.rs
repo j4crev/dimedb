@@ -1152,6 +1152,28 @@ pub(crate) struct Recovered<P: Program, D: Dir> {
     pub image: Image<P>,
 }
 
+/// Recovered storage and state for read-only log replay (e.g. a standby replica
+/// in `dimedb-replication`).
+pub struct ReplayStore<P: Program, D: Dir> {
+    pub store: Store<D>,
+    pub state: P::State,
+    pub seq: u64,
+}
+
+/// Opens a database directory for log replay without constructing a writer.
+pub fn open_for_replay<P: Program, D: Dir>(
+    dir: D,
+    log_size: u64,
+    window: Option<u64>,
+) -> Result<ReplayStore<P, D>, OpenError> {
+    let Recovered { store, image } = open::<P, D>(dir, log_size, window, Faults::default())?;
+    Ok(ReplayStore {
+        store,
+        state: image.state,
+        seq: image.seq,
+    })
+}
+
 /// Recovers a database, creating an empty one if there is none. On success,
 /// everything in the image is on stable storage.
 pub(crate) fn open<P: Program, D: Dir>(

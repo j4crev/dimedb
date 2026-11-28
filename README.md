@@ -2,19 +2,29 @@
 
 **D**urable **I**n-**M**emory **E**mbedded **D**ata**B**ase.
 
-A durable, in-memory transactional state machine that runs inside your process,
-with no query language, protocol, or database server boundary. Business rules
-can be compiled directly into a Rust binary or loaded from `dimedb.toml` and
-hot-swapped in-process as sandboxed WebAssembly modules (`dimedb-wasm`). This
+A durable, in-memory transactional state machine embedded directly inside your
+Rust process, with two dependencies (`crc32c` and `dimedb-derive`), zero
+networking, and no query language, protocol, or database server boundary. This
 is a prototype.
+
+### Core embedded library
 
 | Folder | What it holds |
 |---|---|
-| [`src/`](src/lib.rs) | The database: the `dimedb` library |
-| [`derive/`](derive/src/lib.rs) | `#[derive(Encode, Decode, Tables)]` with compile-time layout fingerprinting |
-| [`cli/`](cli/src/main.rs) | The `dimedb` CLI (`diff`, `plan`, `gen`, `export`, `feed`) and `dimedb.toml` schema tooling |
-| [`wasm/`](wasm/src/lib.rs) | Generic WebAssembly rule runtime (`dimedb-wasm`), hot-swap, and shadow mode |
-| [`http/`](http/src/lib.rs) | An HTTP server for the example application, for demos and benchmarks |
+| [`src/`](src/lib.rs) | The embedded database engine (`dimedb` crate): WAL, sliced snapshots, idempotency, invariants, change feed |
+| [`derive/`](derive/src/lib.rs) | `#[derive(Encode, Decode, Tables)]` with compile-time layout fingerprinting (`dimedb-derive`) |
+
+### Optional layers & tools
+
+Built on top of the embedded core without pulling networking, Wasm, or CLI
+dependencies into `dimedb`:
+
+| Folder | What it holds |
+|---|---|
+| [`replication/`](replication/src/lib.rs) | Asynchronous TCP log shipping and warm `Standby` replicas (`dimedb-replication`) |
+| [`wasm/`](wasm/src/lib.rs) | Sandboxed WebAssembly rules, hot-swap, shadow mode, and schema-driven `DynamicEngine` (`dimedb-wasm`) |
+| [`cli/`](cli/src/main.rs) | The `dimedb` CLI (`diff`, `plan`, `gen`, `export`, `feed`) and `dimedb.toml` schema tooling (`dimedb-cli`) |
+| [`http/`](http/src/lib.rs) | An HTTP server for the example application, for demos and benchmarks (`dimedb-http`) |
 | [`examples/axum/`](examples/axum/src/main.rs) | The database inside an ordinary web application |
 | [`bench/`](bench) | Benchmarks; `bench/rivals/` does the same work on other databases |
 
@@ -32,18 +42,18 @@ server had 2 of the CPUs. Reopening is from
 | One application process owns the data | Several application servers must write to it, or you need automatic failover with consensus |
 | Many small writes are guarded by business rules (no overspending, holds that expire), each decided against the newest state | You need ad-hoc queries or SQL inside the engine (offline export to SQLite/JSONL and a change feed are available instead) |
 | Clients retry, and a request ID must be applied at most once | The format will change without a clean close: a new version opens only [what the old one closed](#changing-the-program) |
-| Many writes arrive at once and share flushes: about 345,000 to 400,000 transfers a second in-process between random accounts (up to 770,000 when most share two accounts), 113,000 to 128,000 over HTTP | Synchronous replication or automatic failover is required (log shipping to a warm standby is asynchronous). This is a prototype, so keep no real data in it |
-| Reads are frequent: 157,000 to 187,000 a second over HTTP | Cold-restarting a single instance with a lot of data must be instant: reopening 10 million accounts took 2.8 to 4 s with 64 MiB logs and 4.8 to 4.9 s with 1 GiB logs, or 5.3 to 5.5 s after the suite's loads, which leave more to read (rule-only deploys can hot-swap via [`dimedb-wasm`](wasm/src/lib.rs) without restarting, and process deploys can cut over to a warm `Standby`) |
+| Many writes arrive at once and share flushes: about 345,000 to 400,000 transfers a second in-process between random accounts (up to 770,000 when most share two accounts), 113,000 to 128,000 over HTTP | Synchronous replication or automatic failover is required (asynchronous log shipping to a warm standby is available via the optional [`dimedb-replication`](replication/src/lib.rs) crate). This is a prototype, so keep no real data in it |
+| Reads are frequent: 157,000 to 187,000 a second over HTTP | Cold-restarting a single instance with a lot of data must be instant: reopening 10 million accounts took 2.8 to 4 s with 64 MiB logs and 4.8 to 4.9 s with 1 GiB logs, or 5.3 to 5.5 s after the suite's loads, which leave more to read (rule-only deploys can hot-swap via [`dimedb-wasm`](wasm/src/lib.rs) without restarting, and process deploys can cut over to a warm `Standby` via [`dimedb-replication`](replication/src/lib.rs)) |
 | Delay matters at moderate load: 99th percentile 1.2 to 1.4 ms for transfers at 10,000 a second over HTTP | Writes come one at a time, each waiting for the last: every one pays for a flush, about 4,300 to 4,800 a second in-process and 3,000 to 3,400 over HTTP |
 | You want no database server to install, run or talk to | Multiple processes must write to the files directly, or you need authentication or TLS built in (rules in other languages can compile to Wasm via `dimedb-wasm`, and downstream consumers can use the change feed or SQLite/JSONL export) |
 
 ## What dimeDB will not become
 
-The constraints are the point. dimeDB will not get:
+The constraints are the point. The core `dimedb` crate will not get:
 
 - data larger than memory;
-- multi-writer sharing or automatic failover with consensus (asynchronous log shipping to a warm standby is supported);
-- SQL, ad-hoc queries or reporting inside the engine (a change feed and export to SQLite/JSONL are supported);
+- multi-writer sharing, consensus, or built-in networking (asynchronous log shipping to a warm standby lives in the separate [`dimedb-replication`](replication/src/lib.rs) crate);
+- SQL, ad-hoc queries or reporting inside the engine (a change feed and offline `dimedb export` to SQLite/JSONL are available instead);
 - authentication, TLS, or HTTP/2.
 
 [The roadmap](docs/roadmap.md) says why, and which weaknesses we do mean to fix.
@@ -415,17 +425,21 @@ Offline readers can scan a directory's logs directly with `feed::read_feed` or
 `feed::visit_feed`. When no subscribers are attached, publishing pays only a
 single relaxed atomic load.
 
-### Log shipping and warm standby
+### Log shipping and warm standby (`dimedb-replication`)
 
 Because logs store committed row writes rather than commands, a standby replica
-applies writes directly without running `Program::check`
-([`src/replication.rs`](src/replication.rs)):
+applies writes directly without running `Program::check`. TCP log shipping and
+`Standby` live in the separate [`dimedb-replication`](replication/src/lib.rs)
+crate so the core `dimedb` library stays purely embedded with no networking
+code; the core only exposes a transport-agnostic `Engine::log_shipper()` /
+`Engine::attach_shipper()` hook:
 
 ```rust
-use dimedb::{Options, ReplicationConfig, Standby};
+use dimedb::Options;
+use dimedb_replication::{ReplicationConfig, ReplicationServer, Standby};
 
 // Loopback (auth_token optional):
-let server = primary.listen_replication("127.0.0.1:9000")?;
+let server = ReplicationServer::bind(&primary, "127.0.0.1:9000")?;
 primary.backup("data/standby".as_ref())?;
 
 let mut standby = Standby::<App>::open("data/standby".as_ref(), Options::default())?;
@@ -436,7 +450,7 @@ let balance = standby.read(|s| s.accounts[&7].balance);
 let new_primary: Engine<App> = standby.promote(Options::default())?;
 ```
 
-For non-loopback binds, `Engine::listen_replication_with` requires a non-empty
+For non-loopback binds, `ReplicationServer::bind_with` requires a non-empty
 pre-shared `ReplicationConfig::auth_token` (matched in constant time via
 `Standby::follow_tcp_with_token`), enforces `max_connections` (default 16) and
 handshake/write timeouts, and ships live batches over a bounded channel so a
@@ -750,10 +764,11 @@ SQLite, Postgres and Redis have not been run again since.
   checked automatically. Tables added, and enum variants reordered with the same
   tags, are harmless.
 - **Asynchronous replication only.** `Engine::backup` makes a point-in-time
-  copy, and log shipping to a `Standby` keeps a warm second copy and supports
-  explicit promotion (`Standby::promote`), but replication is asynchronous with
-  no automatic failover or consensus. The HTTP server and the axum example do
-  not expose backups or replication yet.
+  copy, and the optional [`dimedb-replication`](replication/src/lib.rs) crate
+  ships committed batches to a warm `Standby` with explicit promotion
+  (`Standby::promote`), but replication is asynchronous with no automatic
+  failover or consensus. The HTTP server and the axum example do not expose
+  backups or replication yet.
 - Every open appends a copy of the last batch, which uses space and can grow a
   log past its size. It also rewrites the unused part of that log, so large logs
   open slowly.
