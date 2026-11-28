@@ -622,6 +622,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dimedb-replication"
+version = "0.2.0"
+dependencies = [
+ "crc32c",
+ "dimedb",
+]
+
+[[package]]
 name = "dimedb-wasm"
 version = "0.2.0"
 dependencies = [

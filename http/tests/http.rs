@@ -8,9 +8,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{FakeDir, Rng};
 use dimedb::{Engine, Options};
@@ -724,9 +724,11 @@ fn answered_requests_survive_kill_9() {
             assert_eq!(Client::new(address).post("/accounts", 1, new).0, 200);
         }
         let stop = Arc::new(AtomicBool::new(false));
+        let done_count = Arc::new(AtomicUsize::new(0));
         let threads: Vec<_> = (0..16u128)
             .map(|t| {
                 let stop = stop.clone();
+                let done_count = done_count.clone();
                 std::thread::spawn(move || {
                     let mut c = Client::new(address);
                     let mut replies = Vec::new();
@@ -742,6 +744,7 @@ fn answered_requests_survive_kill_9() {
                         match c.reply_to(false) {
                             Some(r) => {
                                 assert_eq!(r.status, 200);
+                                done_count.fetch_add(1, Ordering::Relaxed);
                                 replies.push((key, r.body));
                             }
                             None => return (i + 1, replies),
@@ -751,7 +754,13 @@ fn answered_requests_survive_kill_9() {
                 })
             })
             .collect();
-        std::thread::sleep(Duration::from_millis(200));
+        let min_end = Instant::now() + Duration::from_millis(200);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (Instant::now() < min_end || done_count.load(Ordering::Relaxed) <= 100)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         server.kill();
         stop.store(true, Ordering::Relaxed);
         let mut replies = Vec::new();

@@ -9,7 +9,8 @@
 //!   to disk.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::time::Duration;
 
 use crate::core::Faults;
@@ -176,4 +177,109 @@ impl<P: Program> FeedSubscription<P> {
             }
         }
     }
+}
+
+/// Bounded per-shipper channel capacity; slow consumers are disconnected rather
+/// than stalling the primary or exhausting memory.
+const SHIPPER_CHANNEL_CAP: usize = 256;
+
+/// One committed WAL batch emitted by an [`crate::Engine`] after `fsync`.
+///
+/// Transport-agnostic building block for external log shippers such as
+/// `dimedb-replication`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShipBatch {
+    pub first_seq: u64,
+    pub count: u32,
+    pub time_ms: u64,
+    pub payload: Vec<u8>,
+}
+
+impl ShipBatch {
+    pub fn last_seq(&self) -> u64 {
+        if self.count == 0 {
+            self.first_seq.saturating_sub(1)
+        } else {
+            self.first_seq + u64::from(self.count) - 1
+        }
+    }
+}
+
+/// Receives committed [`ShipBatch`]es from a primary engine over a bounded
+/// in-process channel.
+pub struct BatchReceiver {
+    rx: Receiver<ShipBatch>,
+}
+
+impl BatchReceiver {
+    pub(crate) fn channel() -> (SyncSender<ShipBatch>, Self) {
+        let (tx, rx) = mpsc::sync_channel(SHIPPER_CHANNEL_CAP);
+        (tx, BatchReceiver { rx })
+    }
+
+    pub fn recv(&self) -> Result<ShipBatch, RecvError> {
+        self.rx.recv()
+    }
+
+    pub fn try_recv(&self) -> Result<ShipBatch, TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<ShipBatch, RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+}
+
+type SubscribeBatches = Arc<dyn Fn() -> BatchReceiver + Send + Sync>;
+type BackfillBatches = Arc<dyn Fn(u64) -> Result<Vec<ShipBatch>, OpenError> + Send + Sync>;
+
+/// A cloneable, transport-agnostic handle to an [`crate::Engine`]'s committed
+/// WAL batches (both live and on-disk backfill).
+///
+/// Used by external crates such as `dimedb-replication` to build network log
+/// shipping without pulling networking into the embedded core crate.
+#[derive(Clone)]
+pub struct LogShipper {
+    subscribe: SubscribeBatches,
+    backfill: BackfillBatches,
+}
+
+impl LogShipper {
+    pub(crate) fn new(subscribe: SubscribeBatches, backfill: BackfillBatches) -> Self {
+        LogShipper {
+            subscribe,
+            backfill,
+        }
+    }
+
+    /// Subscribes to live committed [`ShipBatch`]es as they flush.
+    pub fn subscribe(&self) -> BatchReceiver {
+        (self.subscribe)()
+    }
+
+    /// Reads committed [`ShipBatch`]es from the engine's on-disk logs whose
+    /// `last_seq() > from_seq`, in log order.
+    pub fn backfill(&self, from_seq: u64) -> Result<Vec<ShipBatch>, OpenError> {
+        (self.backfill)(from_seq)
+    }
+}
+
+/// Reads committed [`ShipBatch`]es from `dir` with `last_seq() > from_seq`.
+pub(crate) fn read_raw_batches<D: Dir>(dir: &D, from_seq: u64) -> Result<Vec<ShipBatch>, OpenError> {
+    let raw = store::read_raw_database(dir)?;
+    let mut out = Vec::new();
+    for (_gen, _first, frames) in raw.logs {
+        for frame in frames {
+            let batch = ShipBatch {
+                first_seq: frame.first_seq,
+                count: frame.count,
+                time_ms: frame.time_ms,
+                payload: frame.payload,
+            };
+            if batch.count > 0 && batch.last_seq() > from_seq {
+                out.push(batch);
+            }
+        }
+    }
+    Ok(out)
 }

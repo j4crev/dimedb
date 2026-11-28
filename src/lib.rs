@@ -32,17 +32,18 @@
 //! - Anything a reader saw survives a crash.
 //!
 //! [`Engine::backup`] copies the data while it runs. [`Engine::subscribe`]
-//! and [`feed`] stream committed changes in sequence order. [`replication`]
-//! ships committed log batches over channels or TCP to a warm [`Standby`] that
-//! serves reads and can be promoted with [`Standby::promote`]. [`invariants`]
-//! provides reusable checks enforced via [`Program::check_invariants`], and
-//! [`Engine::set_checker`] hot-swaps rule evaluators (such as `dimedb-wasm`)
-//! without restarting.
+//! and [`feed`] stream committed changes in sequence order, and
+//! [`Engine::log_shipper`] exposes a transport-agnostic hook for external
+//! replication crates. [`invariants`] provides reusable checks enforced via
+//! [`Program::check_invariants`], and [`Engine::set_checker`] swaps rule
+//! evaluators (such as `dimedb-wasm`) without restarting.
 //!
-//! This crate is the database alone. The `dimedb-cli` crate adds `dimedb.toml`
-//! schema tooling (`diff`, `plan`, `gen`, `export`, `feed`), `dimedb-wasm`
-//! runs rules in WebAssembly with shadow mode, and `dimedb-http` is an HTTP
-//! server for the example application used by the benchmarks.
+//! This crate is the embedded database engine alone, with no networking or
+//! query server. Optional ecosystem crates build on top of it:
+//! - `dimedb-replication`: asynchronous TCP log shipping and warm `Standby` replicas
+//! - `dimedb-wasm`: sandboxed WebAssembly rules, hot-swap, shadow mode, and `DynamicEngine`
+//! - `dimedb-cli`: `dimedb.toml` schema tooling (`diff`, `plan`, `gen`, `export`, `feed`)
+//! - `dimedb-http`: an HTTP server for the example application used by the benchmarks
 
 // So that the derives, which name `::dimedb`, work in this crate too.
 extern crate self as dimedb;
@@ -55,7 +56,6 @@ pub mod feed;
 pub mod invariants;
 pub mod log;
 pub mod program;
-pub mod replication;
 pub mod store;
 pub mod table;
 pub mod wire;
@@ -65,12 +65,9 @@ pub use crate::engine::{
     BackupError, Completion, Engine, Lookup, LookupError, Lookups, Options, Pending, Sink, Stopped,
     Submission, completions,
 };
-pub use crate::feed::{ChangeEvent, FeedSubscription};
+pub use crate::feed::{BatchReceiver, ChangeEvent, FeedSubscription, LogShipper, ShipBatch};
 pub use crate::invariants::{Hold, InvariantError};
 pub use crate::program::{Program, Verdict, Write};
-pub use crate::replication::{
-    ReplicationConfig, ReplicationReceiver, ReplicationServer, ShipBatch, Standby,
-};
 pub use crate::store::{Copied, OpenTimes, SnapshotPolicy, StoredSchema};
 pub use crate::table::{Chunk, IndexBy, Row, Table, Tables};
 pub use crate::wire::{Decode, Encode};

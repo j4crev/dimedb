@@ -34,7 +34,7 @@ jobs:
         run: cargo clippy --workspace --all-targets
 
       - name: Check rustdoc
-        run: cargo doc --no-deps -p dimedb -p dimedb-derive -p dimedb-wasm
+        run: cargo doc --no-deps -p dimedb -p dimedb-derive -p dimedb-replication -p dimedb-wasm
 
   sim-long:
     name: Crash simulator (100k runs)

@@ -9,9 +9,7 @@
 //! bench spread <dir> <accounts> [seconds]
 //!                                transfers between distinct random accounts
 //! bench run-debit / spread-debit single-account debits for comparisons with rivals
-//! bench replication <dir> [seconds]
-//!                                primary overhead of change feed and warm standby (channel + TCP),
-//!                                plus standby catch-up and promote latency
+//! bench feed <dir> [seconds]     primary overhead of live change feed (`Engine::subscribe`)
 //! bench lookup <dir> [seconds]   in-memory & disk-backed lookup latency, and write p99 under
 //!                                concurrent lookups
 //! bench invariants <dir> [seconds]
@@ -49,8 +47,8 @@ use dimedb::invariants::check_conservation;
 use dimedb::log::{self, Entry};
 use dimedb::wire::Reader;
 use dimedb::{
-    Decode, Encode, Engine, Limits, Lookup, Options, Outcome, Program, ReplicationConfig, Row,
-    Standby, Tables, Verdict, completions,
+    Decode, Encode, Engine, Limits, Lookup, Options, Outcome, Program, Row, Tables, Verdict,
+    completions,
 };
 
 const START: u64 = 1_000_000_000_000;
@@ -83,8 +81,8 @@ fn main() {
             }
             spread(Path::new(dir), accounts, duration(seconds), workload);
         }
-        ["replication", dir, seconds @ ..] if seconds.len() <= 1 => {
-            bench_replication(Path::new(dir), duration(seconds));
+        ["feed", dir, seconds @ ..] if seconds.len() <= 1 => {
+            bench_feed(Path::new(dir), duration(seconds));
         }
         ["lookup", dir, seconds @ ..] if seconds.len() <= 1 => {
             bench_lookup(Path::new(dir), duration(seconds));
@@ -99,7 +97,7 @@ fn main() {
             eprintln!(
                 "usage: bench flush <dir> | bench run|run-debit <dir> [seconds] \
                  | bench recover <dir> | bench slice-cost [accounts] | bench spread|spread-debit <dir> <accounts> [seconds] \
-                 | bench replication <dir> [seconds] | bench lookup <dir> [seconds] \
+                 | bench feed <dir> [seconds] | bench lookup <dir> [seconds] \
                  | bench invariants <dir> [seconds] | bench limits <dir> [seconds] \
                  (spread reads OUTSTANDING and CONTENTION, see the top of bench.rs)"
             );
@@ -1107,13 +1105,13 @@ fn recover(dir: &Path) {
     }
 }
 
-/// Primary throughput/latency with live change feed and warm standby replication
-/// (in-process channel and authenticated TCP), plus standby catch-up and promote latency.
-fn bench_replication(dir: &Path, seconds: u64) {
+/// Primary throughput/latency with live change feed (`Engine::subscribe`).
+/// Warm standby replication benchmarks live in `dimedb-replication` (`repl-bench`).
+fn bench_feed(dir: &Path, seconds: u64) {
     const OUTSTANDING: usize = 64;
     let options = Options::default();
 
-    // 1. Baseline (no feed, no standby)
+    // 1. Baseline (no feed)
     let base_dir = dir.join("baseline");
     let db = fresh(&base_dir, options);
     done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
@@ -1123,7 +1121,7 @@ fn bench_replication(dir: &Path, seconds: u64) {
     drop(db);
     let _ = fs::remove_dir_all(&base_dir);
     println!(
-        "RESULT system=dimedb scenario=replication mode=baseline outstanding={OUTSTANDING} transfers_s={} p50_us={} p99_us={} batch={:.1} verified=yes",
+        "RESULT system=dimedb scenario=feed mode=baseline outstanding={OUTSTANDING} transfers_s={} p50_us={} p99_us={} batch={:.1} verified=yes",
         base.per_second, base.p50_us, base.p99_us, base.mean_batch
     );
 
@@ -1170,145 +1168,9 @@ fn bench_replication(dir: &Path, seconds: u64) {
     drop(db);
     let _ = fs::remove_dir_all(&feed_dir);
     println!(
-        "RESULT system=dimedb scenario=replication mode=feed outstanding={OUTSTANDING} transfers_s={} p50_us={} p99_us={} batch={:.1} events={received} verified=yes",
+        "RESULT system=dimedb scenario=feed mode=feed outstanding={OUTSTANDING} transfers_s={} p50_us={} p99_us={} batch={:.1} events={received} verified=yes",
         load.per_second, load.p50_us, load.p99_us, load.mean_batch
     );
-
-    // 3. Warm standby via in-process channel and via authenticated TCP (primary overhead + promote)
-    for mode in ["standby-chan", "standby-tcp"] {
-        let p_dir = dir.join(format!("{mode}-primary"));
-        let s_dir = dir.join(format!("{mode}-standby"));
-        let _ = fs::remove_dir_all(&s_dir);
-        let db = fresh(&p_dir, options);
-        let mut standby = Standby::<App>::open(&s_dir, options).expect("open standby");
-        let _srv = if mode == "standby-chan" {
-            let rx = db.attach_shipper();
-            standby.follow_channel(rx);
-            None
-        } else {
-            let cfg = ReplicationConfig {
-                auth_token: Some("bench-repl-token".into()),
-                ..ReplicationConfig::default()
-            };
-            let srv = db
-                .listen_replication_with("127.0.0.1:0", cfg)
-                .expect("listen replication");
-            standby
-                .follow_tcp_with_token(srv.local_addr(), Some("bench-repl-token"))
-                .expect("follow tcp");
-            Some(srv)
-        };
-
-        done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
-        done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
-        let load = hot_load(&db, OUTSTANDING, seconds, Workload::Transfer);
-        verify_hot(&db, &load, Workload::Transfer);
-        let target_seq = db.published_seq();
-        // Give the standby a short window to drain in-flight batches.
-        let _ = standby.wait_for_seq(target_seq, Duration::from_millis(500));
-        let applied_seq = standby.applied_seq();
-
-        drop(_srv);
-        drop(db);
-
-        let promote_begin = Instant::now();
-        let promoted = standby.promote(options).expect("promote standby");
-        let promote_ms = promote_begin.elapsed().as_millis();
-        done(
-            &promoted,
-            u128::MAX - 1,
-            Command::Transfer {
-                from: HOT,
-                to: DESTINATION,
-                amount: 1,
-            },
-        );
-        drop(promoted);
-        let _ = fs::remove_dir_all(&p_dir);
-        let _ = fs::remove_dir_all(&s_dir);
-        println!(
-            "RESULT system=dimedb scenario=replication mode={mode} outstanding={OUTSTANDING} transfers_s={} p50_us={} p99_us={} batch={:.1} applied_seq={applied_seq} target_seq={target_seq} promote_ms={promote_ms} verified=yes",
-            load.per_second, load.p50_us, load.p99_us, load.mean_batch,
-        );
-    }
-
-    // 4. End-to-end TCP catch-up & backfill verification (20,000 transfers, large log so nothing prunes)
-    {
-        let p_dir = dir.join("catchup-primary");
-        let s_dir = dir.join("catchup-standby");
-        let _ = fs::remove_dir_all(&s_dir);
-        let opts = Options {
-            log_size: 256 << 20,
-            ..Options::default()
-        };
-        let db = fresh(&p_dir, opts);
-        done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
-        done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
-        const N: u64 = 20_000;
-        let (to, from) = completions();
-        for i in 0..N {
-            if i >= 256 {
-                from.recv().expect("reply");
-            }
-            db.submit(
-                100 + u128::from(i),
-                Command::Transfer {
-                    from: HOT,
-                    to: DESTINATION,
-                    amount: 1,
-                },
-                0,
-                to.clone(),
-            )
-            .expect("running");
-        }
-        for _ in 0..256 {
-            from.recv().expect("reply");
-        }
-        let target_seq = db.published_seq();
-        let cfg = ReplicationConfig {
-            auth_token: Some("bench-repl-token".into()),
-            ..ReplicationConfig::default()
-        };
-        let srv = db
-            .listen_replication_with("127.0.0.1:0", cfg)
-            .expect("listen");
-        let mut standby = Standby::<App>::open(&s_dir, opts).expect("open standby");
-        let catchup_begin = Instant::now();
-        standby
-            .follow_tcp_with_token(srv.local_addr(), Some("bench-repl-token"))
-            .expect("follow tcp");
-        assert!(
-            standby.wait_for_seq(target_seq, Duration::from_secs(30)),
-            "standby-backfill did not catch up to {target_seq} (at {})",
-            standby.applied_seq()
-        );
-        let catchup_ms = catchup_begin.elapsed().as_millis();
-        standby.read(|s| {
-            assert_eq!(s.accounts[&HOT].balance, START - N);
-            assert_eq!(s.accounts[&DESTINATION].balance, START + N);
-        });
-        drop(srv);
-        drop(db);
-        let promote_begin = Instant::now();
-        let promoted = standby.promote(opts).expect("promote");
-        let promote_ms = promote_begin.elapsed().as_millis();
-        done(
-            &promoted,
-            u128::MAX - 2,
-            Command::Transfer {
-                from: HOT,
-                to: DESTINATION,
-                amount: 1,
-            },
-        );
-        drop(promoted);
-        let _ = fs::remove_dir_all(&p_dir);
-        let _ = fs::remove_dir_all(&s_dir);
-        println!(
-            "RESULT system=dimedb scenario=replication mode=standby-backfill entries={N} catchup_ms={catchup_ms} promote_ms={promote_ms} verified=yes"
-        );
-    }
 }
 
 /// Benchmarks `Engine::lookup` (in-memory hit, miss, and disk-backed `ids-*` hit)

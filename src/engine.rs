@@ -25,12 +25,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::{self, Faults, Limits, Outcome, Publisher, Writer, key_time};
 use crate::disk::{Dir, FileDir};
-use crate::feed::{self, ChangeEvent, FeedSubscription};
+use crate::feed::{self, BatchReceiver, ChangeEvent, FeedSubscription, LogShipper, ShipBatch};
 use crate::log::OpenError;
 use crate::program::Program;
-use crate::replication::{
-    self, ReplicationConfig, ReplicationReceiver, ReplicationServer, ShipBatch,
-};
 use crate::store::{self, Copied, OpenTimes, Slicer, SnapshotPolicy, Store, Times};
 
 #[derive(Debug, Clone, Copy)]
@@ -372,8 +369,8 @@ struct Shared<P: Program> {
     shippers: Mutex<Vec<SyncSender<ShipBatch>>>,
     /// Backfills committed events from log files for `subscribe_from`.
     read_feed_from: ReadFeed<P>,
-    /// Starts a TCP log-shipping server for this database's directory.
-    start_repl: StartRepl,
+    /// Reads raw committed WAL batches from log files for `LogShipper::backfill`.
+    read_raw_batches: ReadRawBatches,
 }
 
 struct LookupJob<P: Program> {
@@ -395,15 +392,7 @@ type Find<P> =
 
 type ReadFeed<P> = Box<dyn Fn(u64) -> Result<Vec<ChangeEvent<P>>, OpenError> + Send + Sync>;
 
-type StartRepl = Box<
-    dyn Fn(
-            &str,
-            ReplicationConfig,
-            Arc<dyn Fn() -> ReplicationReceiver + Send + Sync>,
-        ) -> io::Result<ReplicationServer>
-        + Send
-        + Sync,
->;
+type ReadRawBatches = Arc<dyn Fn(u64) -> Result<Vec<ShipBatch>, OpenError> + Send + Sync>;
 
 /// What the housekeeper is told.
 struct House {
@@ -547,11 +536,9 @@ impl<P: Program> Engine<P> {
                 let dir = dir.clone();
                 Box::new(move |from_seq| feed::read_feed::<P, D>(&dir, from_seq))
             },
-            start_repl: {
+            read_raw_batches: {
                 let dir = dir.clone();
-                Box::new(move |addr, cfg, sub| {
-                    replication::start_tcp_server(addr, cfg, dir.clone(), sub)
-                })
+                Arc::new(move |from_seq| feed::read_raw_batches(&dir, from_seq))
             },
         });
         let housekeeper = {
@@ -930,28 +917,18 @@ impl<P: Program> Engine<P> {
         Ok(sub.with_backlog(backlog))
     }
 
-    /// Attaches an in-process log-shipping receiver for a [`crate::replication::Standby`].
-    pub fn attach_shipper(&self) -> ReplicationReceiver {
+    /// Attaches an in-process receiver for raw committed WAL batches.
+    pub fn attach_shipper(&self) -> BatchReceiver {
         attach_shipper_shared(&self.shared)
     }
 
-    /// Starts a TCP log-shipping server on `addr` (e.g. `"127.0.0.1:0"`) with
-    /// default [`ReplicationConfig`]. Non-loopback addresses require
-    /// [`Engine::listen_replication_with`] with an `auth_token`.
-    pub fn listen_replication(&self, addr: &str) -> io::Result<ReplicationServer> {
-        self.listen_replication_with(addr, ReplicationConfig::default())
-    }
-
-    /// Starts a TCP log-shipping server on `addr` with the given
-    /// [`ReplicationConfig`].
-    pub fn listen_replication_with(
-        &self,
-        addr: &str,
-        config: ReplicationConfig,
-    ) -> io::Result<ReplicationServer> {
+    /// Returns a cloneable, transport-agnostic [`LogShipper`] handle for
+    /// external log-shipping crates such as `dimedb-replication`.
+    pub fn log_shipper(&self) -> LogShipper {
         let shared = self.shared.clone();
         let subscribe = Arc::new(move || attach_shipper_shared(&shared));
-        (self.shared.start_repl)(addr, config, subscribe)
+        let backfill = self.shared.read_raw_batches.clone();
+        LogShipper::new(subscribe, backfill)
     }
 
     pub fn stats(&self) -> Stats {
@@ -1542,8 +1519,8 @@ fn flush_loop<P: Program, D: Dir>(
     }
 }
 
-fn attach_shipper_shared<P: Program>(shared: &Shared<P>) -> ReplicationReceiver {
-    let (tx, rx) = ReplicationReceiver::channel();
+fn attach_shipper_shared<P: Program>(shared: &Shared<P>) -> BatchReceiver {
+    let (tx, rx) = BatchReceiver::channel();
     let mut shippers = shared
         .shippers
         .lock()
