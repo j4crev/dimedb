@@ -1,6 +1,6 @@
 [package]
 name = "dimedb-derive"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 description = "Derives dimeDB's Encode and Decode, so that a program's encodings are not written by hand"

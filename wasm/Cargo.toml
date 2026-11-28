@@ -1,6 +1,6 @@
 [package]
 name = "dimedb-wasm"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 description = "WebAssembly rule runtime prototype and benchmark for dimeDB"
