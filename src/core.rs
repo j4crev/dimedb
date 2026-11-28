@@ -172,6 +172,39 @@ impl<P: Program, T> Batch<P, T> {
     pub(crate) fn payload(&self) -> &[u8] {
         &self.payload
     }
+
+    /// The newest time by which a request ID in this batch was refused as
+    /// expired. Must be durable (and replicated under consensus) before
+    /// answering `KeyExpired` or `Lookup::Never`.
+    pub fn refused_ms(&self) -> u64 {
+        self.refused_ms
+    }
+
+    /// Consumes the batch into its constituent fields for external commit
+    /// pipelines such as consensus replication.
+    pub fn into_parts(self) -> BatchParts<P, T> {
+        BatchParts {
+            first_seq: self.first_seq,
+            count: self.count,
+            payload: self.payload,
+            changes: self.changes,
+            waiters: self.waiters,
+            time_ms: self.time_ms,
+            refused_ms: self.refused_ms,
+        }
+    }
+}
+
+/// Unpacked fields of a [`Batch`] for external commit pipelines (e.g.
+/// `dimedb-consensus`).
+pub struct BatchParts<P: Program, T> {
+    pub first_seq: u64,
+    pub count: u32,
+    pub payload: Vec<u8>,
+    pub changes: Vec<Write<P>>,
+    pub waiters: Vec<(T, Outcome<P::Reply>)>,
+    pub time_ms: u64,
+    pub refused_ms: u64,
 }
 
 /// When a request ID says it was made, in milliseconds since 1970: its top 48
@@ -315,6 +348,32 @@ pub enum FindResult<T, R> {
 }
 
 impl<P: Program, T> Writer<P, T> {
+    /// Constructs a [`Writer`] directly from warm in-memory state and request
+    /// IDs (e.g. when promoting a consensus follower to leader without
+    /// reopening from disk).
+    pub fn from_parts(
+        state: P::State,
+        ids: Ids<P::Reply>,
+        seq: u64,
+        now_ms: u64,
+        max_batch: usize,
+        limits: Limits,
+    ) -> Self {
+        Writer {
+            state,
+            ids,
+            next_seq: seq + 1,
+            now_ms,
+            max_batch,
+            limits,
+            faults: Faults::default(),
+            batch: Batch::new(seq + 1),
+            scratch: Vec::new(),
+            full: false,
+            checker: None,
+        }
+    }
+
     pub fn state(&self) -> &P::State {
         &self.state
     }

@@ -152,7 +152,7 @@ type Share<'a, R> = Vec<(u64, &'a mut [Table<R>])>;
 ///
 /// IDs that expire are also grouped by when they were made, so that a whole
 /// group can be forgotten at once.
-pub(crate) struct Ids<R> {
+pub struct Ids<R> {
     /// By `key_time / slice`. Without a window there is only group 0.
     groups: BTreeMap<u64, Vec<Table<R>>>,
     /// The span of time one group covers, if IDs expire.
@@ -169,10 +169,24 @@ pub(crate) struct Ids<R> {
     pick: RandomState,
 }
 
-pub(crate) struct Recorded<R> {
+#[derive(Clone)]
+pub struct Recorded<R> {
     pub command_hash: u128,
     pub seq: u64,
     pub reply: R,
+}
+
+impl<R: Clone> Clone for Ids<R> {
+    fn clone(&self) -> Self {
+        Ids {
+            groups: self.groups.clone(),
+            slice: self.slice,
+            horizon: self.horizon,
+            len: self.len,
+            dying: Vec::new(),
+            pick: self.pick.clone(),
+        }
+    }
 }
 
 /// A request ID on its way to its table.
@@ -328,6 +342,10 @@ impl<R> Ids<R> {
     /// How many IDs are held.
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     /// Raises the horizon, and forgets every group that lies wholly before it.
@@ -1171,6 +1189,34 @@ pub fn open_for_replay<P: Program, D: Dir>(
         store,
         state: image.state,
         seq: image.seq,
+    })
+}
+
+/// Recovered storage, state, and warm request IDs for consensus replicas
+/// (e.g. `dimedb-consensus`), enabling instant in-memory `Follower <-> Leader`
+/// role transitions without reopening from disk.
+pub struct ConsensusStore<P: Program, D: Dir> {
+    pub store: Store<D>,
+    pub state: P::State,
+    pub ids: Ids<P::Reply>,
+    pub seq: u64,
+    pub now_ms: u64,
+}
+
+/// Opens a database directory for consensus replication, returning the
+/// recovered store, state, warm request IDs, sequence number, and clock floor.
+pub fn open_for_consensus<P: Program, D: Dir>(
+    dir: D,
+    log_size: u64,
+    window: Option<u64>,
+) -> Result<ConsensusStore<P, D>, OpenError> {
+    let Recovered { store, image } = open::<P, D>(dir, log_size, window, Faults::default())?;
+    Ok(ConsensusStore {
+        store,
+        state: image.state,
+        ids: image.ids,
+        seq: image.seq,
+        now_ms: image.now_ms,
     })
 }
 

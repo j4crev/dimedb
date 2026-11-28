@@ -602,6 +602,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dimedb-consensus"
+version = "0.2.0"
+dependencies = [
+ "crc32c",
+ "dimedb",
+]
+
+[[package]]
 name = "dimedb-derive"
 version = "0.2.0"
 dependencies = [
@@ -634,6 +642,7 @@ name = "dimedb-wasm"
 version = "0.2.0"
 dependencies = [
  "dimedb",
+ "dimedb-consensus",
  "serde",
  "serde_json",
  "toml",
