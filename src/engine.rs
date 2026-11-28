@@ -332,6 +332,8 @@ struct Shared<P: Program> {
     /// The flusher took the batch, so there is room again.
     room: Condvar,
     published: RwLock<Publisher<P>>,
+    /// Highest sequence number already flushed to disk and published to readers.
+    flushed_seq: AtomicU64,
     stopped: AtomicBool,
     house: Mutex<House>,
     /// There is a new log, or it is time to stop.
@@ -484,6 +486,7 @@ impl<P: Program> Engine<P> {
             options.limits,
             Faults::default(),
         )?;
+        let initial_seq = publisher.seq();
         let shared = Arc::new(Shared {
             front: Mutex::new(Front {
                 writer,
@@ -496,6 +499,7 @@ impl<P: Program> Engine<P> {
             work: Condvar::new(),
             room: Condvar::new(),
             published: RwLock::new(publisher),
+            flushed_seq: AtomicU64::new(initial_seq),
             stopped: AtomicBool::new(false),
             house: Mutex::new(House {
                 generation: store.generation(),
@@ -598,6 +602,7 @@ impl<P: Program> Engine<P> {
             return Err(Stopped);
         }
         let now = now_ms();
+        let mut immediate = Vec::new();
         let mut front = shared.front.lock().map_err(|_| Stopped)?;
         let mut rest = submissions.drain(..);
         while let Some(s) = rest.next() {
@@ -605,33 +610,58 @@ impl<P: Program> Engine<P> {
                 tag: s.tag,
                 to: Some(s.to),
             };
-            while let Err(back) = front.writer.submit(ticket, s.request_id, &s.command, now) {
-                ticket = back;
-                if front.idle {
-                    front.idle = false;
-                    shared.work.notify_one();
-                }
-                match shared.room.wait(front) {
-                    Ok(f) => front = f,
-                    Err(_) => {
-                        // Judging panicked in another thread. Dropped tickets
-                        // answer that the outcome is unknown.
-                        for s in rest {
-                            drop(Ticket {
-                                tag: s.tag,
-                                to: Some(s.to),
-                            });
+            loop {
+                let flushed = shared.flushed_seq.load(Ordering::Acquire);
+                match front
+                    .writer
+                    .submit_with_flushed(ticket, s.request_id, &s.command, now, flushed)
+                {
+                    Ok(None) => break,
+                    Ok(Some(ready)) => {
+                        immediate.push(ready);
+                        break;
+                    }
+                    Err(back) => {
+                        ticket = back;
+                        if front.idle {
+                            front.idle = false;
+                            shared.work.notify_one();
                         }
-                        return Ok(());
+                        match shared.room.wait(front) {
+                            Ok(f) => front = f,
+                            Err(_) => {
+                                // Judging panicked in another thread. Dropped tickets
+                                // answer that the outcome is unknown.
+                                for s in rest {
+                                    drop(Ticket {
+                                        tag: s.tag,
+                                        to: Some(s.to),
+                                    });
+                                }
+                                return Ok(());
+                            }
+                        }
                     }
                 }
             }
         }
-        if front.idle && front.writer.has_batch() {
+        let wake_flusher = front.idle && front.writer.has_batch();
+        if wake_flusher {
             // Cleared here, so that others do not wake the flusher as well.
             front.idle = false;
-            drop(front);
+        }
+        drop(front);
+        if wake_flusher {
             shared.work.notify_one();
+        }
+        if !immediate.is_empty() {
+            let mut wakes = Wakes(Vec::new());
+            for (ticket, outcome) in immediate {
+                if let Some(sink) = ticket.answer(outcome) {
+                    wakes.add(sink);
+                }
+            }
+            wakes.wake();
         }
         Ok(())
     }
@@ -971,8 +1001,10 @@ fn lookup<P: Program>(
     request_id: u128,
 ) -> Result<Lookup<P::Reply>, LookupError> {
     let (to, from) = completions();
-    if !ask(shared, request_id, to)? {
-        return Ok(Lookup::NotYet);
+    match ask(shared, request_id, to)? {
+        Ask::Flushed(reply) => return Ok(Lookup::Done(reply)),
+        Ask::NotYet => return Ok(Lookup::NotYet),
+        Ask::Queued => {}
     }
     let (_, outcome) = from.recv().map_err(|_| LookupError::Stopped)?;
     conclude(shared, request_id, outcome)
@@ -983,8 +1015,10 @@ async fn lookup_async<P: Program>(
     request_id: u128,
 ) -> Result<Lookup<P::Reply>, LookupError> {
     let slot = Slot::new();
-    if !ask(shared, request_id, slot.clone())? {
-        return Ok(Lookup::NotYet);
+    match ask(shared, request_id, slot.clone())? {
+        Ask::Flushed(reply) => return Ok(Lookup::Done(reply)),
+        Ask::NotYet => return Ok(Lookup::NotYet),
+        Ask::Queued => {}
     }
     let outcome = Pending(slot).await.map_err(|_| LookupError::Stopped)?;
     if outcome != Outcome::KeyExpired {
@@ -1073,13 +1107,18 @@ fn lookup_worker_loop<P: Program>(shared: Arc<Shared<P>>) {
     }
 }
 
-/// Asks the writer about a request ID. False if it was never applied and still
-/// can be; otherwise `to` will hear which it is.
+enum Ask<R> {
+    Queued,
+    Flushed(R),
+    NotYet,
+}
+
+/// Asks the writer about a request ID.
 fn ask<P: Program>(
     shared: &Shared<P>,
     request_id: u128,
     to: Arc<dyn Sink<P::Reply>>,
-) -> Result<bool, LookupError> {
+) -> Result<Ask<P::Reply>, LookupError> {
     if shared.stopped.load(Ordering::Acquire) {
         return Err(LookupError::Stopped);
     }
@@ -1090,11 +1129,19 @@ fn ask<P: Program>(
     let now = now_ms();
     let mut front = shared.front.lock().map_err(|_| LookupError::Stopped)?;
     loop {
-        match front.writer.find(ticket, request_id, now) {
-            Ok(None) => break,
-            Ok(Some(mut unused)) => {
+        let flushed = shared.flushed_seq.load(Ordering::Acquire);
+        match front
+            .writer
+            .find_with_flushed(ticket, request_id, now, flushed)
+        {
+            Ok(core::FindResult::Queued) => break,
+            Ok(core::FindResult::Flushed(mut unused, reply)) => {
                 unused.to = None;
-                return Ok(false);
+                return Ok(Ask::Flushed(reply));
+            }
+            Ok(core::FindResult::NotYet(mut unused)) => {
+                unused.to = None;
+                return Ok(Ask::NotYet);
             }
             Err(back) => {
                 ticket = back;
@@ -1111,7 +1158,7 @@ fn ask<P: Program>(
         drop(front);
         shared.work.notify_one();
     }
-    Ok(true)
+    Ok(Ask::Queued)
 }
 
 /// What the writer's answer about a request ID comes to. For one that has
@@ -1538,6 +1585,7 @@ fn commit<P: Program, D: Dir>(
                 .write()
                 .expect("a reader panicked while publishing")
                 .publish(changes, seq);
+            shared.flushed_seq.store(seq, Ordering::Release);
             if let Some(batch) = ship.take() {
                 if shared.has_shippers.load(Ordering::Relaxed) {
                     let mut shippers = shared

@@ -303,6 +303,17 @@ pub fn open<P: Program, T, D: Dir>(
     })
 }
 
+/// Outcome of [`Writer::find_with_flushed`].
+pub enum FindResult<T, R> {
+    /// Queued in the current batch; `token` will receive the outcome once flushed.
+    Queued,
+    /// Already flushed to disk; `token` is returned unused and the reply can be
+    /// returned immediately without waiting on the flusher.
+    Flushed(T, R),
+    /// Never applied and not expired; `token` is returned unused.
+    NotYet(T),
+}
+
 impl<P: Program, T> Writer<P, T> {
     pub fn state(&self) -> &P::State {
         &self.state
@@ -364,6 +375,23 @@ impl<P: Program, T> Writer<P, T> {
     /// searched for. Otherwise it was never applied and can still be, and the
     /// token comes back as `Ok(Some)`. `Err` means the batch has no room.
     pub fn find(&mut self, token: T, request_id: u128, now_ms: u64) -> Result<Option<T>, T> {
+        match self.find_with_flushed(token, request_id, now_ms, 0)? {
+            FindResult::Queued => Ok(None),
+            FindResult::NotYet(t) => Ok(Some(t)),
+            FindResult::Flushed(_, _) => unreachable!("flushed_seq is 0 and valid seqs start at 1"),
+        }
+    }
+
+    /// Like [`Self::find`], but if `request_id` is already recorded with
+    /// `seq <= flushed_seq` (already durable on disk), returns
+    /// [`FindResult::Flushed`] immediately without queuing on the flusher.
+    pub fn find_with_flushed(
+        &mut self,
+        token: T,
+        request_id: u128,
+        now_ms: u64,
+        flushed_seq: u64,
+    ) -> Result<FindResult<T, P::Reply>, T> {
         if self.batch.waiters.len() >= self.limits.max_waiters.max(1) {
             return Err(token);
         }
@@ -373,15 +401,18 @@ impl<P: Program, T> Writer<P, T> {
             key_time(request_id) < oldest.max(self.ids.horizon())
         });
         let outcome = match self.ids.get(request_id) {
+            Some(seen) if seen.seq <= flushed_seq => {
+                return Ok(FindResult::Flushed(token, seen.reply.clone()));
+            }
             Some(seen) => Outcome::Done(seen.reply.clone()),
             None if expired => {
                 self.batch.refused_ms = self.batch.refused_ms.max(self.now_ms);
                 Outcome::KeyExpired
             }
-            None => return Ok(Some(token)),
+            None => return Ok(FindResult::NotYet(token)),
         };
         self.batch.waiters.push((token, outcome));
-        Ok(None)
+        Ok(FindResult::Queued)
     }
 
     /// Judges a command and adds it to the current batch. The reply comes out
@@ -394,6 +425,22 @@ impl<P: Program, T> Writer<P, T> {
         command: &P::Command,
         now_ms: u64,
     ) -> Result<(), T> {
+        let immediate = self.submit_with_flushed(token, request_id, command, now_ms, 0)?;
+        debug_assert!(immediate.is_none());
+        Ok(())
+    }
+
+    /// Like [`Self::submit`], but if `request_id` is a retry of a change with
+    /// `seq <= flushed_seq` (already durable on disk), returns
+    /// `Ok(Some((token, outcome)))` immediately without queuing on the flusher.
+    pub fn submit_with_flushed(
+        &mut self,
+        token: T,
+        request_id: u128,
+        command: &P::Command,
+        now_ms: u64,
+        flushed_seq: u64,
+    ) -> Result<Option<(T, Outcome<P::Reply>)>, T> {
         if self.batch.waiters.len() >= self.limits.max_waiters.max(1) {
             return Err(token);
         }
@@ -426,13 +473,14 @@ impl<P: Program, T> Writer<P, T> {
                         self.batch.refused_ms = self.batch.refused_ms.max(now_ms);
                     }
                     self.batch.waiters.push((token, refusal));
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             self.ids.forget_before(oldest);
         }
 
-        // A retry waits with the current batch, so it cannot be answered
+        // A retry of an already-flushed change can be answered immediately;
+        // otherwise it waits with the current batch so it cannot be answered
         // before the original is on disk.
         if let Some(seen) = self.ids.get(request_id) {
             let outcome = if seen.command_hash == command_hash {
@@ -440,8 +488,11 @@ impl<P: Program, T> Writer<P, T> {
             } else {
                 Outcome::IdConflict
             };
+            if seen.seq <= flushed_seq {
+                return Ok(Some((token, outcome)));
+            }
             self.batch.waiters.push((token, outcome));
-            return Ok(());
+            return Ok(None);
         }
 
         let verdict = match &mut self.checker {
@@ -454,7 +505,7 @@ impl<P: Program, T> Writer<P, T> {
             Verdict::Reject(reply) => {
                 self.now_ms = now_ms;
                 self.batch.waiters.push((token, Outcome::Rejected(reply)));
-                return Ok(());
+                return Ok(None);
             }
         };
         if let Some(rejection) = P::check_invariants(&self.state, &changes, now_ms) {
@@ -462,12 +513,12 @@ impl<P: Program, T> Writer<P, T> {
             self.batch
                 .waiters
                 .push((token, Outcome::Rejected(rejection)));
-            return Ok(());
+            return Ok(None);
         }
         if self.full {
             self.now_ms = now_ms;
             self.batch.waiters.push((token, Outcome::DiskFull));
-            return Ok(());
+            return Ok(None);
         }
         if self
             .limits
@@ -476,14 +527,14 @@ impl<P: Program, T> Writer<P, T> {
         {
             self.now_ms = now_ms;
             self.batch.waiters.push((token, Outcome::TooManyIds));
-            return Ok(());
+            return Ok(None);
         }
         if let Some(max) = self.limits.max_rows
             && over_rows(&self.state, &changes, max)
         {
             self.now_ms = now_ms;
             self.batch.waiters.push((token, Outcome::TooManyRows));
-            return Ok(());
+            return Ok(None);
         }
         if self.batch.len() >= self.limits.max_batch_ops.max(1) {
             return Err(token);
@@ -501,7 +552,7 @@ impl<P: Program, T> Writer<P, T> {
         log::encode_entry(&entry, &mut self.scratch);
         if frame_size(self.scratch.len()) > self.max_batch {
             self.batch.waiters.push((token, Outcome::TooLarge));
-            return Ok(());
+            return Ok(None);
         }
         if frame_size(self.batch.payload.len() + self.scratch.len()) > self.max_batch {
             return Err(token);
@@ -523,7 +574,7 @@ impl<P: Program, T> Writer<P, T> {
         self.batch.payload.extend_from_slice(&self.scratch);
         self.batch.changes.extend(entry.changes);
         self.batch.waiters.push((token, Outcome::Done(entry.reply)));
-        Ok(())
+        Ok(None)
     }
 
     /// Hands over the current batch, if anyone is waiting on it. Batches must
