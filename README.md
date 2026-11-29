@@ -60,108 +60,69 @@ from [`bench recover`](bench/results/2026-11-27-slices-open-10m-raw.txt).
 
 ## Quick start
 
-**1. Declare your schema** in `dimedb.toml`:
+No CLI install or database server required.
+
+**1. Declare your schema** in `dimedb.toml` (using the built-in `ledger` preset,
+or declare your own `[[tables]]`, `[[commands]]`, and `[commands.rule]` blocks):
 
 ```toml
 [app]
 name = "Ledger"
 version = 1
-
-[[tables]]
-name = "accounts"
-key = "u64"
-fields = [{ name = "balance", type = "u64", default = "0" }]
-
-[[commands]]
-name = "Deposit"
-fields = [{ name = "account", type = "u64" }, { name = "amount", type = "u64" }]
-
-[[commands]]
-name = "Debit"
-fields = [{ name = "account", type = "u64" }, { name = "amount", type = "u64" }]
-
-[[replies]]
-name = "Balance"
-fields = [{ name = "balance", type = "u64" }]
-
-[[replies]]
-name = "Insufficient"
+preset = "ledger" # accounts table + CreateAccount, Deposit, Debit, Transfer
 ```
 
-**2. Add `dimedb` and generate the Rust types** (or `--lang wasm-rust` for
-Wasm rules, `--lang ts` for TypeScript clients):
+**2. Add `dimedb` and `dimedb-wasm`:**
 
 ```sh
-cargo add dimedb
-cargo install --git https://github.com/j4crev/dimedb dimedb-cli
-dimedb gen dimedb.toml --lang rust --out src/schema.rs
+cargo add dimedb dimedb-wasm serde_json
 ```
 
-**3. Write your rules and call the engine:**
+**3. Open the engine and run at-most-once transactions:**
 
 ```rust
-mod schema;
-
 use std::path::Path;
-use dimedb::{Engine, Options, Outcome, Program, Row, Verdict};
-use schema::{Account, Command, Reply, State, Write};
+use dimedb::Options;
+use dimedb_wasm::WasmConfig;
+use dimedb_wasm::dynamic::{DynamicEngine, DynamicSchema};
+use serde_json::json;
 
-struct Ledger;
-
-impl Program for Ledger {
-    type State = State;
-    type Command = Command;
-    type Reply = Reply;
-    const VERSION: u32 = schema::VERSION;
-    const SCHEMA: Option<&'static str> = Some(schema::SCHEMA_TOML);
-
-    fn check(state: &State, cmd: &Command, _now_ms: u64) -> Verdict<Write, Reply> {
-        match *cmd {
-            Command::Deposit { account, amount } => {
-                let balance = state.accounts.get(&account).map_or(0, |a| a.balance) + amount;
-                Verdict::Accept(vec![Write::Accounts(Row::Put(account, Account { balance }))], Reply::Balance { balance })
-            }
-            Command::Debit { account, amount } => {
-                let cur = state.accounts.get(&account).map_or(0, |a| a.balance);
-                match cur.checked_sub(amount) {
-                    Some(balance) => Verdict::Accept(vec![Write::Accounts(Row::Put(account, Account { balance }))], Reply::Balance { balance }),
-                    None => Verdict::Reject(Reply::Insufficient),
-                }
-            }
-        }
-    }
-}
-
-let db: Engine<Ledger> = Engine::open(Path::new("data/ledger"), Options::default())?;
+let schema = DynamicSchema::from_toml(&std::fs::read_to_string("dimedb.toml")?)?;
+// Pass `None` when every command is handled by a preset or `[commands.rule]`,
+// or `Some(&wasm_bytes)` to fall back to Wasm for custom commands:
+let db = DynamicEngine::open_with_rules(
+    Path::new("data/ledger"),
+    schema,
+    None,
+    Options::default(),
+    WasmConfig::default(),
+)?;
 
 // Every call takes a request_id and applies at most once:
-assert_eq!(db.call(1, Command::Deposit { account: 7, amount: 100 })?, Outcome::Done(Reply::Balance { balance: 100 }));
-assert_eq!(db.call(2, Command::Debit { account: 7, amount: 30 })?,    Outcome::Done(Reply::Balance { balance: 70 }));
-assert_eq!(db.call(2, Command::Debit { account: 7, amount: 30 })?,    Outcome::Done(Reply::Balance { balance: 70 })); // retry: not debited twice
-assert_eq!(db.call(3, Command::Debit { account: 7, amount: 99 })?,    Outcome::Rejected(Reply::Insufficient));
+assert_eq!(db.call_json("CreateAccount", 1, &json!({ "account": 7, "balance": 100 }))?, json!({ "outcome": "done",     "reply": { "kind": "Ok" } }));
+assert_eq!(db.call_json("Debit",         2, &json!({ "account": 7, "amount": 30 }))?,   json!({ "outcome": "done",     "reply": { "kind": "Balance", "balance": 70 } }));
+assert_eq!(db.call_json("Debit",         2, &json!({ "account": 7, "amount": 30 }))?,   json!({ "outcome": "done",     "reply": { "kind": "Balance", "balance": 70 } })); // retry: not debited twice
+assert_eq!(db.call_json("Debit",         3, &json!({ "account": 7, "amount": 99 }))?,   json!({ "outcome": "rejected", "reply": { "kind": "Insufficient", "balance": 70 } }));
 
-let balance = db.read(|s| s.accounts[&7].balance); // 70
-db.close()?;
+let account = db.get_json("accounts", &json!(7))?; // { "balance": 70, "credited": 100, "debited": 30 }
 ```
 
-- **`VERSION`:** Bump `[app] version` only for breaking
-  wire-format changes (editing or removing fields, removing a table, or
-  changing a tag). Adding a table, reordering variants, or hot-swapping Wasm
-  rules does not require bumping it.
-- **Clean shutdown:** Calling `db.close()` writes the whole
-  state to one file so the next open replays nothing and a higher version can
-  upgrade it; dropping the engine is crash-safe too.
-- **Async & lookups:** `db.call_async(id, cmd).await` and
-  `db.lookup_async(id).await` work on any async runtime with zero runtime
-  dependencies.
-- **No CLI / pure Rust?** You can also write `#[derive(Tables, Encode, Decode)]`
-  structs and enums directly without `dimedb.toml`
+- **Pure Rust (zero JSON / zero `dimedb-wasm`):** For maximum in-process
+  throughput (~400k tx/s), add only `dimedb` and derive
+  `#[derive(Tables, Encode, Decode)]` with `impl Program` directly in Rust
   ([docs/schema-and-wasm.md](docs/schema-and-wasm.md#three-ways-to-define-a-schema)).
-- **No Rust rules at all (schema-driven / polyglot hosts)?** With `dimedb-wasm`,
-  you can declare `[app] preset = "ledger"` (or `"holds"`) or inline
-  `[commands.rule]` blocks in `dimedb.toml` and open `DynamicEngine::open_with_rules`
-  with `None` for the Wasm module—falling back to `.wasm` only for commands that
-  need custom logic ([docs/schema-and-wasm.md](docs/schema-and-wasm.md#declarative-rules-presets-and-tiered-wasm-fallback)).
+- **Custom rules without Wasm, or tiered Wasm fallback:** Add inline
+  `[commands.rule]` blocks (`load`, `require`, `put`, `delete`, `reply`) right
+  in `dimedb.toml`, or pass `Some(&wasm_bytes)` to `open_with_rules` for
+  commands that need arbitrary Rust/Wasm logic
+  ([docs/schema-and-wasm.md](docs/schema-and-wasm.md#declarative-rules-presets-and-tiered-wasm-fallback)).
+- **Optional `dimedb-cli`:** Install `dimedb-cli` only when you want schema
+  `diff`/`plan`, static codegen (`dimedb gen --lang rust|ts|wasm-rust`), or
+  offline `export`/`feed`.
+- **Async, lookups, and clean shutdown:** `db.call_json_async(cmd, id, &args).await`
+  and `db.lookup_json_async(id).await` work on any async runtime with zero
+  runtime dependencies; dropping the engine is crash-safe, and `Engine::close()`
+  writes a single snapshot for instant restarts and `VERSION` upgrades.
 
 ## Documentation
 
