@@ -36,6 +36,10 @@ jobs:
       - name: Check rustdoc
         run: cargo doc --no-deps -p dimedb -p dimedb-derive -p dimedb-replication -p dimedb-wasm
 
+      # shellcheck is preinstalled on ubuntu-latest.
+      - name: Lint install.sh
+        run: shellcheck install.sh
+
   sim-long:
     name: Crash simulator (100k runs)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

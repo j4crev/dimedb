@@ -24,3 +24,12 @@ debug = 1
 
 # A panic leaves the state in doubt; recovery from the log does not.
 panic = "abort"
+
+# Prebuilt CLI binaries for GitHub Releases (`--profile dist`): slower to
+# compile, stripped and smaller. Leaves the library's release profile alone.
+[profile.dist]
+inherits = "release"
+debug = 0
+lto = "fat"
+codegen-units = 1
+strip = true
