@@ -17,6 +17,7 @@ use dimedb::{Engine, Lookup, LookupError, Options, Outcome, Program, Stopped, Ve
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue, json};
 
+use crate::rules::{CommandRule, compile_rules, make_tiered_checker, preset_bundle};
 use crate::{CompiledRules, SwapStats, WasmConfig};
 
 // ---------------------------------------------------------------------------
@@ -100,6 +101,10 @@ pub struct DynamicSchema {
 pub struct AppMeta {
     pub name: String,
     pub version: u32,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub presets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -160,6 +165,8 @@ pub struct VariantSchema {
     pub tag: u8,
     #[serde(default)]
     pub fields: Vec<FieldSchema>,
+    #[serde(default)]
+    pub rule: Option<CommandRule>,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +201,8 @@ struct RawVariantSchema {
     tag: Option<u8>,
     #[serde(default)]
     fields: Vec<FieldSchema>,
+    #[serde(default)]
+    rule: Option<CommandRule>,
 }
 
 fn resolve_tag_group(
@@ -268,8 +277,56 @@ impl DynamicSchema {
         src: &str,
         lock_toml: Option<&str>,
     ) -> Result<(Self, TagLock, bool), String> {
-        let raw: RawDynamicSchema =
+        let mut raw: RawDynamicSchema =
             toml::from_str(src).map_err(|e| format!("invalid dimedb schema: {e}"))?;
+
+        // Expand any built-in presets (`app.preset` / `app.presets`), preserving
+        // user-declared tables, commands, and replies on name collisions.
+        let mut preset_names = Vec::new();
+        if let Some(p) = &raw.app.preset {
+            preset_names.push(p.clone());
+        }
+        for p in &raw.app.presets {
+            if !preset_names.contains(p) {
+                preset_names.push(p.clone());
+            }
+        }
+        for preset_name in &preset_names {
+            let bundle = preset_bundle(preset_name)?;
+            for (name, key, fields, indexes) in bundle.tables {
+                if !raw.tables.iter().any(|t| t.name == name) {
+                    raw.tables.push(RawTableSchema {
+                        name,
+                        tag: None,
+                        key,
+                        fields,
+                        index: None,
+                        indexes,
+                    });
+                }
+            }
+            for (name, fields, rule) in bundle.commands {
+                if !raw.commands.iter().any(|c| c.name == name) {
+                    raw.commands.push(RawVariantSchema {
+                        name,
+                        tag: None,
+                        fields,
+                        rule: Some(rule),
+                    });
+                }
+            }
+            for (name, fields) in bundle.replies {
+                if !raw.replies.iter().any(|r| r.name == name) {
+                    raw.replies.push(RawVariantSchema {
+                        name,
+                        tag: None,
+                        fields,
+                        rule: None,
+                    });
+                }
+            }
+        }
+
         let existing_lock = match lock_toml {
             Some(s) => TagLock::from_toml(s)?,
             None => TagLock::default(),
@@ -317,6 +374,7 @@ impl DynamicSchema {
                 name: c.name,
                 tag,
                 fields: c.fields,
+                rule: c.rule,
             })
             .collect();
         let replies = raw
@@ -327,6 +385,7 @@ impl DynamicSchema {
                 name: r.name,
                 tag,
                 fields: r.fields,
+                rule: None,
             })
             .collect();
 
@@ -346,6 +405,16 @@ impl DynamicSchema {
         };
         let lock_dirty = lock_toml.is_none() || updated_lock != existing_lock;
         Ok((schema, updated_lock, lock_dirty))
+    }
+
+    /// True if every declared command has an inline declarative `[commands.rule]`.
+    pub fn has_all_declarative_rules(&self) -> bool {
+        !self.commands.is_empty() && self.commands.iter().all(|c| c.rule.is_some())
+    }
+
+    /// True if at least one declared command has an inline declarative `[commands.rule]`.
+    pub fn has_any_declarative_rules(&self) -> bool {
+        self.commands.iter().any(|c| c.rule.is_some())
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -377,6 +446,8 @@ impl DynamicSchema {
                 }
             }
         }
+        // Validate any declarative `[commands.rule]` blocks upfront.
+        compile_rules(self)?;
         Ok(())
     }
 }
@@ -446,6 +517,13 @@ impl DynamicState {
             .get(&table)
             .and_then(|t| t.get(key))
             .map(Vec::as_slice)
+    }
+
+    pub fn iter_table(&self, table: u8) -> impl Iterator<Item = (&[u8], &[u8])> {
+        self.tables
+            .get(&table)
+            .into_iter()
+            .flat_map(|t| t.iter().map(|(k, v)| (k.as_slice(), v.as_slice())))
     }
 }
 
@@ -903,16 +981,50 @@ impl DynamicEngine {
         options: Options,
         wasm_config: WasmConfig,
     ) -> Result<Self, String> {
+        Self::open_with_rules(dir, schema, Some(wasm_bytes), options, wasm_config)
+    }
+
+    /// Opens a `DynamicEngine` using declarative `[commands.rule]` / preset rules
+    /// from `schema`, an optional fallback Wasm rules module (`wasm_bytes`), or both.
+    pub fn open_with_rules(
+        dir: &Path,
+        schema: DynamicSchema,
+        wasm_bytes: Option<&[u8]>,
+        options: Options,
+        wasm_config: WasmConfig,
+    ) -> Result<Self, String> {
+        let schema = Arc::new(schema);
+        if wasm_bytes.is_none() && !schema.has_all_declarative_rules() {
+            let missing: Vec<&str> = schema
+                .commands
+                .iter()
+                .filter(|c| c.rule.is_none())
+                .map(|c| c.name.as_str())
+                .collect();
+            return Err(format!(
+                "no Wasm rules provided and commands {missing:?} have no declarative `[commands.rule]`"
+            ));
+        }
         let engine = Engine::<DynamicProgram>::open(dir, options)
             .map_err(|e: OpenError| e.to_string())?;
-        let compiled = CompiledRules::compile(wasm_bytes, wasm_config)?;
-        let checker = make_raw_wasm_checker(&compiled)?;
+        let wasm_checker = match wasm_bytes {
+            Some(bytes) => {
+                let compiled = CompiledRules::compile(bytes, wasm_config)?;
+                Some(make_raw_wasm_checker(&compiled)?)
+            }
+            None => None,
+        };
+        let checker = if schema.has_any_declarative_rules() {
+            make_tiered_checker(schema.clone(), wasm_checker)?
+        } else {
+            wasm_checker.ok_or("no rules configured")?
+        };
         engine
             .set_checker(Some(checker))
             .map_err(|e: Stopped| e.to_string())?;
         Ok(DynamicEngine {
             engine,
-            schema: Arc::new(schema),
+            schema,
             wasm_config,
         })
     }
@@ -926,7 +1038,12 @@ impl DynamicEngine {
         let compiled = CompiledRules::compile(wasm_bytes, self.wasm_config)?;
         let compile_us = compiled.compile_us();
         let t0 = std::time::Instant::now();
-        let checker = make_raw_wasm_checker(&compiled)?;
+        let wasm_checker = make_raw_wasm_checker(&compiled)?;
+        let checker = if self.schema.has_any_declarative_rules() {
+            make_tiered_checker(self.schema.clone(), Some(wasm_checker))?
+        } else {
+            wasm_checker
+        };
         self.engine
             .set_checker(Some(checker))
             .map_err(|e| e.to_string())?;
@@ -1225,8 +1342,35 @@ mod consensus_dynamic {
             wasm_config: WasmConfig,
             cluster: DynamicClusterConfig,
         ) -> Result<Self, String> {
-            // Validate initial Wasm module up front.
-            let _ = CompiledRules::compile(wasm_bytes, wasm_config)?;
+            Self::open_with_rules(dir, schema, Some(wasm_bytes), options, wasm_config, cluster)
+        }
+
+        /// Opens a `DynamicClusterNode` using declarative `[commands.rule]` / preset
+        /// rules from `schema`, an optional fallback Wasm rules module, or both.
+        pub fn open_with_rules(
+            dir: &Path,
+            schema: DynamicSchema,
+            wasm_bytes: Option<&[u8]>,
+            options: Options,
+            wasm_config: WasmConfig,
+            cluster: DynamicClusterConfig,
+        ) -> Result<Self, String> {
+            let schema = Arc::new(schema);
+            if wasm_bytes.is_none() && !schema.has_all_declarative_rules() {
+                let missing: Vec<&str> = schema
+                    .commands
+                    .iter()
+                    .filter(|c| c.rule.is_none())
+                    .map(|c| c.name.as_str())
+                    .collect();
+                return Err(format!(
+                    "no Wasm rules provided and commands {missing:?} have no declarative `[commands.rule]`"
+                ));
+            }
+            // Validate initial Wasm module up front when provided.
+            if let Some(bytes) = wasm_bytes {
+                let _ = CompiledRules::compile(bytes, wasm_config)?;
+            }
             let mut cfg = ClusterConfig::<DynamicProgram>::new(
                 cluster.node_id,
                 cluster.listen_addr,
@@ -1237,15 +1381,25 @@ mod consensus_dynamic {
             cfg.election_timeout_ticks = cluster.election_timeout_ticks;
             cfg.heartbeat_interval_ticks = cluster.heartbeat_interval_ticks;
             cfg.options = options;
-            cfg.initial_rules_wasm = Some(wasm_bytes.to_vec());
+            cfg.initial_rules_wasm = Some(wasm_bytes.map(|b| b.to_vec()).unwrap_or_default());
+            let schema_for_compiler = schema.clone();
             cfg.rule_compiler = Some(Arc::new(move |bytes: &[u8]| {
-                let compiled = CompiledRules::compile(bytes, wasm_config)?;
-                make_raw_wasm_checker(&compiled)
+                let wasm_checker = if bytes.is_empty() {
+                    None
+                } else {
+                    let compiled = CompiledRules::compile(bytes, wasm_config)?;
+                    Some(make_raw_wasm_checker(&compiled)?)
+                };
+                if schema_for_compiler.has_any_declarative_rules() {
+                    crate::rules::make_tiered_checker(schema_for_compiler.clone(), wasm_checker)
+                } else {
+                    wasm_checker.ok_or_else(|| "no rules configured".to_string())
+                }
             }));
             let node = ConsensusNode::open(dir, cfg).map_err(|e| e.to_string())?;
             Ok(DynamicClusterNode {
                 node,
-                schema: Arc::new(schema),
+                schema,
                 read_consistency: cluster.read_consistency,
             })
         }

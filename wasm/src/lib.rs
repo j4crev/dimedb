@@ -37,7 +37,9 @@ use wasmtime::{
     TypedFunc,
 };
 
+pub mod codegen;
 pub mod dynamic;
+pub mod rules;
 
 const CMD_OFFSET: u32 = 0;
 const REPLY_OFFSET: u32 = 4096;
