@@ -20,7 +20,7 @@ Built on top of the embedded core:
 - The `dimedb` CLI (`diff`, `plan`, `gen`, `export`, `feed`) and `dimedb.toml` / `dimedb.lock` tooling (`dimedb-cli`)
 - Asynchronous TCP log shipping and warm `Standby` replicas (`dimedb-replication`)
 - Raft-based RPO=0 consensus replication and unattended automatic failover (`dimedb-consensus`)
-- Sandboxed WebAssembly rules, hot-swap, shadow mode, and schema-driven `DynamicEngine` (`dimedb-wasm`)
+- Declarative TOML rules & presets (`ledger`, `holds`), sandboxed WebAssembly rules with hot-swap & shadow mode, and schema-driven `DynamicEngine` (`dimedb-wasm`)
 
 ## How it works
 
@@ -157,6 +157,11 @@ db.close()?;
 - **No CLI / pure Rust?** You can also write `#[derive(Tables, Encode, Decode)]`
   structs and enums directly without `dimedb.toml`
   ([docs/schema-and-wasm.md](docs/schema-and-wasm.md#three-ways-to-define-a-schema)).
+- **No Rust rules at all (schema-driven / polyglot hosts)?** With `dimedb-wasm`,
+  you can declare `[app] preset = "ledger"` (or `"holds"`) or inline
+  `[commands.rule]` blocks in `dimedb.toml` and open `DynamicEngine::open_with_rules`
+  with `None` for the Wasm module—falling back to `.wasm` only for commands that
+  need custom logic ([docs/schema-and-wasm.md](docs/schema-and-wasm.md#declarative-rules-presets-and-tiered-wasm-fallback)).
 
 ## Documentation
 
