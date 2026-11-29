@@ -344,3 +344,95 @@ fn cluster_wide_rule_swap_survives_failover() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[test]
+fn concurrent_writes_and_reads_on_three_node_cluster() {
+    use std::sync::Arc;
+
+    let cluster = TestCluster::start("concurrent", 1024);
+    let leader_id = cluster.wait_for_leader(Duration::from_secs(5));
+    let leader = Arc::new(cluster);
+
+    let workers = 16usize;
+    let ops_per_worker = 50usize;
+    let total_ops = workers * ops_per_worker;
+
+    // Seed one account per worker.
+    for w in 0..workers {
+        let account = (w + 1) as u64;
+        let req_id = (w + 1) as u128;
+        assert_eq!(
+            leader.nodes[&leader_id]
+                .call(
+                    req_id,
+                    Command::CreateAccount {
+                        account,
+                        balance: (ops_per_worker as u64) * 10,
+                    },
+                )
+                .unwrap(),
+            Outcome::Done(Reply::Ok)
+        );
+    }
+
+    // Fire concurrent writes and concurrent linearizable reads simultaneously.
+    std::thread::scope(|s| {
+        for w in 0..workers {
+            let cluster = Arc::clone(&leader);
+            s.spawn(move || {
+                let account = (w + 1) as u64;
+                let node = &cluster.nodes[&leader_id];
+                for i in 0..ops_per_worker {
+                    let req_id = 1_000 + (w * ops_per_worker + i) as u128;
+                    let out = node
+                        .call(req_id, Command::Debit { account, amount: 10 })
+                        .unwrap();
+                    assert!(
+                        matches!(out, Outcome::Done(Reply::Balance(_))),
+                        "unexpected outcome for worker {w} op {i}: {out:?}"
+                    );
+                }
+            });
+        }
+        // Concurrent linearizable reads (tests that ReadIndex events are never dropped
+        // while Propose events are being drained).
+        for _ in 0..4 {
+            let cluster = Arc::clone(&leader);
+            s.spawn(move || {
+                let node = &cluster.nodes[&leader_id];
+                for _ in 0..25 {
+                    let _ = node.read(|s| s.accounts.len()).unwrap();
+                }
+            });
+        }
+    });
+
+    // Verify leader and all followers converged to the exact expected state with no gaps.
+    let expected_seq = (workers + total_ops) as u64;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    for (&id, node) in &leader.nodes {
+        while node.applied_seq() < expected_seq {
+            assert!(
+                !node.is_stopped(),
+                "node {id} stopped unexpectedly at seq {}",
+                node.applied_seq()
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "node {id} did not reach seq {expected_seq} (at {})",
+                node.applied_seq()
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(node.applied_seq(), expected_seq);
+        node.read_local(|s| {
+            for w in 0..workers {
+                let account = (w + 1) as u64;
+                assert_eq!(
+                    s.accounts[&account].balance, 0,
+                    "node {id} account {account} balance mismatch"
+                );
+            }
+        });
+    }
+}
