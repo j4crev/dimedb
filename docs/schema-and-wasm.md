@@ -6,7 +6,7 @@
 |---|---|---|---|
 | **Hand-written Rust** (`#[derive(Tables, Encode, Decode)]`) | Required on every table field and enum variant | Required on `impl Program`; bump + implement `upgrade_state` / `upgrade_reply` on breaking wire changes | Pure Rust apps with zero extra tooling |
 | **Schema-first Rust** (`dimedb.toml` + `dimedb gen --lang rust`) | Optional in `dimedb.toml` (`dimedb.lock` pins them); `gen` emits the Rust attributes | Still wired into `impl Program` (`const VERSION: u32 = schema::VERSION;`), driven from `[app] version` in `dimedb.toml` | Rust apps that want `dimedb diff` / `plan`, TypeScript bindings, and offline `export` / `feed` |
-| **Dynamic + Wasm** (`dimedb.toml` + `DynamicEngine` / Unsworn) | Optional in `dimedb.toml` (`dimedb.lock` pins them) | Handled internally — you never implement `Program` or `Program::VERSION` in Rust (use `dimedb diff` to guard against breaking field edits) | Polyglot / sealed hosts (like Unsworn) and zero-restart Wasm rule deploys |
+| **Dynamic + declarative / Wasm** (`dimedb.toml` + `DynamicEngine` / Unsworn) | Optional in `dimedb.toml` (`dimedb.lock` pins them) | Handled internally — you never implement `Program` or `Program::VERSION` in Rust (use `dimedb diff` to guard against breaking field edits) | Polyglot / sealed hosts (like Unsworn), zero-toolchain presets/TOML rules, and zero-restart Wasm rule deploys |
 
 ## Schema config (`dimedb.toml`), `dimedb.lock`, and CLI
 
@@ -109,13 +109,74 @@ db.set_checker(Some(checker))?;
 - **Schema-driven dynamic mode:**
   [`dimedb_wasm::dynamic::DynamicEngine`](../wasm/src/dynamic.rs) drives
   `Engine` directly from `dimedb.toml` (+ optional `dimedb.lock`, validating
-  unique table tags) and a `.wasm` rule module with a JSON API—no
-  compiled Rust row structs required:
+  unique table tags) with a JSON API—no compiled Rust row structs required:
+  - `open_with_rules(dir, schema, wasm_bytes: Option<&[u8]>, opts, wasm_cfg)` (declarative rules, Wasm rules, or both)
   - `call_json` (at-most-once command execution)
   - `get_json` (point lookup by primary key)
   - `list_json` (paginated table scan)
   - `find_json` (secondary index query)
   - `lookup_json` (request ID status lookup)
   - `hot_swap` (zero-restart Wasm rule replacement)
-  - With the `consensus` Cargo feature enabled, `DynamicClusterNode` runs the
+  - With the `consensus` Cargo feature enabled, `DynamicClusterNode::open_with_rules` runs the
     same dynamic JSON API on top of `dimedb-consensus`.
+
+## Declarative rules, presets, and tiered Wasm fallback
+
+For hosts like Unsworn—or any `DynamicEngine` / `DynamicClusterNode` user who
+wants transactional state without compiling a `.wasm` module—`dimedb.toml`
+supports built-in **presets** and inline **`[commands.rule]`** blocks evaluated
+natively in Rust with checked arithmetic:
+
+```toml
+[app]
+name = "Wallet"
+version = 1
+preset = "ledger" # expands accounts + CreateAccount, Deposit, Debit, Transfer
+
+# Extend a preset with custom declarative commands (still zero Wasm):
+[[commands]]
+name = "ApplyFee"
+fields = [
+  { name = "account", type = "u64" },
+  { name = "fee", type = "u64" },
+]
+
+[commands.rule]
+load = { old = { get = "accounts", key = "cmd.account", or_reject = "NoSuchAccount" } }
+require = [
+  { check = "cmd.fee > 0", reject = "Invalid" },
+  { check = "old.balance >= cmd.fee", reject = "Insufficient", with = { balance = "old.balance" } },
+]
+put = [
+  { table = "accounts", key = "cmd.account", set = {
+    balance  = "old.balance - cmd.fee",
+    credited = "old.credited",
+    debited  = "old.debited + cmd.fee",
+  }},
+]
+reply = { kind = "Balance", balance = "old.balance - cmd.fee" }
+```
+
+```rust
+use dimedb::Options;
+use dimedb_wasm::{WasmConfig, dynamic::{DynamicEngine, DynamicSchema}};
+use serde_json::json;
+
+let schema = DynamicSchema::from_toml(&std::fs::read_to_string("dimedb.toml")?)?;
+// Pass `None` when every command is covered by a preset or `[commands.rule]`,
+// or `Some(&wasm_bytes)` to fall back to Wasm for commands without a TOML rule.
+let eng = DynamicEngine::open_with_rules(
+    dir,
+    schema,
+    None,
+    Options::default(),
+    WasmConfig::default(),
+)?;
+
+eng.call_json("CreateAccount", 1, &json!({ "account": 7, "balance": 100 }))?;
+eng.call_json("Debit", 2, &json!({ "account": 7, "amount": 30 }))?;
+```
+
+- **Built-in presets:** `preset = "ledger"` (`accounts` + `CreateAccount`, `Deposit`, `Debit`, `Transfer`) and `preset = "holds"` (`holds` with `owner` index + `Reserve`, `Confirm`, `Cancel`), or `presets = ["ledger", "holds"]`. User-declared tables, commands, or replies with the same name override the preset defaults.
+- **Load primitives:** `get = "<table>"` with `key` (and optional `or_reject`), or `count = "<table>"` with optional `index`, `value`, and `where = "row.until_ms > now_ms"`.
+- **Tiered Wasm fallback:** When `wasm_bytes` is `Some(...)`, commands with `[commands.rule]` execute natively and any command without one dispatches to the Wasm module. `dimedb_wasm::codegen::generate_wasm_rust(&schema)` emits typed guest bindings directly from a parsed `DynamicSchema`.
