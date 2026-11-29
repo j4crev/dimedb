@@ -669,6 +669,16 @@ enum PendingProposal<P: Program> {
     },
 }
 
+fn latest_pending_batch<P: Program>(
+    pending: &mut HashMap<u64, PendingProposal<P>>,
+) -> Option<&mut PendingProposal<P>> {
+    let max_idx = pending
+        .iter()
+        .filter_map(|(&idx, p)| matches!(p, PendingProposal::Batch { .. }).then_some(idx))
+        .max()?;
+    pending.get_mut(&max_idx)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn raft_loop<P: Program>(
     mut raft: RaftCore<FileDir>,
@@ -687,6 +697,7 @@ fn raft_loop<P: Program>(
     outbound: Outbound,
 ) {
     let mut writer: Option<Writer<P, usize>> = None;
+    let mut pending_event: Option<RaftEvent<P>> = None;
     let mut deferred_proposes: Vec<(
         u128,
         P::Command,
@@ -919,91 +930,93 @@ fn raft_loop<P: Program>(
     };
 
     loop {
-        // Drain any proposals buffered while waiting for the new leader's Noop to commit.
+        // Drain any proposals buffered while waiting for the new leader's Noop to commit
+        // or spilled from a full batch.
         if !deferred_proposes.is_empty() {
             if raft.role() != Role::Leader {
                 for (_, _, reply) in deferred_proposes.drain(..) {
                     reply.send(Err(CallError::NotLeader(raft.leader_id())));
                 }
             } else if let Some(w) = writer.as_mut() {
-                let (request_id, command, reply) = deferred_proposes.remove(0);
-                {
-                    {
-                        let now = now_ms();
-                        let mut batch_replies: Vec<
-                            Option<ReplyTarget<Result<Outcome<P::Reply>, CallError>>>,
-                        > = Vec::new();
-                        let mut queued = vec![(request_id, command, reply)];
-                        queued.extend(deferred_proposes.drain(..));
-                        for (req_id, cmd, rep) in queued {
-                            let idx = batch_replies.len();
-                            batch_replies.push(Some(rep));
-                            match w.submit_with_flushed(idx, req_id, &cmd, now, applied_seq) {
-                                Ok(None) => {}
-                                Ok(Some((i, outcome))) => {
-                                    if let Some(target) = batch_replies[i].take() {
-                                        target.send(Ok(outcome));
-                                    }
-                                }
-                                Err(i) => {
-                                    if let Some(target) = batch_replies[i].take() {
-                                        target.send(Ok(Outcome::Unknown));
-                                    }
-                                }
+                let now = now_ms();
+                let mut batch_replies: Vec<
+                    Option<ReplyTarget<Result<Outcome<P::Reply>, CallError>>>,
+                > = Vec::new();
+                let queued = std::mem::take(&mut deferred_proposes);
+                for (req_id, cmd, rep) in queued {
+                    let idx = batch_replies.len();
+                    batch_replies.push(Some(rep));
+                    match w.submit_with_flushed(idx, req_id, &cmd, now, applied_seq) {
+                        Ok(None) => {}
+                        Ok(Some((i, outcome))) => {
+                            if let Some(target) = batch_replies[i].take() {
+                                target.send(Ok(outcome));
                             }
                         }
-                        if let Some(batch) = w.take_batch() {
-                            let parts = batch.into_parts();
-                            let need_clock = parts.refused_ms > store.stored_ms();
-                            let mut waiters = Vec::with_capacity(parts.waiters.len());
-                            for (i, outcome) in parts.waiters {
-                                if let Some(target) = batch_replies[i].take() {
-                                    waiters.push((target, outcome));
+                        Err(i) => {
+                            if let Some(target) = batch_replies[i].take() {
+                                deferred_proposes.push((req_id, cmd, target));
+                            }
+                        }
+                    }
+                }
+                if let Some(batch) = w.take_batch() {
+                    let parts = batch.into_parts();
+                    let need_clock = parts.refused_ms > store.stored_ms();
+                    let mut waiters = Vec::with_capacity(parts.waiters.len());
+                    for (i, outcome) in parts.waiters {
+                        if let Some(target) = batch_replies[i].take() {
+                            waiters.push((target, outcome));
+                        }
+                    }
+                    if parts.count == 0 && !need_clock {
+                        if let Some(PendingProposal::Batch {
+                            waiters: in_flight, ..
+                        }) = latest_pending_batch(&mut pending_proposals)
+                        {
+                            in_flight.extend(waiters);
+                        } else {
+                            for (target, outcome) in waiters {
+                                target.send(Ok(outcome));
+                            }
+                        }
+                    } else {
+                        let ship = ShipBatch {
+                            first_seq: parts.first_seq,
+                            count: parts.count,
+                            time_ms: parts.time_ms.max(parts.refused_ms),
+                            payload: parts.payload,
+                        };
+                        match raft.propose(RaftPayload::Batch(ship)) {
+                            Ok((Some(raft_idx), ready)) => {
+                                pending_proposals.insert(
+                                    raft_idx,
+                                    PendingProposal::Batch {
+                                        waiters,
+                                        lookups: Vec::new(),
+                                    },
+                                );
+                                if !process_ready(
+                                    ready,
+                                    &mut raft,
+                                    &mut store,
+                                    &mut ids,
+                                    &mut writer,
+                                    &mut applied_seq,
+                                    &mut now_ms_floor,
+                                    &mut last_applied_index,
+                                    &mut last_applied_term,
+                                    &mut last_compacted_index,
+                                    &mut active_wasm,
+                                    &mut pending_proposals,
+                                    &mut pending_reads,
+                                ) {
+                                    return;
                                 }
                             }
-                            if parts.count == 0 && !need_clock {
-                                for (target, outcome) in waiters {
-                                    target.send(Ok(outcome));
-                                }
-                            } else {
-                                let ship = ShipBatch {
-                                    first_seq: parts.first_seq,
-                                    count: parts.count,
-                                    time_ms: parts.time_ms.max(parts.refused_ms),
-                                    payload: parts.payload,
-                                };
-                                match raft.propose(RaftPayload::Batch(ship)) {
-                                    Ok((Some(raft_idx), ready)) => {
-                                        pending_proposals.insert(
-                                            raft_idx,
-                                            PendingProposal::Batch {
-                                                waiters,
-                                                lookups: Vec::new(),
-                                            },
-                                        );
-                                        if !process_ready(
-                                            ready,
-                                            &mut raft,
-                                            &mut store,
-                                            &mut ids,
-                                            &mut writer,
-                                            &mut applied_seq,
-                                            &mut now_ms_floor,
-                                            &mut last_applied_index,
-                                            &mut last_applied_term,
-                                            &mut last_compacted_index,
-                                            &mut active_wasm,
-                                            &mut pending_proposals,
-                                            &mut pending_reads,
-                                        ) {
-                                            return;
-                                        }
-                                    }
-                                    _ => {
-                                        for (target, _) in waiters {
-                                            target.send(Err(CallError::NotLeader(raft.leader_id())));
-                                        }
-                                    }
+                            _ => {
+                                for (target, _) in waiters {
+                                    target.send(Err(CallError::NotLeader(raft.leader_id())));
                                 }
                             }
                         }
@@ -1011,12 +1024,22 @@ fn raft_loop<P: Program>(
                 }
             }
         }
-        let elapsed = last_tick.elapsed();
-        let wait = tick_interval.saturating_sub(elapsed);
-        let ev = match rx.recv_timeout(wait) {
-            Ok(ev) => Some(ev),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        let ev = if let Some(ev) = pending_event.take() {
+            Some(ev)
+        } else if !deferred_proposes.is_empty() && writer.is_some() {
+            match rx.try_recv() {
+                Ok(ev) => Some(ev),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        } else {
+            let elapsed = last_tick.elapsed();
+            let wait = tick_interval.saturating_sub(elapsed);
+            match rx.recv_timeout(wait) {
+                Ok(ev) => Some(ev),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
         };
 
         if let Some(ev) = ev {
@@ -1079,22 +1102,17 @@ fn raft_loop<P: Program>(
                                 command,
                                 reply,
                             }) => queued.push((request_id, command, reply)),
+                            Ok(RaftEvent::Shutdown) => {
+                                for (_, _, r) in queued {
+                                    r.send(Err(CallError::Stopped));
+                                }
+                                return;
+                            }
                             Ok(other) => {
-                                // Process non-propose event after this batch; handle inline.
-                                // Re-dispatching inline for Inbound/Shutdown is safe.
-                                if matches!(other, RaftEvent::Shutdown) {
-                                    for (_, _, r) in queued {
-                                        r.send(Err(CallError::Stopped));
-                                    }
-                                    return;
-                                }
-                                if let RaftEvent::Inbound(m) = other
-                                    && let Ok(rdy) = raft.step(m)
-                                {
-                                    for (p, msg) in rdy.messages {
-                                        outbound.send(p, msg);
-                                    }
-                                }
+                                // Preserve non-propose events for the next loop iteration so
+                                // Inbound Raft RPCs run full `process_ready` and reads/lookups/
+                                // rule-swaps are never dropped.
+                                pending_event = Some(other);
                                 break;
                             }
                             Err(_) => break,
@@ -1102,7 +1120,6 @@ fn raft_loop<P: Program>(
                     }
 
                     let now = now_ms();
-                    let mut deferred = Vec::new();
                     for (req_id, cmd, rep) in queued {
                         let idx = batch_replies.len();
                         batch_replies.push(Some(rep));
@@ -1115,7 +1132,7 @@ fn raft_loop<P: Program>(
                             }
                             Err(i) => {
                                 if let Some(target) = batch_replies[i].take() {
-                                    deferred.push((req_id, cmd, target));
+                                    deferred_proposes.push((req_id, cmd, target));
                                 }
                             }
                         }
@@ -1131,8 +1148,15 @@ fn raft_loop<P: Program>(
                             }
                         }
                         if parts.count == 0 && !need_clock_barrier {
-                            for (target, outcome) in waiters {
-                                target.send(Ok(outcome));
+                            if let Some(PendingProposal::Batch {
+                                waiters: in_flight, ..
+                            }) = latest_pending_batch(&mut pending_proposals)
+                            {
+                                in_flight.extend(waiters);
+                            } else {
+                                for (target, outcome) in waiters {
+                                    target.send(Ok(outcome));
+                                }
                             }
                         } else {
                             let ship = ShipBatch {
@@ -1184,10 +1208,6 @@ fn raft_loop<P: Program>(
                             }
                         }
                     }
-                    // Any commands that didn't fit in this batch: return Unknown so caller retries.
-                    for (_, _, target) in deferred {
-                        target.send(Ok(Outcome::Unknown));
-                    }
                 }
                 RaftEvent::Lookup { request_id, reply } => {
                     if let Some(w) = writer.as_mut() {
@@ -1209,9 +1229,16 @@ fn raft_loop<P: Program>(
                                         .map_or(Outcome::Unknown, |(_, o)| o);
                                     let need_clock = parts.refused_ms > store.stored_ms();
                                     if parts.count == 0 && !need_clock {
-                                        let ans =
-                                            conclude_lookup::<P>(&shared, request_id, outcome);
-                                        reply.send(ans);
+                                        if let Some(PendingProposal::Batch {
+                                            lookups: in_flight, ..
+                                        }) = latest_pending_batch(&mut pending_proposals)
+                                        {
+                                            in_flight.push((request_id, reply, outcome));
+                                        } else {
+                                            let ans =
+                                                conclude_lookup::<P>(&shared, request_id, outcome);
+                                            reply.send(ans);
+                                        }
                                     } else {
                                         let ship = ShipBatch {
                                             first_seq: parts.first_seq,
