@@ -14,7 +14,7 @@ use dimedb_cli::export;
 use dimedb_cli::schema::Schema;
 
 #[derive(Parser)]
-#[command(name = "dimedb", about = "Schema, plan/diff/gen, feed and export CLI for dimeDB")]
+#[command(name = "dimedb", version, about = "Schema, plan/diff/gen, feed and export CLI for dimeDB")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

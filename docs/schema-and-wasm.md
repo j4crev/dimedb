@@ -12,7 +12,37 @@
 
 Instead of maintaining row structs, table tags, limits, and invariants by hand,
 you can declare them in `dimedb.toml` and drive them with the
-[`dimedb`](../cli/src/main.rs) CLI (`dimedb-cli`):
+[`dimedb`](../cli/src/main.rs) CLI (`dimedb-cli`).
+
+### Installing the CLI
+
+The CLI is optional tooling; the library needs no install. Each release
+publishes static Linux (x86_64, aarch64; musl) and macOS (Apple silicon,
+Intel) binaries. To install the latest into `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/j4crev/dimedb/main/install.sh | sh
+```
+
+The script checks the archive's SHA-256 and, when the GitHub CLI (`gh`) is
+installed and signed in, the release's build attestation. Set
+`DIMEDB_VERSION=v0.4.1` to pin a release, `DIMEDB_INSTALL_DIR` to install
+elsewhere, and `DIMEDB_VERIFY=1` to require the attestation check (or `0` to
+skip it). The binaries and `.sha256` files can also be downloaded by hand from
+the [releases page](https://github.com/j4crev/dimedb/releases).
+
+To build from source instead (this compiles a bundled SQLite, so it takes a
+while):
+
+```sh
+cargo install --locked --git https://github.com/j4crev/dimedb dimedb-cli
+```
+
+### Commands
+
+Once installed, run these as `dimedb diff …`, `dimedb gen …`, and so on. From
+a checkout, `cargo run --release -p dimedb-cli --` runs the CLI without
+installing it:
 
 ```sh
 cargo run --release -p dimedb-cli -- diff new.toml --old old.toml --fail-on-breaking

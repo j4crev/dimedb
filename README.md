@@ -116,9 +116,11 @@ let account = db.get_json("accounts", &json!(7))?; // { "balance": 70, "credited
   in `dimedb.toml`, or pass `Some(&wasm_bytes)` to `open_with_rules` for
   commands that need arbitrary Rust/Wasm logic
   ([docs/schema-and-wasm.md](docs/schema-and-wasm.md#declarative-rules-presets-and-tiered-wasm-fallback)).
-- **Optional `dimedb-cli`:** Install `dimedb-cli` only when you want schema
+- **Optional `dimedb-cli`:** Install the `dimedb` CLI only when you want schema
   `diff`/`plan`, static codegen (`dimedb gen --lang rust|ts|wasm-rust`), or
-  offline `export`/`feed`.
+  offline `export`/`feed`. Prebuilt binaries for Linux and macOS:
+  `curl -fsSL https://raw.githubusercontent.com/j4crev/dimedb/main/install.sh | sh`
+  ([other options](docs/schema-and-wasm.md#installing-the-cli)).
 - **Async, lookups, and clean shutdown:** `db.call_json_async(cmd, id, &args).await`
   and `db.lookup_json_async(id).await` work on any async runtime with zero
   runtime dependencies; dropping the engine is crash-safe, and `Engine::close()`

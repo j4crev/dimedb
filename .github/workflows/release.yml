@@ -1,13 +1,18 @@
 name: Release
 
+# A `v*` tag builds the `dimedb` CLI and publishes it as a GitHub Release,
+# which install.sh downloads from. Running it by hand (workflow_dispatch)
+# builds and uploads the archives as workflow artifacts without releasing.
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
 
-permissions:
-  contents: write
+# Each job asks for what it needs. Actions are pinned to commits, so a tag
+# that's moved later can't change what runs with these permissions;
+# Dependabot updates the pins.
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,56 +20,96 @@ env:
 jobs:
   build:
     name: Build dimedb CLI (${{ matrix.target }})
+    permissions:
+      contents: read
+      id-token: write # sign the build attestation
+      attestations: write
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
+          # Static binaries, built against musl in a container, so they run
+          # on any Linux distribution (including Alpine).
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+          # Both are built on an Apple silicon runner, whose toolchain
+          # builds for either.
           - os: macos-latest
             target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: dimedb-${{ matrix.target }}.tar.gz
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Install cross
+        if: runner.os == 'Linux'
+        run: cargo install cross --locked --version 0.2.5
 
       - name: Build dimedb CLI
-        run: cargo build --release --target ${{ matrix.target }} -p dimedb-cli --bin dimedb
+        if: runner.os == 'Linux'
+        run: cross build --profile dist --locked -p dimedb-cli --bin dimedb --target "$TARGET"
 
+      - name: Build dimedb CLI
+        if: runner.os == 'macOS'
+        run: cargo build --profile dist --locked -p dimedb-cli --bin dimedb --target "$TARGET"
+
+      # Names carry no version, so install.sh can fetch
+      # releases/latest/download/dimedb-<target>.tar.gz.
       - name: Package archive
-        shell: bash
         run: |
           mkdir -p dist
-          ARCHIVE="dimedb-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
-          tar -czf "dist/${ARCHIVE}" -C "target/${{ matrix.target }}/release" dimedb
-          (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          cp LICENSE "target/$TARGET/dist/"
+          tar -czf "dist/$ARCHIVE" -C "target/$TARGET/dist" dimedb LICENSE
+          cd dist
+          # macOS has `shasum` where Linux has `sha256sum`; they write the same line.
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          else
+            shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+          fi
+
+      # Records, signed by GitHub, that this workflow built the archive
+      # from this commit. `gh attestation verify` checks it; install.sh
+      # does when `gh` is available (DIMEDB_VERIFY).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ env.ARCHIVE }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dimedb-${{ matrix.target }}
           path: dist/*
+          if-no-files-found: error
 
   release:
     name: Publish GitHub Release
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write # create the release and upload its assets
     runs-on: ubuntu-latest
     steps:
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: dist/*
