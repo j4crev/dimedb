@@ -14,11 +14,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use dimedb::core::{Faults, Publisher};
+use dimedb::core::{AtomicPublisher, Faults};
 use dimedb::disk::FileDir;
 use dimedb::engine::{Engine, Options};
 use dimedb::log::{self, OpenError};
@@ -499,7 +499,7 @@ fn connect_and_handshake(
 pub struct Standby<P: Program> {
     dir_path: PathBuf,
     store: Arc<Mutex<Option<Store<FileDir>>>>,
-    published: Arc<RwLock<Publisher<P>>>,
+    published: Arc<AtomicPublisher<P>>,
     applied_seq: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     following: Arc<AtomicBool>,
@@ -523,8 +523,7 @@ impl<P: Program> Standby<P> {
         )?;
         let init_gen = store.generation();
         let init_stored_ms = store.stored_ms();
-        let publisher = Publisher::from_state(state, seq);
-        let published = Arc::new(RwLock::new(publisher));
+        let published = Arc::new(AtomicPublisher::from_state(state, seq));
         let last_error = Arc::new(Mutex::new(None));
         let house = Arc::new((
             Mutex::new(StandbyHouseState {
@@ -558,10 +557,10 @@ impl<P: Program> Standby<P> {
         })
     }
 
-    /// Reads the standby's replicated state.
+    /// Reads the standby's replicated state (lock-free).
     pub fn read<R>(&self, f: impl FnOnce(&P::State) -> R) -> R {
-        let guard = self.published.read().expect("standby publish panicked");
-        f(guard.state())
+        let guard = self.published.load();
+        f(&guard.state)
     }
 
     /// The last sequence number durably applied on this standby.
@@ -824,7 +823,7 @@ impl<P: Program> Drop for Standby<P> {
 
 fn standby_house_loop<P: Program>(
     dir: FileDir,
-    published: Arc<RwLock<Publisher<P>>>,
+    published: Arc<AtomicPublisher<P>>,
     house: Arc<(Mutex<StandbyHouseState>, Condvar)>,
     last_error: Arc<Mutex<Option<String>>>,
     options: Options,
@@ -863,7 +862,7 @@ fn standby_house_loop<P: Program>(
 
 fn standby_chores<P: Program>(
     dir: &FileDir,
-    published: &RwLock<Publisher<P>>,
+    published: &AtomicPublisher<P>,
     options: &Options,
     generation: u64,
     stored_ms: u64,
@@ -878,14 +877,9 @@ fn standby_chores<P: Program>(
         Faults::default(),
     )?;
     if let Some(mut slicer) = slicer {
-        loop {
-            let guard = published.read().expect("standby publish panicked");
-            let done = slicer.step(guard.state(), guard.seq());
-            drop(guard);
-            if done {
-                break;
-            }
-        }
+        let snap = published.snapshot();
+        while !slicer.step(&snap.state, snap.seq) {}
+        drop(snap);
         let times = store::Times {
             now_ms: stored_ms,
             horizon: 0,
@@ -897,7 +891,7 @@ fn standby_chores<P: Program>(
 
 fn apply_batch_inner<P: Program>(
     store: &Mutex<Option<Store<FileDir>>>,
-    published: &RwLock<Publisher<P>>,
+    published: &AtomicPublisher<P>,
     applied_seq: &AtomicU64,
     house: &(Mutex<StandbyHouseState>, Condvar),
     batch: &ShipBatch,
@@ -953,10 +947,7 @@ fn apply_batch_inner<P: Program>(
             store.generation() != before_gen,
         )
     };
-    {
-        let mut pub_guard = published.write().expect("standby publish panicked");
-        pub_guard.publish(&changes, last_seq);
-    }
+    published.publish(&changes, last_seq);
     applied_seq.store(last_seq, Ordering::Release);
     if rotated {
         let (lock, cv) = house;

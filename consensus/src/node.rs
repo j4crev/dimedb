@@ -14,13 +14,13 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dimedb::ShipBatch;
-use dimedb::core::{Checker, Faults, Outcome, Publisher, Writer, key_time};
+use dimedb::core::{AtomicPublisher, Checker, Faults, Outcome, Writer, key_time};
 use dimedb::disk::{Dir, FileDir};
 use dimedb::engine::{Lookup, LookupError, Options};
 use dimedb::log::{self, OpenError};
@@ -415,7 +415,7 @@ struct SharedState<P: Program> {
     node_id: NodeId,
     dir_path: PathBuf,
     file_dir: FileDir,
-    published: RwLock<Publisher<P>>,
+    published: AtomicPublisher<P>,
     applied_seq: AtomicU64,
     role: AtomicU64,      // 0 = Follower, 1 = Candidate, 2 = Leader
     leader_id: AtomicU64, // 0 = None
@@ -535,7 +535,7 @@ impl<P: Program> ConsensusNode<P> {
         let initial_kept = cs.store.kept_from();
         let initial_horizon = cs.ids.horizon();
         let initial_full = compute_disk_full(&file_dir, &cfg.options, 0)?;
-        let publisher = Publisher::from_state(cs.state, cs.seq);
+        let publisher = AtomicPublisher::from_state(cs.state, cs.seq);
 
         let raft_dir = FileDir::open(&raft_dir_path)?;
         let mut peer_ids: Vec<NodeId> = cfg.peers.keys().copied().collect();
@@ -552,7 +552,7 @@ impl<P: Program> ConsensusNode<P> {
             node_id: cfg.node_id,
             dir_path: dir.to_path_buf(),
             file_dir: file_dir.clone(),
-            published: RwLock::new(publisher),
+            published: publisher,
             applied_seq: AtomicU64::new(cs.seq),
             role: AtomicU64::new(0),
             leader_id: AtomicU64::new(0),
@@ -742,10 +742,10 @@ impl<P: Program> ConsensusNode<P> {
         ConsensusPending(slot)
     }
 
-    /// Reads the locally committed `Publisher` state without network coordination.
+    /// Reads the locally committed `Publisher` state without network coordination (lock-free).
     pub fn read_local<R>(&self, f: impl FnOnce(&P::State) -> R) -> R {
-        let guard = self.shared.published.read().expect("published poisoned");
-        f(guard.state())
+        let guard = self.shared.published.load();
+        f(&guard.state)
     }
 
     /// Linearizable read via Raft `ReadIndex` on the leader.
@@ -1230,10 +1230,7 @@ fn raft_loop<P: Program>(
                         *last_applied_index = snap.last_included_index;
                         *last_applied_term = snap.last_included_term;
                         *last_compacted_index = snap.last_included_index;
-                        {
-                            let mut pub_g = shared.published.write().expect("published poisoned");
-                            *pub_g = Publisher::from_state(cs.state, cs.seq);
-                        }
+                        shared.published.publish_snapshot(cs.state, cs.seq);
                         shared.applied_seq.store(cs.seq, Ordering::Release);
                         shared.now_ms.store(cs.now_ms, Ordering::Release);
                         shared.horizon.store(ids.horizon(), Ordering::Release);
@@ -1387,12 +1384,7 @@ fn raft_loop<P: Program>(
             && writer.is_none()
             && *last_applied_index >= raft.leader_noop_index()
         {
-            let state = shared
-                .published
-                .read()
-                .expect("published poisoned")
-                .state()
-                .clone();
+            let state = shared.published.load().state.clone();
             let mut w = Writer::from_parts(
                 state,
                 ids.clone(),
@@ -2096,14 +2088,12 @@ fn apply_committed_batch<P: Program>(
     *now_ms_floor = (*now_ms_floor).max(batch.time_ms);
     if let Some(w) = retry_window_ms {
         ids.forget_before(now_ms_floor.saturating_sub(w));
+        ids.demote_hot(*now_ms_floor, last_seq, 1);
     }
     for (req_id, rec) in decoded_ids {
         ids.insert(req_id, rec);
     }
-    {
-        let mut pub_g = shared.published.write().expect("published poisoned");
-        pub_g.publish(&changes, last_seq);
-    }
+    shared.published.publish(&changes, last_seq);
     *applied_seq = last_seq;
     shared.applied_seq.store(last_seq, Ordering::Release);
     shared.now_ms.store(*now_ms_floor, Ordering::Release);
@@ -2187,14 +2177,9 @@ fn house_chores<P: Program>(
     if let Some(mut slicer) =
         Slicer::<P>::start(dir, generation, options.snapshots, refresh, Faults::default())?
     {
-        loop {
-            let pub_g = shared.published.read().expect("published poisoned");
-            let done = slicer.step(pub_g.state(), pub_g.seq());
-            drop(pub_g);
-            if done {
-                break;
-            }
-        }
+        let snap = shared.published.snapshot();
+        while !slicer.step(&snap.state, snap.seq) {}
+        drop(snap);
         let now_live = now_ms().max(shared.now_ms.load(Ordering::Acquire));
         let horizon = match options.limits.retry_window_ms {
             Some(w) => shared

@@ -64,12 +64,13 @@
 //! commits; [`ensure_spare`], [`Slicer`], [`write_closed_whole`] and [`prune`]
 //! may run beside it, on one other thread.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::marker::PhantomData;
 use std::ops::{ControlFlow, Range};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Instant;
 
@@ -147,26 +148,176 @@ type Table<R> = HashMap<u128, Recorded<R>>;
 /// order of the groups.
 type Share<'a, R> = Vec<(u64, &'a mut [Table<R>])>;
 
+/// Disk-backed loader invoked on cold Bloom-filter hits to recover the full
+/// [`Recorded`] entry from `ids-*` (or not-yet-indexed `log-*`) files.
+pub type IdLoader<R> =
+    Arc<dyn Fn(u128) -> Result<Option<Recorded<R>>, OpenError> + Send + Sync>;
+
+/// Cache-line-blocked Bloom filter: 512-bit (64-byte) blocks, 8 bits per key
+/// (one per `u64` lane), sized at 16 bits/key (2.0 bytes/ID, ~0.09% FPR,
+/// 0% false negatives, single cache-line probe).
+struct BloomFilter {
+    blocks: Vec<[u64; 8]>,
+    seed1: u64,
+    seed2: u64,
+    len: usize,
+    capacity: usize,
+}
+
+impl BloomFilter {
+    /// Target keys per 512-bit block: `512 / 32 = 16 bits/key` = 2.0 bytes/ID.
+    const KEYS_PER_BLOCK: usize = 32;
+
+    fn with_capacity(expected: usize, seed1: u64, seed2: u64) -> Self {
+        let num_blocks = expected.div_ceil(Self::KEYS_PER_BLOCK).max(1);
+        BloomFilter {
+            blocks: vec![[0u64; 8]; num_blocks],
+            seed1,
+            seed2,
+            len: 0,
+            capacity: num_blocks * Self::KEYS_PER_BLOCK,
+        }
+    }
+
+    #[inline]
+    fn mix64(mut x: u64) -> u64 {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    fn hash_id(&self, id: u128) -> (usize, u64) {
+        let lo = id as u64;
+        let hi = (id >> 64) as u64;
+        let h1 = Self::mix64(lo ^ self.seed1 ^ Self::mix64(hi ^ self.seed2));
+        let h2 = Self::mix64(
+            hi ^ self.seed1.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ Self::mix64(lo ^ self.seed2),
+        );
+        let idx = ((u128::from(h1) * (self.blocks.len() as u128)) >> 64) as usize;
+        (idx, h2)
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u128) {
+        let (idx, h2) = self.hash_id(id);
+        let block = &mut self.blocks[idx];
+        for (i, word) in block.iter_mut().enumerate() {
+            *word |= 1u64 << ((h2 >> (i * 6)) & 63);
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    fn might_contain(&self, id: u128) -> bool {
+        let (idx, h2) = self.hash_id(id);
+        let block = &self.blocks[idx];
+        let mut hit = true;
+        for (i, &word) in block.iter().enumerate() {
+            hit &= (word & (1u64 << ((h2 >> (i * 6)) & 63))) != 0;
+        }
+        hit
+    }
+
+    fn bytes(&self) -> usize {
+        self.blocks.len() * std::mem::size_of::<[u64; 8]>()
+    }
+
+    fn has_room(&self, extra: usize) -> bool {
+        self.len.saturating_add(extra) <= self.capacity
+    }
+}
+
+enum Group<R> {
+    /// Active hot bucket: full `HashMap<u128, Recorded<R>>` shards in RAM.
+    Hot {
+        tables: Vec<Table<R>>,
+        len: usize,
+        max_seq: u64,
+    },
+    /// Older durable bucket in the retry window: guarded by compact in-memory
+    /// Bloom filters (~2 bytes/ID) backed by `ids-*` / `log-*` files on disk.
+    Cold {
+        filters: Vec<Arc<BloomFilter>>,
+        count: usize,
+        /// Late/backdated IDs inserted after demotion, kept in RAM until
+        /// durable (`overlay_max_seq <= durable_seq`).
+        overlay: HashMap<u128, Recorded<R>>,
+        overlay_max_seq: u64,
+    },
+}
+
+impl<R> Group<R> {
+    fn len(&self) -> usize {
+        match self {
+            Group::Hot { len, .. } => *len,
+            Group::Cold { count, .. } => *count,
+        }
+    }
+}
+
+impl<R: Clone> Clone for Group<R> {
+    fn clone(&self) -> Self {
+        match self {
+            Group::Hot {
+                tables,
+                len,
+                max_seq,
+            } => Group::Hot {
+                tables: tables.clone(),
+                len: *len,
+                max_seq: *max_seq,
+            },
+            Group::Cold {
+                filters,
+                count,
+                overlay,
+                overlay_max_seq,
+            } => Group::Cold {
+                filters: filters.clone(),
+                count: *count,
+                overlay: overlay.clone(),
+                overlay_max_seq: *overlay_max_seq,
+            },
+        }
+    }
+}
+
 /// Request IDs, in many small tables: a table that grows has to move all it
 /// holds, and one big one would keep every request waiting meanwhile.
 ///
-/// IDs that expire are also grouped by when they were made, so that a whole
-/// group can be forgotten at once.
+/// With a retry window, IDs are grouped into time buckets so whole buckets can
+/// be forgotten at once. Only the newest few seconds of buckets stay hot in
+/// RAM; older durable buckets within the retry window are compacted into
+/// cache-line-blocked Bloom filters (~2 bytes/ID) backed by the `ids-*` (and
+/// not-yet-indexed `log-*`) files on disk.
 pub struct Ids<R> {
     /// By `key_time / slice`. Without a window there is only group 0.
-    groups: BTreeMap<u64, Vec<Table<R>>>,
+    groups: BTreeMap<u64, Group<R>>,
+    /// Keys of currently `Hot` groups, for O(1) demotion checks.
+    hot_groups: BTreeSet<u64>,
+    /// Keys of `Cold` groups with non-empty `overlay` maps.
+    cold_overlays: BTreeSet<u64>,
     /// The span of time one group covers, if IDs expire.
     slice: Option<u64>,
+    /// How many milliseconds of newest buckets stay hot in RAM.
+    hot_window_ms: u64,
     /// IDs made before this may have been forgotten.
     horizon: u64,
-    /// IDs held in `groups`.
+    /// Total IDs held across hot and cold groups.
     len: usize,
-    /// Forgotten tables, freed one at a time: freeing them all at once would
-    /// keep requests waiting.
+    /// Forgotten or demoted tables, freed one at a time: freeing them all at
+    /// once would keep requests waiting.
     dying: Vec<Table<R>>,
-    /// Random, so that the tables fill unevenly and do not all grow at once.
-    /// Spreading the IDs too well would bring the long wait back.
+    /// Random, so that the tables fill unevenly and do not all grow at once,
+    /// and Bloom filters use independent per-filter seeds.
     pick: RandomState,
+    /// Counter mixed into `pick` to derive fresh seeds for each Bloom filter.
+    seed_seq: u64,
+    /// Disk-backed loader for cold Bloom-filter hits.
+    loader: Option<IdLoader<R>>,
 }
 
 #[derive(Clone)]
@@ -180,11 +331,16 @@ impl<R: Clone> Clone for Ids<R> {
     fn clone(&self) -> Self {
         Ids {
             groups: self.groups.clone(),
+            hot_groups: self.hot_groups.clone(),
+            cold_overlays: self.cold_overlays.clone(),
             slice: self.slice,
+            hot_window_ms: self.hot_window_ms,
             horizon: self.horizon,
             len: self.len,
             dying: Vec::new(),
             pick: self.pick.clone(),
+            seed_seq: self.seed_seq,
+            loader: self.loader.clone(),
         }
     }
 }
@@ -200,23 +356,70 @@ struct Placed<R> {
 impl<R> Ids<R> {
     /// Tables in the only group, without a window.
     const TABLES: usize = 4096;
-    /// Tables in each group, with one.
+    /// Tables in each hot group, with one.
     const GROUP_TABLES: usize = 256;
-    /// Groups a window is divided into.
+    /// Minimum groups a window is divided into.
     const GROUPS: u64 = 32;
+    /// Maximum span (ms) of a single time bucket so long windows still demote
+    /// frequently instead of accumulating minutes in one hot bucket.
+    const MAX_SLICE_MS: u64 = 2_000;
+    /// Newest buckets kept hot in RAM before demoting to Bloom filters.
+    const DEFAULT_HOT_WINDOW_MS: u64 = 5_000;
 
     fn new(window: Option<u64>) -> Self {
+        let slice = window.map(|w| (w / Self::GROUPS).clamp(1, Self::MAX_SLICE_MS));
+        let hot_window_ms = match (window, slice) {
+            (Some(w), Some(s)) => Self::DEFAULT_HOT_WINDOW_MS.min(w / 4).max(s),
+            _ => 0,
+        };
         Ids {
             groups: BTreeMap::new(),
-            slice: window.map(|w| (w / Self::GROUPS).max(1)),
+            hot_groups: BTreeSet::new(),
+            cold_overlays: BTreeSet::new(),
+            slice,
+            hot_window_ms,
             horizon: 0,
             len: 0,
             dying: Vec::new(),
             pick: RandomState::new(),
+            seed_seq: 1,
+            loader: None,
         }
     }
 
-    /// Tables in each group.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(window: Option<u64>) -> Self {
+        Self::new(window)
+    }
+
+    /// Attaches the disk-backed loader used to resolve cold Bloom-filter hits.
+    pub(crate) fn set_loader(&mut self, loader: IdLoader<R>) {
+        self.loader = Some(loader);
+    }
+
+    fn next_seeds(&mut self) -> (u64, u64) {
+        let n = self.seed_seq;
+        self.seed_seq = self.seed_seq.wrapping_add(1);
+        let s1 = self.pick.hash_one((n, 0x1111_2222_3333_4444u64));
+        let s2 = self.pick.hash_one((n, 0x5555_6666_7777_8888u64));
+        (s1, s2)
+    }
+
+    fn hot_window_ms(&self) -> u64 {
+        self.hot_window_ms
+    }
+
+    /// Exclusive upper timestamp bound of the bucket containing `id`.
+    fn group_end_time(&self, id: u128) -> u64 {
+        let Some(slice) = self.slice else {
+            return u64::MAX;
+        };
+        (key_time(id) / slice)
+            .saturating_add(1)
+            .saturating_mul(slice)
+    }
+
+    /// Tables in each hot group.
     fn tables(&self) -> usize {
         match self.slice {
             Some(_) => Self::GROUP_TABLES,
@@ -233,12 +436,20 @@ impl<R> Ids<R> {
         (group, self.pick.hash_one(id) as usize % self.tables())
     }
 
-    /// The tables of a group, made if need be.
-    fn group(&mut self, group: u64) -> &mut Vec<Table<R>> {
-        let tables = self.tables();
-        self.groups
-            .entry(group)
-            .or_insert_with(|| (0..tables).map(|_| HashMap::new()).collect())
+    /// Ensures a hot group exists for `group`.
+    fn ensure_hot_group(&mut self, group: u64) {
+        if !self.groups.contains_key(&group) {
+            let tables = self.tables();
+            self.groups.insert(
+                group,
+                Group::Hot {
+                    tables: (0..tables).map(|_| HashMap::new()).collect(),
+                    len: 0,
+                    max_seq: 0,
+                },
+            );
+            self.hot_groups.insert(group);
+        }
     }
 
     /// True if an ID is older than the horizon, and so not kept.
@@ -246,9 +457,41 @@ impl<R> Ids<R> {
         self.slice.is_some() && key_time(id) < self.horizon
     }
 
-    pub fn get(&self, id: u128) -> Option<&Recorded<R>> {
+    /// Looks up `id` in hot RAM first; for older buckets guarded by a Bloom
+    /// filter, probes the filter and reads `ids-*` / `log-*` only on a hit.
+    pub fn lookup(&self, id: u128) -> Result<Option<Cow<'_, Recorded<R>>>, OpenError>
+    where
+        R: Clone,
+    {
         let (group, table) = self.place(id);
-        self.groups.get(&group)?[table].get(&id)
+        match self.groups.get(&group) {
+            None => Ok(None),
+            Some(Group::Hot { tables, .. }) => Ok(tables[table].get(&id).map(Cow::Borrowed)),
+            Some(Group::Cold {
+                filters, overlay, ..
+            }) => {
+                if !overlay.is_empty()
+                    && let Some(rec) = overlay.get(&id)
+                {
+                    return Ok(Some(Cow::Borrowed(rec)));
+                }
+                if !filters.iter().any(|f| f.might_contain(id)) {
+                    return Ok(None);
+                }
+                let Some(loader) = &self.loader else {
+                    return Ok(None);
+                };
+                Ok(loader(id)?.map(Cow::Owned))
+            }
+        }
+    }
+
+    /// Convenience wrapper over [`Ids::lookup`] returning `None` on disk error.
+    pub fn get(&self, id: u128) -> Option<Cow<'_, Recorded<R>>>
+    where
+        R: Clone,
+    {
+        self.lookup(id).ok().flatten()
     }
 
     /// An ID older than the horizon is not kept: it can only come from an old
@@ -258,9 +501,205 @@ impl<R> Ids<R> {
             return;
         }
         let (group, table) = self.place(id);
-        if self.group(group)[table].insert(id, recorded).is_none() {
-            self.len += 1;
+        let seq = recorded.seq;
+        if let Some(existing) = self.groups.get_mut(&group) {
+            match existing {
+                Group::Hot {
+                    tables,
+                    len,
+                    max_seq,
+                } => {
+                    *max_seq = (*max_seq).max(seq);
+                    if tables[table].insert(id, recorded).is_none() {
+                        *len += 1;
+                        self.len += 1;
+                    }
+                }
+                Group::Cold {
+                    count,
+                    overlay,
+                    overlay_max_seq,
+                    ..
+                } => {
+                    *overlay_max_seq = (*overlay_max_seq).max(seq);
+                    if overlay.insert(id, recorded).is_none() {
+                        *count += 1;
+                        self.len += 1;
+                    }
+                    self.cold_overlays.insert(group);
+                }
+            }
+            return;
         }
+        self.ensure_hot_group(group);
+        if let Some(Group::Hot {
+            tables,
+            len,
+            max_seq,
+        }) = self.groups.get_mut(&group)
+        {
+            *max_seq = seq;
+            if tables[table].insert(id, recorded).is_none() {
+                *len += 1;
+                self.len += 1;
+            }
+        }
+    }
+
+    /// Adds durable request IDs belonging to `group` directly into a cold Bloom
+    /// filter without allocating hot `HashMap` entries (used during recovery of
+    /// older `ids-*` files).
+    fn insert_cold_keys(&mut self, group: u64, keys: &[u128]) {
+        if keys.is_empty() || self.slice.is_none() || self.loader.is_none() {
+            return;
+        }
+        let mut added = 0usize;
+        let (s1, s2) = self.next_seeds();
+        let mut filter = BloomFilter::with_capacity(keys.len(), s1, s2);
+        for &id in keys {
+            if !self.past(id) {
+                filter.insert(id);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            return;
+        }
+        let filter = Arc::new(filter);
+        match self.groups.get_mut(&group) {
+            Some(Group::Cold { filters, count, .. }) => {
+                filters.push(filter);
+                *count += added;
+                self.len += added;
+            }
+            Some(Group::Hot { .. }) => {
+                // Only called for groups wholly older than `hot_cutoff`, which
+                // are never created as `Hot` during recovery.
+                unreachable!("insert_cold_keys called on a hot group");
+            }
+            None => {
+                self.groups.insert(
+                    group,
+                    Group::Cold {
+                        filters: vec![filter],
+                        count: added,
+                        overlay: HashMap::new(),
+                        overlay_max_seq: 0,
+                    },
+                );
+                self.len += added;
+            }
+        }
+    }
+
+    /// Demotes hot buckets wholly older than `now_ms - hot_window_ms` whose
+    /// entries are already durable on disk (`max_seq <= durable_seq`) into
+    /// compact Bloom filters (~2 bytes/ID). Demotes at most `max_groups` hot
+    /// buckets per call to bound per-request work.
+    pub fn demote_hot(&mut self, now_ms: u64, durable_seq: u64, max_groups: usize) {
+        let Some(slice) = self.slice else {
+            return;
+        };
+        if self.loader.is_none() {
+            return;
+        }
+
+        // First compact any cold-group overlays whose entries are now durable.
+        if !self.cold_overlays.is_empty() {
+            let ready: Vec<u64> = self
+                .cold_overlays
+                .iter()
+                .copied()
+                .filter(|g| {
+                    matches!(
+                        self.groups.get(g),
+                        Some(Group::Cold {
+                            overlay_max_seq, ..
+                        }) if *overlay_max_seq <= durable_seq
+                    )
+                })
+                .collect();
+            for g in ready {
+                let (s1, s2) = self.next_seeds();
+                if let Some(Group::Cold {
+                    filters,
+                    overlay,
+                    overlay_max_seq,
+                    ..
+                }) = self.groups.get_mut(&g)
+                {
+                    let extra = overlay.len();
+                    if extra > 0 {
+                        let reused = filters
+                            .last_mut()
+                            .and_then(Arc::get_mut)
+                            .filter(|f| f.has_room(extra));
+                        if let Some(filter) = reused {
+                            for &id in overlay.keys() {
+                                filter.insert(id);
+                            }
+                        } else {
+                            let mut filter = BloomFilter::with_capacity(extra, s1, s2);
+                            for &id in overlay.keys() {
+                                filter.insert(id);
+                            }
+                            filters.push(Arc::new(filter));
+                        }
+                        let old = std::mem::take(overlay);
+                        if old.capacity() > 0 {
+                            self.dying.push(old);
+                        }
+                    }
+                    *overlay_max_seq = 0;
+                }
+                self.cold_overlays.remove(&g);
+            }
+        }
+
+        if max_groups == 0 || self.hot_groups.is_empty() {
+            self.dying.pop();
+            return;
+        }
+        let hot_cutoff = now_ms.saturating_sub(self.hot_window_ms);
+        let mut to_demote = Vec::new();
+        for &g in &self.hot_groups {
+            let end = g.saturating_add(1).saturating_mul(slice);
+            if end > hot_cutoff {
+                break;
+            }
+            if let Some(Group::Hot { max_seq, .. }) = self.groups.get(&g)
+                && *max_seq <= durable_seq
+            {
+                to_demote.push(g);
+                if to_demote.len() >= max_groups {
+                    break;
+                }
+            }
+        }
+        for g in to_demote {
+            let (s1, s2) = self.next_seeds();
+            self.hot_groups.remove(&g);
+            if let Some(Group::Hot { tables, len, .. }) = self.groups.remove(&g) {
+                let mut filter = BloomFilter::with_capacity(len, s1, s2);
+                for table in &tables {
+                    for &id in table.keys() {
+                        filter.insert(id);
+                    }
+                }
+                self.groups.insert(
+                    g,
+                    Group::Cold {
+                        filters: vec![Arc::new(filter)],
+                        count: len,
+                        overlay: HashMap::new(),
+                        overlay_max_seq: 0,
+                    },
+                );
+                self.dying
+                    .extend(tables.into_iter().filter(|t| t.capacity() > 0));
+            }
+        }
+        self.dying.pop();
     }
 
     /// Inserts every ID that `read` hands to the function it is given, with
@@ -287,8 +726,26 @@ impl<R> Ids<R> {
                 return;
             }
             let (group, table) = self.place(id);
+            let seq = recorded.seq;
+            if let Some(Group::Cold {
+                count,
+                overlay,
+                overlay_max_seq,
+                ..
+            }) = self.groups.get_mut(&group)
+            {
+                *overlay_max_seq = (*overlay_max_seq).max(seq);
+                if overlay.insert(id, recorded).is_none() {
+                    *count += 1;
+                }
+                self.cold_overlays.insert(group);
+                return;
+            }
             // Made here, where one thread has all of them.
-            self.group(group);
+            self.ensure_hot_group(group);
+            if let Some(Group::Hot { max_seq, .. }) = self.groups.get_mut(&group) {
+                *max_seq = (*max_seq).max(seq);
+            }
             shares[table / each].push(Placed {
                 group,
                 table,
@@ -303,7 +760,14 @@ impl<R> Ids<R> {
         });
         self.file(&mut shares, each, held);
         // Counted afterwards: the threads fill their tables apart.
-        self.len = self.groups.values().flatten().map(HashMap::len).sum();
+        let mut total = 0;
+        for group in self.groups.values_mut() {
+            if let Group::Hot { tables, len, .. } = group {
+                *len = tables.iter().map(HashMap::len).sum();
+            }
+            total += group.len();
+        }
+        self.len = total;
         result
     }
 
@@ -313,9 +777,15 @@ impl<R> Ids<R> {
     where
         R: Send,
     {
-        // For each share, its tables in every group, in the order of groups.
+        if held == 0 {
+            return;
+        }
+        // For each share, its tables in every hot group, in the order of groups.
         let mut owned: Vec<Share<'_, R>> = shares.iter().map(|_| Vec::new()).collect();
-        for (&group, tables) in &mut self.groups {
+        for (&group, entry) in &mut self.groups {
+            let Group::Hot { tables, .. } = entry else {
+                continue;
+            };
             for (share, part) in tables.chunks_mut(each).enumerate() {
                 owned[share].push((group, part));
             }
@@ -339,9 +809,42 @@ impl<R> Ids<R> {
         self.horizon
     }
 
-    /// How many IDs are held.
+    /// How many IDs are held (hot + cold).
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// How many IDs are currently held in hot RAM tables.
+    pub fn hot_len(&self) -> usize {
+        self.groups
+            .values()
+            .map(|g| match g {
+                Group::Hot { len, .. } => *len,
+                Group::Cold { overlay, .. } => overlay.len(),
+            })
+            .sum()
+    }
+
+    /// How many IDs are currently guarded by compact cold Bloom filters.
+    pub fn cold_len(&self) -> usize {
+        self.groups
+            .values()
+            .map(|g| match g {
+                Group::Hot { .. } => 0,
+                Group::Cold { count, overlay, .. } => count.saturating_sub(overlay.len()),
+            })
+            .sum()
+    }
+
+    /// Total RAM bytes used by cold Bloom filters.
+    pub fn bloom_bytes(&self) -> usize {
+        self.groups
+            .values()
+            .map(|g| match g {
+                Group::Hot { .. } => 0,
+                Group::Cold { filters, .. } => filters.iter().map(|f| f.bytes()).sum(),
+            })
+            .sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -356,21 +859,40 @@ impl<R> Ids<R> {
         };
         self.horizon = self.horizon.max(time);
         while let Some(oldest) = self.groups.first_entry() {
-            let end = oldest.key().saturating_add(1).saturating_mul(slice);
+            let group_key = *oldest.key();
+            let end = group_key.saturating_add(1).saturating_mul(slice);
             if end > self.horizon {
                 break;
             }
-            let tables = oldest.remove();
-            self.len -= tables.iter().map(HashMap::len).sum::<usize>();
-            self.dying
-                .extend(tables.into_iter().filter(|t| t.capacity() > 0));
+            match oldest.remove() {
+                Group::Hot { tables, len, .. } => {
+                    self.hot_groups.remove(&group_key);
+                    self.len -= len;
+                    self.dying
+                        .extend(tables.into_iter().filter(|t| t.capacity() > 0));
+                }
+                Group::Cold { count, overlay, .. } => {
+                    self.cold_overlays.remove(&group_key);
+                    self.len -= count;
+                    if overlay.capacity() > 0 {
+                        self.dying.push(overlay);
+                    }
+                }
+            }
         }
         self.dying.pop();
     }
 
     #[cfg(test)]
     fn iter(&self) -> impl Iterator<Item = (&u128, &Recorded<R>)> {
-        self.groups.values().flatten().flatten()
+        self.groups.values().flat_map(|g| match g {
+            Group::Hot { tables, .. } => tables
+                .iter()
+                .flat_map(HashMap::iter)
+                .collect::<Vec<_>>()
+                .into_iter(),
+            Group::Cold { overlay, .. } => overlay.iter().collect::<Vec<_>>().into_iter(),
+        })
     }
 }
 
@@ -1012,6 +1534,155 @@ fn read_whole(file: &mut impl Disk) -> Result<Vec<u8>, OpenError> {
     Ok(bytes)
 }
 
+/// Searches one ID file for `request_id` after verifying its header range and
+/// checksum. Returns `Ok(None)` if the file was removed concurrently or its
+/// key-time range does not cover `time`.
+fn find_in_id_file<P: Program, D: Dir>(
+    dir: &D,
+    generation: u64,
+    time: u64,
+    request_id: u128,
+) -> Result<Option<Recorded<P::Reply>>, OpenError> {
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let (oldest, newest) = match id_file_range(dir, generation) {
+        Ok(range) => range,
+        Err(OpenError::Io(e)) if gone(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if time < oldest || time > newest {
+        return Ok(None);
+    }
+    let damaged = || OpenError::Corrupt(format!("ID file {generation} is damaged"));
+    let mut file = match dir.open(&ids_name(generation)) {
+        Ok(file) => file,
+        Err(e) if gone(&e) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let bytes = match read_whole(&mut file) {
+        Ok(bytes) => bytes,
+        Err(OpenError::Io(e)) if gone(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut r = Reader::new(&bytes);
+    let (magic, g, _oldest, _newest) = (r.u64(), r.u64(), r.u64(), r.u64());
+    let (count, len, version, _) = (r.u64(), r.u64(), r.u64(), r.u32());
+    let (Some(count), Some(len), Some(Ok(version))) = (count, len, version.map(u32::try_from))
+    else {
+        return Err(damaged());
+    };
+    let end = usize::try_from(len)
+        .ok()
+        .and_then(|len| IDS_HEADER.checked_add(len))
+        .filter(|&end| end.checked_add(4).is_some_and(|total| total <= bytes.len()))
+        .ok_or_else(damaged)?;
+    let crc = Reader::new(&bytes[end..]).u32();
+    let expected_len = end
+        .checked_add(4)
+        .and_then(|n| n.checked_next_multiple_of(BLOCK));
+    if magic != Some(IDS_MAGIC)
+        || g != Some(generation)
+        || crc != Some(crc32c::crc32c(&bytes[..end]))
+        || expected_len != Some(bytes.len())
+    {
+        return Err(damaged());
+    }
+    if version > P::runtime_version() {
+        return Err(later::<P>(&format!("ID file {generation}"), version));
+    }
+    let unreadable = || {
+        if version == P::runtime_version() {
+            damaged()
+        } else {
+            cannot_read::<P>("replies", version)
+        }
+    };
+    let mut r = Reader::new(&bytes[IDS_HEADER..end]);
+    for _ in 0..count {
+        let (id, recorded) = read_record::<P>(&mut r, version).ok_or_else(unreadable)?;
+        if id == request_id {
+            return Ok(Some(recorded));
+        }
+    }
+    if !r.is_empty() {
+        return Err(unreadable());
+    }
+    Ok(None)
+}
+
+/// Like [`find`], returning the full [`Recorded`] entry (`command_hash`, `seq`,
+/// and `reply`). Searches compact `ids-*` files whose key-time range covers
+/// `request_id` first, and only scans `log-*` files that do not yet have an
+/// `ids-*` file.
+pub fn find_recorded<P: Program, D: Dir>(
+    dir: &D,
+    request_id: u128,
+    faults: Faults,
+) -> Result<Option<Recorded<P::Reply>>, OpenError> {
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    // Snapshot log generations BEFORE listing `ids-*`: any log pruned before
+    // this point already has a durable `ids-*` file visible in step 2.
+    let mut logs: Vec<u64> = dir
+        .list()?
+        .iter()
+        .filter_map(|n| generation(n, "log-"))
+        .collect();
+    logs.sort_unstable();
+
+    let mut id_files: Vec<u64> = dir
+        .list()?
+        .iter()
+        .filter_map(|n| generation(n, "ids-"))
+        .collect();
+    id_files.sort_unstable();
+    let checked_ids: HashSet<u64> = id_files.iter().copied().collect();
+
+    let time = key_time(request_id);
+    for &g in id_files.iter().rev() {
+        if let Some(found) = find_in_id_file::<P, D>(dir, g, time, request_id)? {
+            return Ok(Some(found));
+        }
+    }
+
+    // Only scan logs that did not already have a compact `ids-*` file. If a
+    // log disappears concurrently, its `ids-*` file is now durable.
+    for &g in logs.iter().rev() {
+        if checked_ids.contains(&g) {
+            continue;
+        }
+        let file = match dir.open(&log_name(g)) {
+            Ok(file) => file,
+            Err(e) if gone(&e) => {
+                if let Some(found) = find_in_id_file::<P, D>(dir, g, time, request_id)? {
+                    return Ok(Some(found));
+                }
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        match Log::scan_until::<P, _>(file, faults, g, |entry| {
+            if entry.request_id == request_id {
+                ControlFlow::Break(Recorded {
+                    command_hash: entry.command_hash,
+                    seq: entry.seq,
+                    reply: entry.reply,
+                })
+            } else {
+                ControlFlow::Continue(())
+            }
+        }) {
+            Ok(Some(found)) => return Ok(Some(found)),
+            Ok(None) => {}
+            Err(OpenError::Io(e)) if gone(&e) => {
+                if let Some(found) = find_in_id_file::<P, D>(dir, g, time, request_id)? {
+                    return Ok(Some(found));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
 /// Where a request ID was recorded, and its reply, if a log or ID file holds
 /// it. May run beside the writer and the housekeeper. A request still being
 /// stored may or may not be found.
@@ -1020,65 +1691,7 @@ pub fn find<P: Program, D: Dir>(
     request_id: u128,
     faults: Faults,
 ) -> Result<Option<(u64, P::Reply)>, OpenError> {
-    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
-    // Logs first: one removed meanwhile has an ID file by then, and the second
-    // listing finds it.
-    let mut logs: Vec<u64> = dir
-        .list()?
-        .iter()
-        .filter_map(|n| generation(n, "log-"))
-        .collect();
-    logs.sort_unstable();
-    for g in logs {
-        let file = match dir.open(&log_name(g)) {
-            Ok(file) => file,
-            Err(e) if gone(&e) => continue,
-            Err(e) => return Err(e.into()),
-        };
-        match Log::scan_until::<P, _>(file, faults, g, |entry| {
-            if entry.request_id == request_id {
-                ControlFlow::Break((entry.seq, entry.reply))
-            } else {
-                ControlFlow::Continue(())
-            }
-        }) {
-            Ok(Some(found)) => return Ok(Some(found)),
-            Ok(None) => {}
-            Err(OpenError::Io(e)) if gone(&e) => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    let time = key_time(request_id);
-    let mut files: Vec<u64> = dir
-        .list()?
-        .iter()
-        .filter_map(|n| generation(n, "ids-"))
-        .collect();
-    files.sort_unstable();
-    for g in files {
-        let (oldest, newest) = match id_file_range(dir, g) {
-            Ok(range) => range,
-            Err(OpenError::Io(e)) if gone(&e) => continue,
-            Err(e) => return Err(e),
-        };
-        if time < oldest || time > newest {
-            continue;
-        }
-        let mut found = None;
-        match read_id_file::<P, D>(dir, g, |id, recorded| {
-            if id == request_id && found.is_none() {
-                found = Some((recorded.seq, recorded.reply));
-            }
-        }) {
-            Ok(()) => {}
-            Err(OpenError::Io(e)) if gone(&e) => continue,
-            Err(e) => return Err(e),
-        }
-        if found.is_some() {
-            return Ok(found);
-        }
-    }
-    Ok(None)
+    Ok(find_recorded::<P, D>(dir, request_id, faults)?.map(|r| (r.seq, r.reply)))
 }
 
 fn is_db_file(name: &str) -> bool {
@@ -1189,7 +1802,7 @@ pub struct ReplayStore<P: Program, D: Dir> {
 }
 
 /// Opens a database directory for log replay without constructing a writer.
-pub fn open_for_replay<P: Program, D: Dir>(
+pub fn open_for_replay<P: Program, D: Dir + Clone + Send + Sync + 'static>(
     dir: D,
     log_size: u64,
     window: Option<u64>,
@@ -1215,7 +1828,7 @@ pub struct ConsensusStore<P: Program, D: Dir> {
 
 /// Opens a database directory for consensus replication, returning the
 /// recovered store, state, warm request IDs, sequence number, and clock floor.
-pub fn open_for_consensus<P: Program, D: Dir>(
+pub fn open_for_consensus<P: Program, D: Dir + Clone + Send + Sync + 'static>(
     dir: D,
     log_size: u64,
     window: Option<u64>,
@@ -1232,11 +1845,23 @@ pub fn open_for_consensus<P: Program, D: Dir>(
 
 /// Recovers a database, creating an empty one if there is none. On success,
 /// everything in the image is on stable storage.
-pub(crate) fn open<P: Program, D: Dir>(
+pub(crate) fn open<P: Program, D: Dir + Clone + Send + Sync + 'static>(
     dir: D,
     log_size: u64,
     window: Option<u64>,
     faults: Faults,
+) -> Result<Recovered<P, D>, OpenError> {
+    open_with_scope::<P, D>(dir, log_size, window, faults, None)
+}
+
+/// Like [`open`], binding `scope` inside the cold-ID disk loader so dynamic
+/// schemas (`DynamicEngine`) decode cold replies cleanly.
+pub(crate) fn open_with_scope<P: Program, D: Dir + Clone + Send + Sync + 'static>(
+    dir: D,
+    log_size: u64,
+    window: Option<u64>,
+    faults: Faults,
+    scope: Option<ScopeEnter>,
 ) -> Result<Recovered<P, D>, OpenError> {
     let mut times = OpenTimes::default();
     let begin = Instant::now();
@@ -1263,9 +1888,18 @@ pub(crate) fn open<P: Program, D: Dir>(
         verify_schema::<P>(stored, &current)?;
     }
     let manifest = read_manifest(&dir)?;
+    let mut ids = Ids::new(window);
+    {
+        let dir = dir.clone();
+        let scope = scope.clone();
+        ids.set_loader(Arc::new(move |id| {
+            let _g = scope.as_ref().map(|f| f());
+            find_recorded::<P, D>(&dir, id, faults)
+        }));
+    }
     let mut image = Image::<P> {
         state: P::State::default(),
-        ids: Ids::new(window),
+        ids,
         seq: 0,
         now_ms: 0,
     };
@@ -1308,26 +1942,62 @@ pub(crate) fn open<P: Program, D: Dir>(
     if let Some(m) = &manifest {
         let present: HashSet<u64> = names.iter().filter_map(|n| generation(n, "ids-")).collect();
         let horizon = image.ids.horizon();
-        image
-            .ids
-            .insert_many(threads, |insert| -> Result<(), OpenError> {
-                // The logs from `from` on hold their own.
-                for g in m.ids_from..from {
-                    if !present.contains(&g) {
-                        return Err(OpenError::Corrupt(format!("ID file {g} is missing")));
-                    }
-                    // Older ones are only there to be looked up.
-                    if faults.skip_id_files || id_file_range(&dir, g)?.1 < horizon {
-                        continue;
-                    }
-                    read_id_file::<P, D>(&dir, g, |id, recorded| {
-                        if !faults.forget_ids {
-                            insert(id, recorded);
-                        }
-                    })?;
+        if let Some(s) = image.ids.slice {
+            let hot_cutoff = m.now_ms.saturating_sub(image.ids.hot_window_ms());
+            // Stream ID files: buckets wholly older than `hot_cutoff` are loaded
+            // directly into compact cold Bloom filters (~2 bytes/ID) without ever
+            // allocating hot `HashMap` entries; newer buckets go into hot RAM.
+            let mut hot_records: Vec<(u128, Recorded<P::Reply>)> = Vec::new();
+            for g in m.ids_from..from {
+                if !present.contains(&g) {
+                    return Err(OpenError::Corrupt(format!("ID file {g} is missing")));
                 }
-                Ok(())
-            })?;
+                // Older ones are only there to be looked up.
+                if faults.skip_id_files || id_file_range(&dir, g)?.1 < horizon {
+                    continue;
+                }
+                let mut cold_buckets: BTreeMap<u64, Vec<u128>> = BTreeMap::new();
+                read_id_file::<P, D>(&dir, g, |id, recorded| {
+                    if faults.forget_ids || image.ids.past(id) {
+                        return;
+                    }
+                    if image.ids.group_end_time(id) <= hot_cutoff {
+                        cold_buckets.entry(key_time(id) / s).or_default().push(id);
+                    } else {
+                        hot_records.push((id, recorded));
+                    }
+                })?;
+                for (group, keys) in cold_buckets {
+                    image.ids.insert_cold_keys(group, &keys);
+                }
+            }
+            if !hot_records.is_empty() {
+                image.ids.insert_many(threads, |insert| {
+                    for (id, recorded) in hot_records {
+                        insert(id, recorded);
+                    }
+                });
+            }
+        } else {
+            image
+                .ids
+                .insert_many(threads, |insert| -> Result<(), OpenError> {
+                    for g in m.ids_from..from {
+                        if !present.contains(&g) {
+                            return Err(OpenError::Corrupt(format!("ID file {g} is missing")));
+                        }
+                        if faults.skip_id_files || id_file_range(&dir, g)?.1 < horizon {
+                            continue;
+                        }
+                        read_id_file::<P, D>(&dir, g, |id, recorded| {
+                            if !faults.forget_ids {
+                                insert(id, recorded);
+                            }
+                        })?;
+                    }
+                    Ok(())
+                })?;
+        }
     }
     times.id_files_us = micros(at);
     let mut logs: Vec<u64> = names.iter().filter_map(|n| generation(n, "log-")).collect();
@@ -1406,6 +2076,9 @@ pub(crate) fn open<P: Program, D: Dir>(
 
     if let Some(window) = window {
         image.ids.forget_before(image.now_ms.saturating_sub(window));
+        // Compact any durable buckets older than the hot window into cold Bloom
+        // filters immediately after recovery finishes.
+        image.ids.demote_hot(image.now_ms, image.seq, usize::MAX);
     }
 
     let (generation, log, inline) = match current_log {
@@ -2556,5 +3229,121 @@ mod tests {
                 Some(_) => assert!(0 < kept && kept < KEYS, "{kept}"),
             }
         }
+    }
+
+    #[test]
+    fn tiered_ids_compact_older_buckets_to_bloom_filters() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let id = |time_ms: u64, n: u64| u128::from(time_ms) << 80 | u128::from(n);
+        let window_ms = 5 * 60 * 1000; // 5 minutes
+        let mut ids: Ids<u64> = Ids::new(Some(window_ms));
+
+        // Backing store simulating `ids-*` files on disk.
+        let disk = Arc::new(std::sync::Mutex::new(HashMap::<u128, Recorded<u64>>::new()));
+        let disk_reads = Arc::new(AtomicUsize::new(0));
+        {
+            let disk = disk.clone();
+            let disk_reads = disk_reads.clone();
+            ids.set_loader(Arc::new(move |req_id| {
+                disk_reads.fetch_add(1, Ordering::Relaxed);
+                Ok(disk.lock().unwrap().get(&req_id).cloned())
+            }));
+        }
+
+        // Insert 100,000 IDs spread uniformly across 100 seconds (1,000 IDs/sec).
+        const TOTAL: u64 = 100_000;
+        let start_ms = 1_000_000u64;
+        for n in 0..TOTAL {
+            let t = start_ms + n; // 1 ms apart -> 100 seconds total
+            let req = id(t, n);
+            let rec = Recorded {
+                command_hash: u128::from(n) * 7,
+                seq: n + 1,
+                reply: n,
+            };
+            disk.lock().unwrap().insert(req, rec.clone());
+            ids.insert(req, rec);
+        }
+        let now_ms = start_ms + TOTAL;
+
+        // Nothing demotes while durable_seq == 0 (unflushed safety invariant).
+        ids.demote_hot(now_ms, 0, usize::MAX);
+        assert_eq!(ids.cold_len(), 0);
+        assert_eq!(ids.hot_len(), TOTAL as usize);
+
+        // Once durable_seq covers everything, demote all buckets older than the hot window.
+        ids.demote_hot(now_ms, TOTAL, usize::MAX);
+        assert_eq!(ids.len(), TOTAL as usize);
+        assert!(
+            ids.hot_len() <= 8_000,
+            "hot window should only keep newest few seconds, got {}",
+            ids.hot_len()
+        );
+        assert!(
+            ids.cold_len() >= 90_000,
+            "older buckets should be cold Bloom filters, got {}",
+            ids.cold_len()
+        );
+
+        let bytes_per_id = ids.bloom_bytes() as f64 / ids.cold_len() as f64;
+        assert!(
+            bytes_per_id <= 2.2,
+            "expected ~2 bytes/ID in Bloom filters, got {bytes_per_id:.3}"
+        );
+
+        // 0% false negatives: sample 2,000 cold IDs and verify exact recovery from disk.
+        for n in (0..80_000u64).step_by(40) {
+            let req = id(start_ms + n, n);
+            let got = ids.lookup(req).unwrap().expect("cold ID must be found");
+            assert_eq!(got.seq, n + 1);
+            assert_eq!(got.reply, n);
+            assert_eq!(got.command_hash, u128::from(n) * 7);
+        }
+
+        // Measure false positive rate on 50,000 unseen IDs targeting cold buckets.
+        disk_reads.store(0, Ordering::Relaxed);
+        const PROBES: u64 = 50_000;
+        for i in 0..PROBES {
+            let t = start_ms + (i % 80_000);
+            let unseen = id(t, 1_000_000 + i);
+            assert!(ids.lookup(unseen).unwrap().is_none());
+        }
+        let fps = disk_reads.load(Ordering::Relaxed);
+        let fpr = fps as f64 / PROBES as f64;
+        assert!(
+            fpr < 0.005,
+            "expected <0.5% Bloom FPR on cold buckets, got {:.3}% ({fps}/{PROBES})",
+            fpr * 100.0
+        );
+
+        // Late/backdated insert into an already-cold bucket stays hot in overlay until durable.
+        let late_id = id(start_ms + 100, 9_999_999);
+        let late_rec = Recorded {
+            command_hash: 42,
+            seq: TOTAL + 1,
+            reply: 999,
+        };
+        ids.insert(late_id, late_rec.clone());
+        assert_eq!(ids.len(), (TOTAL + 1) as usize);
+        disk_reads.store(0, Ordering::Relaxed);
+        // Served directly from overlay without touching disk!
+        let got = ids.lookup(late_id).unwrap().expect("overlay hit");
+        assert_eq!(got.reply, 999);
+        assert_eq!(disk_reads.load(Ordering::Relaxed), 0);
+
+        // Persist late_id and compact overlay into the cold Bloom filter.
+        disk.lock().unwrap().insert(late_id, late_rec);
+        ids.demote_hot(now_ms, TOTAL + 1, usize::MAX);
+        assert_eq!(ids.len(), (TOTAL + 1) as usize);
+        let got = ids.lookup(late_id).unwrap().expect("compacted cold hit");
+        assert_eq!(got.reply, 999);
+        assert!(disk_reads.load(Ordering::Relaxed) >= 1);
+
+        // Forgetting past the window drops cold groups cleanly and updates len.
+        ids.forget_before(now_ms);
+        assert_eq!(ids.len(), 0);
+        assert_eq!(ids.cold_len(), 0);
+        assert_eq!(ids.bloom_bytes(), 0);
     }
 }

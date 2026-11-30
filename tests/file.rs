@@ -2296,3 +2296,298 @@ fn acknowledged_changes_survive_kill_9() {
         );
     }
 }
+
+#[test]
+fn slow_read_does_not_block_writes_or_replies() {
+    let dir = dir("lockfree-read");
+    let db: Arc<Engine<App>> = Arc::new(Engine::open(&dir, Options::default()).unwrap());
+    assert_eq!(
+        db.call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: 100
+            }
+        ),
+        Ok(Outcome::Done(Reply::Ok))
+    );
+
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+
+    let reader = {
+        let db = db.clone();
+        let entered = entered.clone();
+        let release = release.clone();
+        std::thread::spawn(move || {
+            db.read(|state| {
+                assert_eq!(state.accounts[&1].balance, 100);
+                // Signal writer that we are actively inside `Engine::read`.
+                entered.wait();
+                // Stay inside `Engine::read` until writer has committed 50 updates!
+                release.wait();
+                // Snapshot isolation: the held read still sees the pre-write balance.
+                assert_eq!(state.accounts[&1].balance, 100);
+            });
+        })
+    };
+
+    entered.wait();
+    // All 50 writes must commit and reply without waiting on the slow reader.
+    for i in 2..=51u128 {
+        assert_eq!(
+            db.call(i, Command::Credit { account: 1, amount: 1 }),
+            Ok(Outcome::Done(Reply::Balance(100 + (i as u64 - 1))))
+        );
+    }
+    release.wait();
+    reader.join().unwrap();
+
+    // A fresh read sees all 50 committed writes.
+    assert_eq!(db.read(|s| s.accounts[&1].balance), 150);
+}
+
+#[test]
+fn tiered_ids_demote_to_bloom_and_recover_cold_retries_from_disk() {
+    let dir = dir("tiered-ids");
+    let disk = FileDir::open(&dir).unwrap();
+    let limits = Limits {
+        retry_window_ms: Some(60_000),
+        lookup_window_ms: Some(120_000),
+        ..Limits::default()
+    };
+    let policy = SnapshotPolicy {
+        pass_logs: 2,
+        chunk_rows: 64,
+    };
+    let log_size = 16 * 1024;
+    let id = |time_ms: u64, n: u64| u128::from(time_ms) << 80 | u128::from(n);
+
+    let core::Opened {
+        mut writer,
+        mut publisher,
+        mut store,
+    } = core::open::<App, u64, _>(disk.clone(), log_size, limits, Faults::default()).unwrap();
+
+    let t0 = 1_000_000u64;
+    let mut seq_replies = Vec::new();
+    let mut next_token = 0u64;
+
+    // Create account 1 first.
+    {
+        let create_id = id(t0, 0);
+        let tok = next_token;
+        next_token += 1;
+        writer
+            .submit(
+                tok,
+                create_id,
+                &Command::CreateAccount {
+                    account: 1,
+                    balance: 0,
+                },
+                t0,
+            )
+            .unwrap();
+        let batch = writer.take_batch().unwrap();
+        core::commit(
+            &mut store,
+            batch,
+            Faults::default(),
+            &mut |changes, seq| publisher.publish(changes, seq),
+            &mut |_t, _outcome| {},
+        )
+        .unwrap();
+        writer.set_stored_ms(store.stored_ms());
+        writer.set_durable_seq(publisher.seq());
+    }
+
+    // Commit 300 credits spread over 30 seconds (100ms apart), rotating logs
+    // and running the slicer so `ids-*` files are created and old logs pruned.
+    for i in 0..300u64 {
+        let ts = t0 + (i + 1) * 100;
+        let req_id = id(ts, i + 1);
+        let cmd = Command::Credit {
+            account: 1,
+            amount: 10,
+        };
+        let tok = next_token;
+        next_token += 1;
+        writer.submit(tok, req_id, &cmd, ts).unwrap();
+        let batch = writer.take_batch().unwrap();
+        let mut got = None;
+        core::commit(
+            &mut store,
+            batch,
+            Faults::default(),
+            &mut |changes, seq| publisher.publish(changes, seq),
+            &mut |_t, outcome| got = Some(outcome),
+        )
+        .unwrap();
+        writer.set_stored_ms(store.stored_ms());
+        writer.set_durable_seq(publisher.seq());
+        let expected_balance = (i + 1) * 10;
+        assert_eq!(got, Some(Outcome::Done(Reply::Balance(expected_balance))));
+        seq_replies.push((req_id, expected_balance));
+
+        if i % 50 == 49 {
+            store.rotate(writer.last_seq() + 1).unwrap();
+            if let Some(mut slicer) = store::Slicer::<App>::start(
+                &disk,
+                store.generation(),
+                policy,
+                false,
+                Faults::default(),
+            )
+            .unwrap()
+            {
+                while !slicer.step(publisher.state(), publisher.seq()) {}
+                let times = store::Times {
+                    now_ms: writer.now_ms(),
+                    horizon: writer.horizon(),
+                };
+                slicer.finish(&disk, &limits, times).unwrap();
+                store::prune(&disk, Faults::default(), &mut |_| {}).unwrap();
+            }
+        }
+    }
+
+    // Older buckets (>5s old) must now be compacted into compact cold Bloom filters.
+    assert!(
+        writer.ids().cold_len() > 150,
+        "expected most older IDs in cold Bloom filters, got cold={} hot={}",
+        writer.ids().cold_len(),
+        writer.ids().hot_len()
+    );
+    assert!(writer.ids().hot_len() < writer.ids().len());
+
+    // 1. Retry a cold ID with the SAME command -> exact Done(original_reply) from `ids-*`.
+    let (cold_id, cold_bal) = seq_replies[5];
+    let now = t0 + 30_100;
+    let same_cmd = Command::Credit {
+        account: 1,
+        amount: 10,
+    };
+    let immediate = writer
+        .submit_with_flushed(next_token, cold_id, &same_cmd, now, publisher.seq())
+        .unwrap();
+    assert_eq!(
+        immediate,
+        Some((next_token, Outcome::Done(Reply::Balance(cold_bal))))
+    );
+    next_token += 1;
+
+    // 2. Retry the same cold ID with a DIFFERENT command -> IdConflict (command_hash verified).
+    let diff_cmd = Command::Credit {
+        account: 1,
+        amount: 999,
+    };
+    let immediate = writer
+        .submit_with_flushed(next_token, cold_id, &diff_cmd, now, publisher.seq())
+        .unwrap();
+    assert_eq!(immediate, Some((next_token, Outcome::IdConflict)));
+    next_token += 1;
+
+    // 3. Lookup on a cold ID returns Flushed(original_reply).
+    match writer
+        .find_with_flushed(next_token, cold_id, now, publisher.seq())
+        .unwrap()
+    {
+        core::FindResult::Flushed(_, reply) => assert_eq!(reply, Reply::Balance(cold_bal)),
+        _ => panic!("expected Flushed reply for durable cold ID"),
+    }
+
+    // 4. Reopen from disk: older `ids-*` buckets reopen directly into cold Bloom filters,
+    //    and cold retries/conflicts still work accurately.
+    drop(writer);
+    drop(publisher);
+    drop(store);
+    let reopened =
+        core::open::<App, u64, _>(disk.clone(), log_size, limits, Faults::default()).unwrap();
+    assert!(
+        reopened.writer.ids().cold_len() > 150,
+        "reopened DB should keep older IDs cold, got cold={} hot={}",
+        reopened.writer.ids().cold_len(),
+        reopened.writer.ids().hot_len()
+    );
+    assert_eq!(
+        reopened.writer.recorded(cold_id),
+        Some((7, Reply::Balance(cold_bal)))
+    );
+    let mut rw = reopened.writer;
+    let immediate = rw
+        .submit_with_flushed(0, cold_id, &same_cmd, now, reopened.publisher.seq())
+        .unwrap();
+    assert_eq!(immediate, Some((0, Outcome::Done(Reply::Balance(cold_bal)))));
+    let immediate = rw
+        .submit_with_flushed(1, cold_id, &diff_cmd, now, reopened.publisher.seq())
+        .unwrap();
+    assert_eq!(immediate, Some((1, Outcome::IdConflict)));
+}
+
+#[test]
+fn slicer_single_instant_snapshot_preserves_invariants_under_concurrent_writes() {
+    let dir = dir("single-instant-slice");
+    let opts = Options {
+        log_size: 16 * 1024,
+        snapshots: SnapshotPolicy {
+            pass_logs: 2,
+            chunk_rows: 16,
+        },
+        ..Options::default()
+    };
+    let db: Arc<Engine<App>> = Arc::new(Engine::open(&dir, opts).unwrap());
+    const ACCOUNTS: u64 = 100;
+    const INITIAL: u64 = 10_000;
+    let mut rid = 1u128;
+    for a in 0..ACCOUNTS {
+        assert_eq!(
+            db.call(
+                rid,
+                Command::CreateAccount {
+                    account: a,
+                    balance: INITIAL
+                }
+            ),
+            Ok(Outcome::Done(Reply::Ok))
+        );
+        rid += 1;
+    }
+
+    // Run 600 transfers across accounts while triggering multiple log rotations and slices.
+    for step in 0..600u64 {
+        let from = step % ACCOUNTS;
+        let to = (step * 7 + 13) % ACCOUNTS;
+        if from == to {
+            continue;
+        }
+        let outcome = db
+            .call(
+                rid,
+                Command::Transfer {
+                    from,
+                    to,
+                    amount: 5,
+                },
+            )
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Done(_)));
+        rid += 1;
+    }
+
+    // Wait briefly for housekeeper to write slices, then verify conservation across reopen.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db.stats().slices == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stats = db.stats();
+    assert!(stats.slices >= 1, "expected background slices to run");
+    let expected_total = ACCOUNTS * INITIAL;
+    let live_total: u64 = db.read(|s| s.accounts.values().map(|a| a.balance).sum());
+    assert_eq!(live_total, expected_total);
+
+    drop(db);
+    let reopened: Engine<App> = Engine::open(&dir, opts).unwrap();
+    let recovered_total: u64 = reopened.read(|s| s.accounts.values().map(|a| a.balance).sum());
+    assert_eq!(recovered_total, expected_total);
+}

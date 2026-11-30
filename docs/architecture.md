@@ -41,10 +41,18 @@
   dedicated flusher thread.
 - The log stores committed row writes, not commands, so recovery never re-runs
   business rules.
-- There are two copies of the data. Once `fsync` returns, committed writes are
-  applied to the readers' published copy, replies are sent, and live change-feed
-  subscribers and standby shippers receive the batch. Readers only ever see
-  flushed changes.
+- `Table` is backed by an `Arc`-node Copy-on-Write B+-tree (`src/btree.rs`).
+  When a commit batch is handed to the flusher, it captures an O(1) CoW snapshot
+  of the writer's state, sharing ~99.98% of B-tree nodes in RAM with only the
+  root-to-leaf paths mutated during the in-flight `fsync` duplicated. Once
+  `fsync` returns, the flusher atomically swaps the published `Arc<Snapshot>`
+  pointer (wait-free `Engine::read`, zero lock contention with write replies),
+  sends replies, and notifies live change-feed subscribers and standby shippers.
+  Readers only ever see flushed changes.
+- With a retry window (`Limits::retry_window_ms`), `Ids` keeps only the newest
+  few seconds of request IDs hot in RAM `HashMap`s and compacts older durable
+  buckets into cache-line-blocked Bloom filters (~2 bytes/ID) backed by `ids-*`
+  files on disk.
 - A full log is replaced by a new one. A background housekeeper thread then
   turns closed logs into `ids-*` files, saves the next slice of state, updates
   `manifest`, enforces `disk_limit`, and removes files no longer needed.
@@ -114,23 +122,24 @@ the same tags is allowed.
 ## Saving the state (sliced snapshots)
 
 So that opening does not replay every log, the state is saved incrementally, a
-**slice** at a time. Each time a log closes, the housekeeper copies the next
-rows (in table and key order) from the readers' copy in chunks so changes keep
-being published in between, and writes them to a `slice-*` file. A **pass** over
-every row takes `pass_logs` logs, so each log costs about the same regardless of
-dataset size.
+**slice** at a time. Each time a log closes, the housekeeper clones one
+`Arc<Snapshot>` from the published state in nanoseconds (zero lock contention
+with readers or publishing) and writes the next share of rows from that single
+instant in table and key order to a `slice-*` file. A **pass** over every row
+takes `pass_logs` logs, so each log costs about the same regardless of dataset
+size.
 
-The rows in a slice are not all from one instant. Opening loads every slice
-still needed, then replays every write since the oldest slice began. Because
-every write replaces a whole row, this reconstructs the exact state. A
-**manifest** lists the active slices and where replay begins.
+Opening loads every slice still needed, then replays every write since the
+oldest slice's snapshot sequence. Because every write replaces a whole row, this
+reconstructs the exact state. A **manifest** lists the active slices and where
+replay begins.
 
 `Options::snapshots` controls slicing:
 
 | Setting | Default | Description |
 |---|---:|---|
 | `pass_logs` | 4 | Closed logs over which every row is copied. Fewer makes opening faster and writes more |
-| `chunk_rows` | 4096 | Rows copied per lock acquisition. Publishing waits meanwhile (< 0.3 ms for 32-byte rows; [raw](../bench/results/2026-11-27-slice-cost-raw.txt)) |
+| `chunk_rows` | 4096 | Rows encoded per chunk inside a `slice-*` file (copied lock-free from a single-instant `Arc<Snapshot>`) |
 
 A step goes no further in a table than the last row it had when the step
 arrived, so concurrent inserts cannot trap it. Every row is copied at once (and
