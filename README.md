@@ -21,6 +21,7 @@ Built on top of the embedded core:
 - Asynchronous TCP log shipping and warm `Standby` replicas (`dimedb-replication`)
 - Raft-based RPO=0 consensus replication and unattended automatic failover (`dimedb-consensus`)
 - Declarative TOML rules & presets (`ledger`, `holds`), sandboxed WebAssembly rules with hot-swap & shadow mode, and schema-driven `DynamicEngine` (`dimedb-wasm`)
+- In-process language bindings for Node.js/Bun (`bindings/node`), Python (`bindings/python`), and zero-cgo Go (`bindings/go` + shared C ABI `bindings/ffi`) ([docs/bindings.md](docs/bindings.md))
 
 ## How it works
 
@@ -134,6 +135,7 @@ let account = db.get_json("accounts", &json!(7))?; // { "balance": 70, "credited
 | Guarantees, retry/lookup windows, limits, backups, upgrades, known limits | [docs/guarantees.md](docs/guarantees.md) |
 | Async warm standbys (`dimedb-replication`) & Raft consensus (`dimedb-consensus`) | [docs/replication.md](docs/replication.md) |
 | `dimedb.toml` / `dimedb.lock` CLI, invariants, change feed, Wasm rules & `DynamicEngine` | [docs/schema-and-wasm.md](docs/schema-and-wasm.md) |
+| In-process JS/TS, Python, and Go (`CGO_ENABLED=0`) bindings & C ABI | [docs/bindings.md](docs/bindings.md) |
 
 ## License
 

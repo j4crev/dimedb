@@ -1,0 +1,31 @@
+{
+  "name": "dimedb",
+  "version": "0.4.3",
+  "description": "In-process durable in-memory transactional state machine for Node.js and Bun",
+  "license": "MIT",
+  "main": "index.cjs",
+  "module": "index.mjs",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.cjs"
+    }
+  },
+  "files": [
+    "index.cjs",
+    "index.mjs",
+    "index.d.ts",
+    "dimedb.*.node"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs --release",
+    "build:debug": "node scripts/build.mjs",
+    "test": "node --test test/dimedb.test.mjs",
+    "test:bun": "bun test test/dimedb.test.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
