@@ -118,8 +118,10 @@ pub fn generate_wasm_rust(schema: &DynamicSchema) -> String {
         let _ = writeln!(out, "        unsafe {{");
         let _ = writeln!(
             out,
-            "            host_emit_put(Self::TAG, kb.as_ptr() as u32, kb.len() as u32, vb.as_ptr() as u32, vb.len() as u32);"
+            "            if host_emit_put(Self::TAG, kb.as_ptr() as u32, kb.len() as u32, vb.as_ptr() as u32, vb.len() as u32) < 0 {{"
         );
+        let _ = writeln!(out, "                core::arch::wasm32::unreachable();");
+        let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "        }}");
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out);
@@ -129,8 +131,10 @@ pub fn generate_wasm_rust(schema: &DynamicSchema) -> String {
         let _ = writeln!(out, "        unsafe {{");
         let _ = writeln!(
             out,
-            "            host_emit_delete(Self::TAG, kb.as_ptr() as u32, kb.len() as u32);"
+            "            if host_emit_delete(Self::TAG, kb.as_ptr() as u32, kb.len() as u32) < 0 {{"
         );
+        let _ = writeln!(out, "                core::arch::wasm32::unreachable();");
+        let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "        }}");
         let _ = writeln!(out, "    }}");
 
@@ -496,11 +500,14 @@ fn host_find_bytes(table: u32, idx_key: &[u8]) -> Option<Vec<u8>> {
             buf.truncate(n as usize);
             return Some(buf);
         }
-        if n == -2 && cap < 1024 * 1024 {
+        if n == -2 && cap < 4 * 1024 * 1024 {
             cap *= 2;
             continue;
         }
-        return None;
+        // Trap rather than silently returning an empty list if host_find failed
+        // or overflowed MAX_FIND_BYTES, so quota/uniqueness checks can never be
+        // bypassed!
+        core::arch::wasm32::unreachable();
     }
 }
 

@@ -511,13 +511,23 @@ impl Sim {
             }
             let expect = if let Some(refusal) = self.refusal(id, effective) {
                 check!(!accepted, "request {id} was accepted, despite its age");
-                match refusal {
-                    Outcome::KeyExpired => self.totals.expired += 1,
-                    _ => self.totals.too_new += 1,
-                }
-                Expect {
-                    never: (refusal == Outcome::KeyExpired && known.is_none()).then_some(id),
-                    ..Expect::of(refusal, 0)
+                let unstored_full = refusal == Outcome::KeyExpired
+                    && p.writer.is_full()
+                    && self.limits.retry_window_ms.is_some_and(|w| {
+                        p.writer.needed_ms_for_expiry(key_time(id), w) > p.writer.stored_ms()
+                    });
+                if unstored_full {
+                    self.totals.disk_full += 1;
+                    Expect::of(Outcome::DiskFull, 0)
+                } else {
+                    match refusal {
+                        Outcome::KeyExpired => self.totals.expired += 1,
+                        _ => self.totals.too_new += 1,
+                    }
+                    Expect {
+                        never: (refusal == Outcome::KeyExpired && known.is_none()).then_some(id),
+                        ..Expect::of(refusal, 0)
+                    }
                 }
             } else if let Some(i) = known {
                 check!(!accepted, "request {id} was accepted again");
@@ -587,6 +597,9 @@ impl Sim {
         self.totals.rotations += p.store.rotations() - rotations;
         let was_failed = p.failed;
         p.failed |= result.is_err();
+        if result.is_ok() {
+            p.writer.set_stored_ms(p.store.stored_ms());
+        }
         for (token, outcome) in released {
             check!(token == p.answered, "replies out of order or repeated");
             p.answered += 1;
@@ -644,13 +657,19 @@ impl Sim {
             }
             None => false,
         };
+        let unstored_full = expired
+            && p.writer.is_full()
+            && key_time(id) >= p.writer.horizon()
+            && self.limits.retry_window_ms.is_some_and(|w| {
+                p.writer.needed_ms_for_expiry(key_time(id), w) > p.writer.stored_ms()
+            });
         let expect = match self.oracle.ids.get(&id) {
             // Still remembered or not, depending on how it was grouped.
             Some(&i) => Expect {
                 or: expired.then_some(Outcome::KeyExpired),
                 ..Expect::of(Outcome::Done(self.oracle.log[i].reply), i as u64 + 1)
             },
-            None if expired => Expect {
+            None if expired && !unstored_full => Expect {
                 never: Some(id),
                 ..Expect::of(Outcome::KeyExpired, 0)
             },

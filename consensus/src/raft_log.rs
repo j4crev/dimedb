@@ -235,9 +235,11 @@ impl<D: Dir> RaftStorage<D> {
             if len > 0 {
                 f.read_at(0, &mut buf)?;
             }
-            let (entries, valid_end) = decode_log_frames(&buf, hard_state.snapshot_index);
-            // If a crash left a torn trailing frame, truncate cleanly.
-            if valid_end < len {
+            let (entries, valid_end, skipped_prefix) =
+                decode_log_frames(&buf, hard_state.snapshot_index)?;
+            // Rewrite cleanly if a crash left a torn trailing frame or uncompacted
+            // prefix frames older than `hard_state.snapshot_index`.
+            if valid_end < len || skipped_prefix {
                 let (new_f, new_end) = rewrite_log(&dir, &entries)?;
                 (entries, new_f, new_end)
             } else {
@@ -368,7 +370,16 @@ impl<D: Dir> RaftStorage<D> {
         from_index: u64,
         replacement: &[LogEntry],
     ) -> io::Result<()> {
-        let keep = from_index.saturating_sub(self.hard_state.snapshot_index + 1) as usize;
+        if from_index <= self.hard_state.snapshot_index {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "cannot truncate Raft log at {from_index} <= snapshot_index {}",
+                    self.hard_state.snapshot_index
+                ),
+            ));
+        }
+        let keep = (from_index - self.hard_state.snapshot_index - 1) as usize;
         if keep < self.entries.len() {
             self.entries.truncate(keep);
             self.entries.extend_from_slice(replacement);
@@ -383,6 +394,9 @@ impl<D: Dir> RaftStorage<D> {
 
     /// Compacts all entries `<= snapshot_index` after they are durably
     /// persisted in `dimedb`'s `Store` / snapshot.
+    ///
+    /// Persists `HardState` *before* rewriting `raft_log` so a crash mid-compaction
+    /// never leaves `raft_log` starting ahead of `hard_state.snapshot_index + 1`.
     pub fn compact_to(
         &mut self,
         snapshot_index: u64,
@@ -392,7 +406,14 @@ impl<D: Dir> RaftStorage<D> {
         if snapshot_index <= self.hard_state.snapshot_index {
             return Ok(());
         }
-        let drop_count = (snapshot_index - self.hard_state.snapshot_index) as usize;
+        let prev_snap = self.hard_state.snapshot_index;
+        let mut hs = self.hard_state;
+        hs.snapshot_index = snapshot_index;
+        hs.snapshot_term = snapshot_term;
+        hs.snapshot_seq = snapshot_seq;
+        self.save_hard_state(hs)?;
+
+        let drop_count = (snapshot_index - prev_snap) as usize;
         if drop_count >= self.entries.len() {
             self.entries.clear();
         } else {
@@ -401,30 +422,34 @@ impl<D: Dir> RaftStorage<D> {
         let (f, end) = rewrite_log(&self.dir, &self.entries)?;
         self.log_file = f;
         self.log_end = end;
-        let mut hs = self.hard_state;
-        hs.snapshot_index = snapshot_index;
-        hs.snapshot_term = snapshot_term;
-        hs.snapshot_seq = snapshot_seq;
-        self.save_hard_state(hs)
+        Ok(())
     }
 
     /// Resets the log to a freshly installed snapshot at
     /// `(snapshot_index, snapshot_term, snapshot_seq)`.
+    ///
+    /// If the existing log already contains `(snapshot_index, snapshot_term)`,
+    /// retains entries following `snapshot_index` per Raft §7 Rule 6.
     pub fn reset_to_snapshot(
         &mut self,
         snapshot_index: u64,
         snapshot_term: u64,
         snapshot_seq: u64,
     ) -> io::Result<()> {
-        self.entries.clear();
-        let (f, end) = rewrite_log(&self.dir, &self.entries)?;
-        self.log_file = f;
-        self.log_end = end;
+        if self.term_at(snapshot_index) == Some(snapshot_term) {
+            return self.compact_to(snapshot_index, snapshot_term, snapshot_seq);
+        }
         let mut hs = self.hard_state;
         hs.snapshot_index = snapshot_index;
         hs.snapshot_term = snapshot_term;
         hs.snapshot_seq = snapshot_seq;
-        self.save_hard_state(hs)
+        self.save_hard_state(hs)?;
+
+        self.entries.clear();
+        let (f, end) = rewrite_log(&self.dir, &self.entries)?;
+        self.log_file = f;
+        self.log_end = end;
+        Ok(())
     }
 }
 
@@ -438,33 +463,109 @@ fn encode_frame(entry: &LogEntry, out: &mut Vec<u8>) {
     out.extend_from_slice(&body);
 }
 
-fn decode_log_frames(buf: &[u8], snapshot_index: u64) -> (Vec<LogEntry>, usize) {
+fn has_valid_frame_at(buf: &[u8], off: usize) -> bool {
+    if off + 12 > buf.len() {
+        return false;
+    }
+    let magic = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+    if magic != RAFT_LOG_MAGIC {
+        return false;
+    }
+    let len = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
+    let crc = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap());
+    let Some(end) = off.checked_add(12).and_then(|n| n.checked_add(len)) else {
+        return false;
+    };
+    if end > buf.len() {
+        return false;
+    }
+    let body = &buf[off + 12..end];
+    if crc32c::crc32c(body) != crc {
+        return false;
+    }
+    let mut r = Reader::new(body);
+    LogEntry::decode(&mut r).is_some() && r.is_empty()
+}
+
+fn decode_log_frames(buf: &[u8], snapshot_index: u64) -> io::Result<(Vec<LogEntry>, usize, bool)> {
     let mut entries = Vec::new();
     let mut off = 0usize;
-    let mut expected_index = snapshot_index + 1;
+    let mut expected_index: Option<u64> = None;
+    let mut skipped_prefix = false;
     while off + 12 <= buf.len() {
         let magic = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
         let len = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
         let crc = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap());
-        if magic != RAFT_LOG_MAGIC || off + 12 + len > buf.len() {
+        let Some(frame_end) = off.checked_add(12).and_then(|n| n.checked_add(len)) else {
+            break;
+        };
+        if magic != RAFT_LOG_MAGIC || frame_end > buf.len() {
             break;
         }
-        let body = &buf[off + 12..off + 12 + len];
+        let body = &buf[off + 12..frame_end];
         if crc32c::crc32c(body) != crc {
             break;
         }
         let mut r = Reader::new(body);
-        let Some(entry) = LogEntry::decode(&mut r) else {
+        let Some(entry) = LogEntry::decode(&mut r).filter(|_| r.is_empty()) else {
             break;
         };
-        if !r.is_empty() || entry.index != expected_index {
-            break;
+        match expected_index {
+            None => {
+                // First frame may start at `<= snapshot_index + 1` if a crash occurred
+                // after `save_hard_state` and before `rewrite_log` finished compacting.
+                if entry.index == 0 || entry.index > snapshot_index + 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "raft_log starts at index {}, past snapshot_index {} + 1",
+                            entry.index, snapshot_index
+                        ),
+                    ));
+                }
+                expected_index = Some(entry.index + 1);
+            }
+            Some(exp) => {
+                if entry.index != exp {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "non-contiguous raft_log index: expected {exp}, got {}",
+                            entry.index
+                        ),
+                    ));
+                }
+                expected_index = Some(exp + 1);
+            }
         }
-        entries.push(entry);
-        expected_index += 1;
-        off += 12 + len;
+        if entry.index <= snapshot_index {
+            skipped_prefix = true;
+        } else {
+            entries.push(entry);
+        }
+        off = frame_end;
     }
-    (entries, off)
+
+    // Distinguish a torn final append from corruption in the middle of `raft_log`:
+    // if another valid frame appears after `off`, a middle entry was damaged.
+    if off < buf.len() {
+        for probe in (off + 1)..buf.len().saturating_sub(11) {
+            if buf[probe..probe + 4] == RAFT_LOG_MAGIC.to_le_bytes()
+                && has_valid_frame_at(buf, probe)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupt mid-file frame in raft_log at byte {off}"),
+                ));
+            }
+        }
+    }
+
+    // If the file had uncompacted prefix entries that ended before reaching
+    // `snapshot_index` (e.g. crash mid-`reset_to_snapshot` after `save_hard_state`),
+    // discard them cleanly; otherwise ensure we reached `snapshot_index` if any
+    // post-snapshot entries exist.
+    Ok((entries, off, skipped_prefix))
 }
 
 fn rewrite_log<D: Dir>(dir: &D, entries: &[LogEntry]) -> io::Result<(D::File, u64)> {

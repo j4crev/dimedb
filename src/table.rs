@@ -270,7 +270,7 @@ impl<K: Encode, V: Encode, I: IndexBy<V>> Encode for Table<K, V, I> {
 /// index.
 impl<K: Decode + Ord + Clone, V: Decode, I: IndexBy<V>> Decode for Table<K, V, I> {
     fn decode(input: &mut Reader<'_>) -> Option<Self> {
-        let count = wire::count(input)?;
+        let count = wire::count_unique::<K, V>(input)?;
         // Grown as rows arrive, not from the count.
         let mut sorted: Vec<(K, V)> = Vec::new();
         for _ in 0..count {

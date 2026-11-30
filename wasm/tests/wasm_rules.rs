@@ -422,10 +422,60 @@ fn wasm_memory_and_write_limits_are_enforced() {
         },
         1000,
     );
-    // Guest emits 0 writes (host_emit_put returns -3); ensure no writes were recorded.
-    if let Verdict::Accept(writes, _) = verdict {
-        assert!(writes.is_empty(), "host_emit_put must not record writes past max_writes_per_check");
+    // Zero allowed writes: `host_emit_put` rejects with -3 and `WasmRuntime::check`
+    // MUST force `Verdict::Reject(Reply::Invalid)` rather than accepting 0 writes (`C4`)!
+    assert_eq!(verdict, Verdict::Reject(Reply::Invalid));
+
+    // Partial write atomicity (`C4`): `max_writes_per_check: 1` during a 2-write
+    // `Transfer` must reject the whole command instead of committing only the debit!
+    let mut rt_one = WasmRuntime::<App>::new(
+        rules_v1(),
+        WasmConfig {
+            max_writes_per_check: 1,
+            ..WasmConfig::default()
+        },
+        Reply::Invalid,
+    )
+    .unwrap();
+    let mut seeded = State::default();
+    if let Verdict::Accept(ws, _) = rt_one.check(
+        &seeded,
+        &Command::CreateAccount {
+            account: 1,
+            balance: 100,
+        },
+        1000,
+    ) {
+        for w in &ws {
+            dimedb::Tables::apply(&mut seeded, w);
+        }
     }
+    if let Verdict::Accept(ws, _) = rt_one.check(
+        &seeded,
+        &Command::CreateAccount {
+            account: 2,
+            balance: 50,
+        },
+        1000,
+    ) {
+        for w in &ws {
+            dimedb::Tables::apply(&mut seeded, w);
+        }
+    }
+    let transfer_verdict = rt_one.check(
+        &seeded,
+        &Command::Transfer {
+            from: 1,
+            to: 2,
+            amount: 40,
+        },
+        1001,
+    );
+    assert_eq!(
+        transfer_verdict,
+        Verdict::Reject(Reply::Invalid),
+        "partial Transfer hitting max_writes_per_check=1 must be rejected atomically"
+    );
 }
 
 #[test]
@@ -578,14 +628,15 @@ tag = 1
     let eng = DynamicEngine::open(&dir, schema, rules_v1(), Options::default(), WasmConfig::default())
         .unwrap();
 
-    for (id, bal) in [(10u64, 500u64), (20, 250), (30, 500), (40, 100)] {
+    for (id, bal) in [(256u64, 500u64), (10, 250), (512, 500), (20, 100)] {
         let res = eng
             .call_json("CreateAccount", u128::from(id), &json!({ "account": id, "balance": bal }))
             .unwrap();
         assert_eq!(res["outcome"], "done");
     }
 
-    // Paginated list (limit = 2)
+    // Paginated list (limit = 2) MUST iterate in numeric u64 order [10, 20, 256, 512],
+    // NOT little-endian byte order [256, 512, 10, 20] (`C6.3`)!
     let page1 = eng.list_json("accounts", None, 2).unwrap();
     let rows1 = page1["rows"].as_array().unwrap();
     assert_eq!(rows1.len(), 2);
@@ -598,19 +649,139 @@ tag = 1
         .unwrap();
     let rows2 = page2["rows"].as_array().unwrap();
     assert_eq!(rows2.len(), 2);
-    assert_eq!(rows2[0]["key"], 30);
-    assert_eq!(rows2[1]["key"], 40);
+    assert_eq!(rows2[0]["key"], 256);
+    assert_eq!(rows2[1]["key"], 512);
     assert!(page2["next_cursor"].is_null());
 
-    // Secondary index find on `balance = 500`
+    // Secondary index find on `balance = 500` -> returns ONLY matching keys [256, 512] (`C5`)!
     let found = eng.find_json("accounts", "balance", &json!(500), 10).unwrap();
     let found_rows = found["rows"].as_array().unwrap();
     assert_eq!(found_rows.len(), 2);
-    assert_eq!(found_rows[0]["key"], 10);
-    assert_eq!(found_rows[1]["key"], 30);
+    assert_eq!(found_rows[0]["key"], 256);
+    assert_eq!(found_rows[1]["key"], 512);
 
     // Unindexed field must be rejected
     assert!(eng.find_json("accounts", "debited", &json!(0), 10).is_err());
+
+    // Breaking schema edit without bumping `app.version` must be rejected on reopen (`C6.2`)!
+    drop(eng);
+    let broken_toml = schema_toml.replace(
+        "{ name = \"debited\", type = \"u64\" }",
+        "{ name = \"debited\", type = \"String\" }",
+    );
+    let broken_schema = DynamicSchema::from_toml(&broken_toml).unwrap();
+    let err = match DynamicEngine::open(
+        &dir,
+        broken_schema,
+        rules_v1(),
+        Options::default(),
+        WasmConfig::default(),
+    ) {
+        Ok(_) => panic!("breaking schema change without version bump must fail on reopen"),
+        Err(e) => e,
+    };
+    assert!(
+        err.contains("wire layout") || err.contains("Schema"),
+        "unexpected error: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wasm_trap_reinstantiates_clean_memory_h6() {
+    let dir = tmp_dir("trap-recovery");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src_path = dir.join("guest.rs");
+    let wasm_path = dir.join("guest.wasm");
+    std::fs::write(
+        &src_path,
+        r#"#![no_std]
+#[panic_handler]
+fn on_panic(_: &core::panic::PanicInfo) -> ! {
+    core::arch::wasm32::unreachable()
+}
+
+static mut POISONED: bool = false;
+static mut SCRATCH: [u8; 8192] = [0u8; 8192];
+
+#[unsafe(no_mangle)]
+pub extern "C" fn scratch_ptr() -> u32 {
+    (&raw mut SCRATCH) as *mut u8 as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn check(
+    cmd_ptr: u32,
+    _cmd_len: u32,
+    _now_ms: u64,
+    reply_ptr: u32,
+    _reply_cap: u32,
+) -> i64 {
+    unsafe {
+        let tag = *(cmd_ptr as *const u8);
+        // Command::Reserve has tag 3; Command::CreateAccount has tag 2.
+        if tag == 3 {
+            POISONED = true;
+            core::arch::wasm32::unreachable();
+        }
+        if POISONED {
+            core::arch::wasm32::unreachable();
+        }
+        *(reply_ptr as *mut u8) = 1; // Reply::Ok (tag = 1)
+        1
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let status = std::process::Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-type=cdylib",
+            "--target=wasm32-unknown-unknown",
+            "-C",
+            "opt-level=z",
+            "-o",
+        ])
+        .arg(&wasm_path)
+        .arg(&src_path)
+        .status()
+        .expect("invoke rustc for wasm32-unknown-unknown");
+    assert!(status.success());
+    let wasm = std::fs::read(&wasm_path).unwrap();
+
+    let mut rt = WasmRuntime::<App>::new(&wasm, WasmConfig::default(), Reply::Invalid).unwrap();
+    let state = State::default();
+
+    // 1. Trigger dirty `POISONED = true` static write + trap (`Command::Reserve` tag == 7).
+    assert_eq!(
+        rt.check(
+            &state,
+            &Command::Reserve {
+                seat: 1,
+                buyer: 1,
+                hold_ms: 1000
+            },
+            1000
+        ),
+        Verdict::Reject(Reply::Invalid)
+    );
+
+    // 2. Subsequent healthy command (`Command::CreateAccount` tag == 2) MUST see clean
+    //    re-instantiated memory (`POISONED == false`)!
+    assert_eq!(
+        rt.check(
+            &state,
+            &Command::CreateAccount {
+                account: 1,
+                balance: 50
+            },
+            1001
+        ),
+        Verdict::Accept(Vec::new(), Reply::Ok)
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -203,14 +203,27 @@ impl Program for App {
                 if state.seats.get(&seat).is_some_and(|s| s.is_live(now_ms)) {
                     return Reject(Reply::Taken);
                 }
-                if state.live_seats(buyer, now_ms) >= SEATS_PER_BUYER {
+                let mut live = 0usize;
+                let mut expired = [0u64; 16];
+                let mut expired_len = 0usize;
+                for (&s_id, s) in state.seats.find(&buyer) {
+                    if s.is_live(now_ms) {
+                        live += 1;
+                    } else if s_id != seat && expired_len < expired.len() {
+                        expired[expired_len] = s_id;
+                        expired_len += 1;
+                    }
+                }
+                if live >= SEATS_PER_BUYER {
                     return Reject(Reply::TooManySeats);
                 }
+                let mut writes = Vec::with_capacity(expired_len + 1);
+                for &old_seat in &expired[..expired_len] {
+                    writes.push(Write::Seats(Row::Delete(old_seat)));
+                }
                 let held = Seat::Held { buyer, until_ms };
-                Accept(
-                    vec![Write::Seats(Row::Put(seat, held))],
-                    Reply::Held { until_ms },
-                )
+                writes.push(Write::Seats(Row::Put(seat, held)));
+                Accept(writes, Reply::Held { until_ms })
             }
             Command::Confirm { seat, buyer } | Command::Cancel { seat, buyer } => {
                 if !state.seat_exists(seat) {

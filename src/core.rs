@@ -254,6 +254,10 @@ pub struct Writer<P: Program, T> {
     ids: Ids<P::Reply>,
     next_seq: u64,
     now_ms: u64,
+    /// Newest batch timestamp known to be durable on disk.
+    stored_ms: u64,
+    /// Horizon known to be durable in the manifest on disk.
+    durable_horizon: u64,
     max_batch: usize,
     limits: Limits,
     faults: Faults,
@@ -316,11 +320,15 @@ pub fn open<P: Program, T, D: Dir>(
         seq: image.seq,
     };
     store.note_copy(copying.elapsed().as_micros() as u64);
+    let durable_horizon = image.ids.horizon();
+    let stored_ms = store.stored_ms();
     let writer = Writer {
         state: image.state,
         ids: image.ids,
         next_seq: image.seq + 1,
         now_ms: image.now_ms,
+        stored_ms,
+        durable_horizon,
         max_batch: store.max_batch(),
         limits,
         faults,
@@ -359,11 +367,14 @@ impl<P: Program, T> Writer<P, T> {
         max_batch: usize,
         limits: Limits,
     ) -> Self {
+        let durable_horizon = ids.horizon();
         Writer {
             state,
             ids,
             next_seq: seq + 1,
             now_ms,
+            stored_ms: now_ms,
+            durable_horizon,
             max_batch,
             limits,
             faults: Faults::default(),
@@ -403,6 +414,39 @@ impl<P: Program, T> Writer<P, T> {
         self.ids.horizon()
     }
 
+    /// Newest batch timestamp known to be durable on disk.
+    pub fn stored_ms(&self) -> u64 {
+        self.stored_ms
+    }
+
+    /// Updates the newest batch timestamp known to be durable on disk.
+    pub fn set_stored_ms(&mut self, stored_ms: u64) {
+        self.stored_ms = self.stored_ms.max(stored_ms);
+    }
+
+    /// Horizon known to be durable in the manifest on disk.
+    pub fn durable_horizon(&self) -> u64 {
+        self.durable_horizon
+    }
+
+    /// Updates the horizon known to be durable in the manifest on disk.
+    pub fn set_durable_horizon(&mut self, horizon: u64) {
+        self.durable_horizon = self.durable_horizon.max(horizon);
+        if self.limits.retry_window_ms.is_some() {
+            self.ids.forget_before(self.durable_horizon);
+        }
+    }
+
+    /// Minimum `store.stored_ms()` needed on disk before a request ID made at
+    /// `made` can be promised never to apply (`KeyExpired` / `Lookup::Never`).
+    pub fn needed_ms_for_expiry(&self, made: u64, window: u64) -> u64 {
+        if made < self.durable_horizon {
+            0
+        } else {
+            made.saturating_add(window).saturating_add(1)
+        }
+    }
+
     /// Refuses new changes, or stops refusing them.
     pub fn set_full(&mut self, full: bool) {
         self.full = full;
@@ -419,11 +463,16 @@ impl<P: Program, T> Writer<P, T> {
     }
 
     /// Lets time pass, as a request would: with a window, IDs that are now too
-    /// old are refused, and forgotten.
+    /// old are refused, and forgotten once durable storage covers their expiry.
     pub fn tick(&mut self, now_ms: u64) {
         if let Some(window) = self.limits.retry_window_ms {
             self.now_ms = self.now_ms.max(now_ms);
-            self.ids.forget_before(self.now_ms.saturating_sub(window));
+            let forget_to = if self.full {
+                self.stored_ms.saturating_sub(window).max(self.durable_horizon)
+            } else {
+                self.now_ms.saturating_sub(window)
+            };
+            self.ids.forget_before(forget_to);
         }
     }
 
@@ -455,23 +504,29 @@ impl<P: Program, T> Writer<P, T> {
             return Err(token);
         }
         self.tick(now_ms);
-        let expired = self.limits.retry_window_ms.is_some_and(|window| {
-            let oldest = self.now_ms.saturating_sub(window);
-            key_time(request_id) < oldest.max(self.ids.horizon())
-        });
-        let outcome = match self.ids.get(request_id) {
-            Some(seen) if seen.seq <= flushed_seq => {
+        if let Some(seen) = self.ids.get(request_id) {
+            if seen.seq <= flushed_seq {
                 return Ok(FindResult::Flushed(token, seen.reply.clone()));
             }
-            Some(seen) => Outcome::Done(seen.reply.clone()),
-            None if expired => {
-                self.batch.refused_ms = self.batch.refused_ms.max(self.now_ms);
-                Outcome::KeyExpired
+            self.batch
+                .waiters
+                .push((token, Outcome::Done(seen.reply.clone())));
+            return Ok(FindResult::Queued);
+        }
+        if let Some(window) = self.limits.retry_window_ms {
+            let made = key_time(request_id);
+            let oldest = self.now_ms.saturating_sub(window);
+            if made < oldest.max(self.ids.horizon()) {
+                let needed_ms = self.needed_ms_for_expiry(made, window);
+                if self.full && made >= self.ids.horizon() && needed_ms > self.stored_ms {
+                    return Ok(FindResult::NotYet(token));
+                }
+                self.batch.refused_ms = self.batch.refused_ms.max(needed_ms);
+                self.batch.waiters.push((token, Outcome::KeyExpired));
+                return Ok(FindResult::Queued);
             }
-            None => return Ok(FindResult::NotYet(token)),
-        };
-        self.batch.waiters.push((token, outcome));
-        Ok(FindResult::Queued)
+        }
+        Ok(FindResult::NotYet(token))
     }
 
     /// Judges a command and adds it to the current batch. The reply comes out
@@ -518,24 +573,29 @@ impl<P: Program, T> Writer<P, T> {
                 let made = key_time(request_id);
                 // IDs older than the horizon may be forgotten already, if the
                 // window used to be shorter.
-                let refusal = if made < oldest.max(self.ids.horizon()) {
-                    Some(Outcome::KeyExpired)
-                } else if made > now_ms.saturating_add(self.limits.key_skew_ms) {
-                    Some(Outcome::KeyTooNew)
-                } else {
-                    None
-                };
-                if let Some(refusal) = refusal {
-                    // It rests on the time, which a restart with the clock
-                    // set back must not undo.
-                    if refusal == Outcome::KeyExpired {
-                        self.batch.refused_ms = self.batch.refused_ms.max(now_ms);
+                if made < oldest.max(self.ids.horizon()) {
+                    let needed_ms = self.needed_ms_for_expiry(made, window);
+                    if self.full && needed_ms > self.stored_ms {
+                        self.batch.waiters.push((token, Outcome::DiskFull));
+                        return Ok(None);
                     }
-                    self.batch.waiters.push((token, refusal));
+                    // Only the timestamp needed to sustain this refusal across
+                    // a restart with a rolled-back clock must be durable.
+                    self.batch.refused_ms = self.batch.refused_ms.max(needed_ms);
+                    self.batch.waiters.push((token, Outcome::KeyExpired));
+                    return Ok(None);
+                }
+                if made > now_ms.saturating_add(self.limits.key_skew_ms) {
+                    self.batch.waiters.push((token, Outcome::KeyTooNew));
                     return Ok(None);
                 }
             }
-            self.ids.forget_before(oldest);
+            let forget_to = if self.full {
+                self.stored_ms.saturating_sub(window).max(self.durable_horizon)
+            } else {
+                oldest
+            };
+            self.ids.forget_before(forget_to);
         }
 
         // A retry of an already-flushed change can be answered immediately;

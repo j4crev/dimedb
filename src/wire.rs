@@ -70,6 +70,7 @@ pub fn put_u128(out: &mut Vec<u8>, v: u128) {
 }
 
 /// Reads values off the front of a byte slice. `None` means the input ran out.
+#[derive(Clone, Copy)]
 pub struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -241,11 +242,35 @@ impl<T: Decode> Decode for Box<T> {
     }
 }
 
-/// How many items a collection holds, if the bytes left could hold that many.
-/// Every item takes at least one byte, so no more can be there.
+const MAX_ZST_VEC_LEN: usize = 1 << 20;
+
+/// How many items a byte-backed collection holds, if the bytes left could hold
+/// that many.
 pub(crate) fn count(input: &mut Reader<'_>) -> Option<usize> {
     let count = usize::try_from(input.u64()?).ok()?;
     (count <= input.remaining()).then_some(count)
+}
+
+/// Element count for `Vec<T>`, supporting zero-sized `T` (such as `()`) up to a
+/// safe bound while still bounding non-ZST counts by `input.remaining()`.
+pub(crate) fn count_items<T>(input: &mut Reader<'_>) -> Option<usize> {
+    let count = usize::try_from(input.u64()?).ok()?;
+    if std::mem::size_of::<T>() == 0 {
+        (count <= MAX_ZST_VEC_LEN).then_some(count)
+    } else {
+        (count <= input.remaining()).then_some(count)
+    }
+}
+
+/// Entry count for unique-keyed collections (`BTreeSet<K>`, `BTreeMap<K, V>`,
+/// `Table<K, V>`): a zero-sized key type `K` has at most 1 distinct key!
+pub(crate) fn count_unique<K, V>(input: &mut Reader<'_>) -> Option<usize> {
+    let count = usize::try_from(input.u64()?).ok()?;
+    if std::mem::size_of::<K>() == 0 && std::mem::size_of::<V>() == 0 {
+        (count <= 1).then_some(count)
+    } else {
+        (count <= input.remaining()).then_some(count)
+    }
 }
 
 impl Encode for str {
@@ -295,7 +320,7 @@ impl<T: Encode> Encode for Vec<T> {
 
 impl<T: Decode> Decode for Vec<T> {
     fn decode(input: &mut Reader<'_>) -> Option<Self> {
-        let count = count(input)?;
+        let count = count_items::<T>(input)?;
         let mut items = Vec::new();
         for _ in 0..count {
             items.push(T::decode(input)?);
@@ -324,7 +349,7 @@ impl<K: Encode, V: Encode> Encode for BTreeMap<K, V> {
 impl<K: Decode + Ord, V: Decode> Decode for BTreeMap<K, V> {
     fn decode(input: &mut Reader<'_>) -> Option<Self> {
         let mut map = BTreeMap::new();
-        for _ in 0..count(input)? {
+        for _ in 0..count_unique::<K, V>(input)? {
             let key = K::decode(input)?;
             if map.insert(key, V::decode(input)?).is_some() {
                 return None;
@@ -348,7 +373,7 @@ impl<T: Encode> Encode for BTreeSet<T> {
 impl<T: Decode + Ord> Decode for BTreeSet<T> {
     fn decode(input: &mut Reader<'_>) -> Option<Self> {
         let mut set = BTreeSet::new();
-        for _ in 0..count(input)? {
+        for _ in 0..count_unique::<T, ()>(input)? {
             if !set.insert(T::decode(input)?) {
                 return None;
             }

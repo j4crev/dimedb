@@ -84,4 +84,18 @@ pub trait Program: 'static {
         let _ = (from, input);
         None
     }
+
+    /// Runtime version override (defaults to [`Self::VERSION`]; used by
+    /// schema-driven dynamic engines).
+    #[doc(hidden)]
+    fn runtime_version() -> u32 {
+        Self::VERSION
+    }
+
+    /// Runtime schema metadata override (defaults to `None`; used by
+    /// schema-driven dynamic engines).
+    #[doc(hidden)]
+    fn runtime_schema() -> Option<crate::store::StoredSchema> {
+        None
+    }
 }

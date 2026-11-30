@@ -9,8 +9,9 @@
 //!   to disk.
 
 use std::collections::VecDeque;
+use std::io;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, Sender, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, SyncSender, TryRecvError};
 use std::time::Duration;
 
 use crate::core::Faults;
@@ -73,18 +74,45 @@ pub fn visit_feed<P: Program, D: Dir>(
     from_seq: u64,
     mut on_event: impl FnMut(ChangeEvent<P>),
 ) -> Result<(), OpenError> {
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     let gens = store::log_generations(dir)?;
+    let want_ver = P::runtime_version();
+    let mut infos: Vec<(u64, u64)> = Vec::with_capacity(gens.len());
     for g in gens {
-        let mut file = dir.open(&store::log_file_name(g))?;
-        if log::version(&mut file)? != P::VERSION {
+        let mut file = match dir.open(&store::log_file_name(g)) {
+            Ok(f) => f,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let (first_seq, ver) = match log::header_info(&mut file) {
+            Ok(info) => info,
+            Err(OpenError::Io(e)) if gone(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        if ver != want_ver {
             continue;
         }
-        let first_seq = log::first_seq(&mut file)?;
-        Log::open::<P>(file, Faults::default(), g, first_seq, false, |entry| {
+        infos.push((g, first_seq));
+    }
+    let start_idx = infos
+        .iter()
+        .rposition(|&(_, first)| first <= from_seq.max(1))
+        .unwrap_or(0);
+    for &(g, first_seq) in &infos[start_idx..] {
+        let file = match dir.open(&store::log_file_name(g)) {
+            Ok(f) => f,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        match Log::open::<P>(file, Faults::default(), g, first_seq, false, |entry| {
             if entry.seq >= from_seq {
                 on_event(ChangeEvent::from(entry));
             }
-        })?;
+        }) {
+            Ok(_) => {}
+            Err(OpenError::Io(e)) if gone(&e) => continue,
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
@@ -98,6 +126,10 @@ pub fn read_feed<P: Program, D: Dir>(
     visit_feed::<P, D>(dir, from_seq, |ev| out.push(ev))?;
     Ok(out)
 }
+
+/// Bounded per-subscriber channel capacity; stalled consumers are disconnected
+/// rather than exhausting primary memory.
+const FEED_CHANNEL_CAP: usize = 4096;
 
 /// A live subscription to committed [`ChangeEvent`]s from an [`crate::Engine`].
 pub struct FeedSubscription<P: Program> {
@@ -120,8 +152,8 @@ impl<P: Program> FeedSubscription<P> {
         self
     }
 
-    pub(crate) fn channel() -> (Sender<ChangeEvent<P>>, Self) {
-        let (tx, rx) = mpsc::channel();
+    pub(crate) fn channel() -> (SyncSender<ChangeEvent<P>>, Self) {
+        let (tx, rx) = mpsc::sync_channel(FEED_CHANNEL_CAP);
         (tx, FeedSubscription::new(rx))
     }
 
@@ -266,19 +298,17 @@ impl LogShipper {
 
 /// Reads committed [`ShipBatch`]es from `dir` with `last_seq() > from_seq`.
 pub(crate) fn read_raw_batches<D: Dir>(dir: &D, from_seq: u64) -> Result<Vec<ShipBatch>, OpenError> {
-    let raw = store::read_raw_database(dir)?;
-    let mut out = Vec::new();
-    for (_gen, _first, frames) in raw.logs {
-        for frame in frames {
-            let batch = ShipBatch {
-                first_seq: frame.first_seq,
-                count: frame.count,
-                time_ms: frame.time_ms,
-                payload: frame.payload,
-            };
-            if batch.count > 0 && batch.last_seq() > from_seq {
-                out.push(batch);
-            }
+    let frames = store::read_raw_logs_from(dir, from_seq)?;
+    let mut out = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let batch = ShipBatch {
+            first_seq: frame.first_seq,
+            count: frame.count,
+            time_ms: frame.time_ms,
+            payload: frame.payload,
+        };
+        if batch.count > 0 && batch.last_seq() > from_seq {
+            out.push(batch);
         }
     }
     Ok(out)

@@ -176,3 +176,103 @@ impl Disk for FileDisk {
         Ok(self.0.metadata()?.len())
     }
 }
+
+/// A non-locking, non-mutating directory handle for read-only inspection tools
+/// (`dimedb diff --db`, `plan --db`, `export`, `feed`). Never creates missing
+/// directories or `LOCK` files, and can inspect a live running database.
+#[derive(Debug, Clone)]
+pub struct ReadOnlyDir {
+    path: PathBuf,
+}
+
+impl ReadOnlyDir {
+    pub fn open(path: &Path) -> io::Result<ReadOnlyDir> {
+        let meta = fs::metadata(path)?;
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("{} is not a directory", path.display()),
+            ));
+        }
+        Ok(ReadOnlyDir {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct ReadOnlyDisk(File);
+
+impl Disk for ReadOnlyDisk {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.read_exact_at(buf, offset)
+    }
+
+    fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only directory",
+        ))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn len(&mut self) -> io::Result<u64> {
+        Ok(self.0.metadata()?.len())
+    }
+}
+
+impl Dir for ReadOnlyDir {
+    type File = ReadOnlyDisk;
+
+    fn create(&self, _name: &str) -> io::Result<ReadOnlyDisk> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only directory",
+        ))
+    }
+
+    fn open(&self, name: &str) -> io::Result<ReadOnlyDisk> {
+        let file = OpenOptions::new()
+            .read(true)
+            .open(self.path.join(name))?;
+        Ok(ReadOnlyDisk(file))
+    }
+
+    fn rename(&self, _from: &str, _to: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only directory",
+        ))
+    }
+
+    fn remove(&self, _name: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only directory",
+        ))
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.path)? {
+            if let Ok(name) = entry?.file_name().into_string() {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn new_id(&self) -> io::Result<u64> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only directory",
+        ))
+    }
+}

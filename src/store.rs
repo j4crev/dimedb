@@ -68,7 +68,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::marker::PhantomData;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Instant;
@@ -586,6 +586,17 @@ pub struct StoredSchema {
     pub schema_toml: Option<String>,
 }
 
+/// RAII thread-local scope guard trait used by dynamic engines so background
+/// threads (`flush_loop`, `house_loop`, lookup workers) share the engine's
+/// schema context without global state.
+#[doc(hidden)]
+pub trait ScopeGuard {}
+impl<T> ScopeGuard for T {}
+
+/// Enters a per-thread schema scope for the lifetime of the returned guard.
+#[doc(hidden)]
+pub type ScopeEnter = std::sync::Arc<dyn Fn() -> Box<dyn ScopeGuard> + Send + Sync>;
+
 /// Reads the stored schema metadata file, if present.
 pub fn read_schema<D: Dir>(dir: &D) -> Result<Option<StoredSchema>, OpenError> {
     let mut file = match dir.open(SCHEMA_FILE) {
@@ -604,8 +615,11 @@ pub fn read_schema<D: Dir>(dir: &D) -> Result<Option<StoredSchema>, OpenError> {
 }
 
 fn current_schema<P: Program>() -> StoredSchema {
+    if let Some(s) = P::runtime_schema() {
+        return s;
+    }
     StoredSchema {
-        version: P::VERSION,
+        version: P::runtime_version(),
         reply_layout: P::Reply::LAYOUT_HASH,
         tables: P::State::TABLE_LAYOUTS.to_vec(),
         schema_toml: P::SCHEMA.map(str::to_owned),
@@ -717,7 +731,7 @@ fn read_record<P: Program>(r: &mut Reader<'_>, version: u32) -> Option<(u128, Re
     let recorded = Recorded {
         command_hash: r.u128()?,
         seq: r.u64()?,
-        reply: if version == P::VERSION {
+        reply: if version == P::runtime_version() {
             P::Reply::decode(r)?
         } else {
             P::upgrade_reply(version, r)?
@@ -730,7 +744,7 @@ fn read_record<P: Program>(r: &mut Reader<'_>, version: u32) -> Option<(u128, Re
 fn cannot_read<P: Program>(what: &str, version: u32) -> OpenError {
     OpenError::Version(format!(
         "version {} of the program cannot read the {what} version {version} wrote",
-        P::VERSION
+        P::runtime_version()
     ))
 }
 
@@ -738,7 +752,7 @@ fn cannot_read<P: Program>(what: &str, version: u32) -> OpenError {
 fn later<P: Program>(file: &str, version: u32) -> OpenError {
     OpenError::Version(format!(
         "{file} was written by version {version} of the program, later than this one, {}",
-        P::VERSION
+        P::runtime_version()
     ))
 }
 
@@ -822,7 +836,7 @@ fn write_id_file<P: Program, D: Dir>(
     faults: Faults,
 ) -> io::Result<()> {
     let mut file = dir.create("ids.tmp")?;
-    file.write_at(0, &ids.encode(generation, P::VERSION))?;
+    file.write_at(0, &ids.encode(generation, P::runtime_version()))?;
     if !faults.id_file_no_flush {
         file.flush()?;
     }
@@ -886,11 +900,11 @@ fn read_id_file<P: Program, D: Dir>(
     {
         return Err(damaged());
     }
-    if version > P::VERSION {
+    if version > P::runtime_version() {
         return Err(later::<P>(&format!("ID file {generation}"), version));
     }
     let unreadable = || {
-        if version == P::VERSION {
+        if version == P::runtime_version() {
             damaged()
         } else {
             cannot_read::<P>("replies", version)
@@ -923,11 +937,11 @@ fn load_state<P: Program, D: Dir>(
     manifest: &Manifest,
     state: &mut P::State,
 ) -> Result<(), OpenError> {
-    if let Some(file) = manifest.files.iter().find(|f| f.version > P::VERSION) {
+    if let Some(file) = manifest.files.iter().find(|f| f.version > P::runtime_version()) {
         return Err(later::<P>(&file.name(), file.version));
     }
     // An earlier version's state is read only as one whole.
-    if let Some(file) = manifest.files.iter().find(|f| f.version != P::VERSION)
+    if let Some(file) = manifest.files.iter().find(|f| f.version != P::runtime_version())
         && (manifest.files.len() > 1 || !file.whole)
     {
         return Err(not_closed(&file.name(), file.version));
@@ -951,13 +965,13 @@ fn load_state<P: Program, D: Dir>(
             .ok_or_else(damaged)?;
         let mut r = Reader::new(body);
         if file.whole {
-            let read = if file.version == P::VERSION {
+            let read = if file.version == P::runtime_version() {
                 P::State::decode(&mut r)
             } else {
                 P::upgrade_state(file.version, &mut r)
             };
             *state = read.filter(|_| r.is_empty()).ok_or_else(|| {
-                if file.version == P::VERSION {
+                if file.version == P::runtime_version() {
                     damaged()
                 } else {
                     cannot_read::<P>("state", file.version)
@@ -1016,26 +1030,22 @@ pub fn find<P: Program, D: Dir>(
         .collect();
     logs.sort_unstable();
     for g in logs {
-        let mut file = match dir.open(&log_name(g)) {
+        let file = match dir.open(&log_name(g)) {
             Ok(file) => file,
             Err(e) if gone(&e) => continue,
             Err(e) => return Err(e.into()),
         };
-        let first_seq = log::first_seq(&mut file)?;
-        // An earlier version's log with changes in it is only here because a
-        // removal was cut short: its IDs are in an ID file, or older than what
-        // is on record.
-        if log::version(&mut file)? < P::VERSION {
-            continue;
-        }
-        let mut found = None;
-        Log::open::<P>(file, faults, g, first_seq, false, |entry| {
-            if entry.request_id == request_id && found.is_none() {
-                found = Some((entry.seq, entry.reply));
+        match Log::scan_until::<P, _>(file, faults, g, |entry| {
+            if entry.request_id == request_id {
+                ControlFlow::Break((entry.seq, entry.reply))
+            } else {
+                ControlFlow::Continue(())
             }
-        })?;
-        if found.is_some() {
-            return Ok(found);
+        }) {
+            Ok(Some(found)) => return Ok(Some(found)),
+            Ok(None) => {}
+            Err(OpenError::Io(e)) if gone(&e) => continue,
+            Err(e) => return Err(e),
         }
     }
     let time = key_time(request_id);
@@ -1260,7 +1270,7 @@ pub(crate) fn open<P: Program, D: Dir>(
         now_ms: 0,
     };
     if let Some(m) = &manifest {
-        if m.version > P::VERSION {
+        if m.version > P::runtime_version() {
             return Err(later::<P>("the manifest", m.version));
         }
         if !P::State::TAGS.is_empty() && !P::State::TAGS.contains(&m.cursor.table) {
@@ -1399,7 +1409,7 @@ pub(crate) fn open<P: Program, D: Dir>(
     }
 
     let (generation, log, inline) = match current_log {
-        Some((g, log)) if log.version() == P::VERSION => (g, log, 0),
+        Some((g, log)) if log.version() == P::runtime_version() => (g, log, 0),
         // There is none yet, or the newest was left empty by an earlier
         // version, and stays as it is.
         older => {
@@ -1410,7 +1420,7 @@ pub(crate) fn open<P: Program, D: Dir>(
                 image.seq + 1,
                 log_size,
                 max_batch,
-                P::VERSION,
+                P::runtime_version(),
                 faults,
             )?;
             (g, log, u64::from(inline))
@@ -1433,7 +1443,7 @@ pub(crate) fn open<P: Program, D: Dir>(
             generation,
             log_size,
             max_batch,
-            version: P::VERSION,
+            version: P::runtime_version(),
             faults,
             failed: false,
             rotations: 0,
@@ -1710,7 +1720,7 @@ fn take_in<P: Program, D: Dir>(
     }
     let now_ms = last.now_ms.max(time_ms);
     let mut next = Manifest {
-        version: P::VERSION,
+        version: P::runtime_version(),
         window: 0,
         horizon: 0,
         now_ms,
@@ -1832,7 +1842,7 @@ impl<P: Program> Slicer<P> {
         let new = last.files.is_empty();
         // The files are another version's, or of other tables.
         let changed =
-            !new && (last.tags != tags || last.files.iter().any(|f| f.version != P::VERSION));
+            !new && (last.tags != tags || last.files.iter().any(|f| f.version != P::runtime_version()));
         // This many logs behind, a share would be every row anyway. A pass that
         // takes longer has rows added faster than it was thought.
         let behind = generation.saturating_sub(last.generation) >= policy.pass_logs;
@@ -2021,7 +2031,7 @@ impl<P: Program> Slicer<P> {
             next.files.push(StateFile {
                 whole: false,
                 generation: self.generation,
-                version: P::VERSION,
+                version: P::runtime_version(),
                 len: bytes.len() as u64,
                 crc,
                 seq: self.seq,
@@ -2105,7 +2115,7 @@ pub fn write_closed_whole_with_cache<P: Program, D: Dir>(
     next.files = vec![StateFile {
         whole: true,
         generation,
-        version: P::VERSION,
+        version: P::runtime_version(),
         len: bytes.len() as u64,
         crc,
         seq,
@@ -2210,6 +2220,73 @@ pub fn read_raw_database<D: Dir>(dir: &D) -> Result<RawDatabase, OpenError> {
         state_files,
         logs,
     })
+}
+
+/// Reads raw log frames containing changes strictly after `after_seq` without
+/// touching snapshot (`slice-*` / `whole-*`) files, skipping older logs whose
+/// successor already starts at or before `after_seq + 1`, and tolerating
+/// concurrent `prune()` removals.
+pub fn read_raw_logs_from<D: Dir>(dir: &D, after_seq: u64) -> Result<Vec<log::RawFrame>, OpenError> {
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let want_seq = after_seq.saturating_add(1);
+    'retry: for attempt in 0..4 {
+        let mut gens: Vec<u64> = dir
+            .list()?
+            .iter()
+            .filter_map(|n| generation(n, "log-"))
+            .collect();
+        gens.sort_unstable();
+        if gens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut infos: Vec<(u64, u64)> = Vec::with_capacity(gens.len());
+        for g in gens {
+            let mut file = match dir.open(&log_name(g)) {
+                Ok(f) => f,
+                Err(e) if gone(&e) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            match log::header_info(&mut file) {
+                Ok((first_seq, _ver)) => infos.push((g, first_seq)),
+                Err(OpenError::Io(e)) if gone(&e) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if infos.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(start_idx) = infos.iter().rposition(|&(_, first)| first <= want_seq) else {
+            return Err(OpenError::Settings(format!(
+                "logs before change {} have already been pruned (requested after {after_seq})",
+                infos[0].1
+            )));
+        };
+        let mut out = Vec::new();
+        for &(g, _) in &infos[start_idx..] {
+            let file = match dir.open(&log_name(g)) {
+                Ok(f) => f,
+                Err(e) if gone(&e) && attempt < 3 => continue 'retry,
+                Err(e) => return Err(e.into()),
+            };
+            let (_first, _ver, frames) = match log::read_raw_frames(file) {
+                Ok(r) => r,
+                Err(OpenError::Io(e)) if gone(&e) && attempt < 3 => continue 'retry,
+                Err(e) => return Err(e),
+            };
+            for frame in frames {
+                if frame.count > 0
+                    && frame.first_seq.saturating_add(u64::from(frame.count)) - 1 > after_seq
+                {
+                    out.push(frame);
+                }
+            }
+        }
+        return Ok(out);
+    }
+    Err(OpenError::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        "concurrent log pruning prevented stable log backfill",
+    )))
 }
 
 /// Sorted log generations present in `dir` at or after the manifest's

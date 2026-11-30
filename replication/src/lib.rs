@@ -14,11 +14,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use dimedb::core::Publisher;
+use dimedb::core::{Faults, Publisher};
 use dimedb::disk::FileDir;
 use dimedb::engine::{Engine, Options};
 use dimedb::log::{self, OpenError};
@@ -31,6 +31,8 @@ pub use dimedb::{BatchReceiver, LogShipper, ShipBatch};
 const SHIP_MAGIC: u32 = u32::from_le_bytes(*b"dshp");
 const AUTH_MAGIC: [u8; 4] = *b"daut";
 const MAX_AUTH_TOKEN_LEN: usize = 1024;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Constant-time byte slice equality for authentication tokens.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -53,11 +55,20 @@ fn read_exact_interruptible(
     buf: &mut [u8],
     stop: &AtomicBool,
     allow_eof_at_start: bool,
+    deadline: Option<Instant>,
 ) -> io::Result<bool> {
     let mut filled = 0;
     while filled < buf.len() {
         if stop.load(Ordering::Acquire) {
             return Ok(false);
+        }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "replication stream timed out",
+            ));
         }
         match r.read(&mut buf[filled..]) {
             Ok(0) => {
@@ -104,17 +115,19 @@ pub fn write_batch(batch: &ShipBatch, w: &mut impl io::Write) -> io::Result<()> 
 /// Reads one replication frame from `r`. Returns `Ok(None)` on clean EOF.
 pub fn read_batch(r: &mut impl io::Read) -> io::Result<Option<ShipBatch>> {
     let never_stop = AtomicBool::new(false);
-    read_batch_interruptible(r, &never_stop)
+    read_batch_interruptible(r, &never_stop, None)
 }
 
-/// Reads one frame from `r`, tolerating `WouldBlock`/`TimedOut` without
-/// losing frame alignment and stopping cleanly when `stop` is set.
+/// Reads one frame from `r`, tolerating short socket poll timeouts without
+/// losing frame alignment, enforcing an overall progress `deadline`, and
+/// stopping cleanly when `stop` is set.
 fn read_batch_interruptible(
     r: &mut impl io::Read,
     stop: &AtomicBool,
+    deadline: Option<Instant>,
 ) -> io::Result<Option<ShipBatch>> {
     let mut head = [0u8; 12];
-    if !read_exact_interruptible(r, &mut head, stop, true)? {
+    if !read_exact_interruptible(r, &mut head, stop, true, deadline)? {
         return Ok(None);
     }
     let mut hr = Reader::new(&head);
@@ -128,7 +141,7 @@ fn read_batch_interruptible(
         ));
     }
     let mut body = vec![0u8; len];
-    if !read_exact_interruptible(r, &mut body, stop, false)? {
+    if !read_exact_interruptible(r, &mut body, stop, false, deadline)? {
         return Ok(None);
     }
     if crc32c::crc32c(&body) != crc {
@@ -383,14 +396,25 @@ fn serve_client(
     // logs on disk so nothing committed in between can be missed.
     let rx = shipper.subscribe();
 
-    if let Ok(batches) = shipper.backfill(from_seq) {
-        for batch in batches {
-            if stop.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            write_batch(&batch, stream)?;
+    let batches = shipper
+        .backfill(from_seq)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    for batch in batches {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
         }
+        write_batch(&batch, stream)?;
     }
+
+    let heartbeat = ShipBatch {
+        first_seq: 0,
+        count: 0,
+        time_ms: 0,
+        payload: Vec::new(),
+    };
+    // Initial keepalive confirms successful auth + backfill even when idle.
+    write_batch(&heartbeat, stream)?;
+    let mut last_sent = Instant::now();
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -400,23 +424,88 @@ fn serve_client(
             Ok(batch) => {
                 if batch.count > 0 && batch.last_seq() > from_seq {
                     write_batch(&batch, stream)?;
+                    last_sent = Instant::now();
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if last_sent.elapsed() >= HEARTBEAT_INTERVAL {
+                    write_batch(&heartbeat, stream)?;
+                    last_sent = Instant::now();
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         }
     }
 }
 
+struct StandbyHouseState {
+    generation: u64,
+    stored_ms: u64,
+    shutdown: bool,
+}
+
+struct FollowingGuard(Arc<AtomicBool>);
+
+impl Drop for FollowingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn set_err(slot: &Mutex<Option<String>>, err: Option<String>) {
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = err;
+}
+
+fn sleep_interruptible(dur: Duration, stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(rem.min(Duration::from_millis(25)));
+    }
+    !stop.load(Ordering::Acquire)
+}
+
+fn connect_and_handshake(
+    addr: SocketAddr,
+    auth_token: Option<&[u8]>,
+    start_seq: u64,
+) -> io::Result<TcpStream> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+    if stream.local_addr().ok() == Some(addr) {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "rejecting TCP loopback self-connect",
+        ));
+    }
+    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    if let Some(bytes) = auth_token {
+        stream.write_all(&AUTH_MAGIC)?;
+        stream.write_all(&(bytes.len() as u16).to_le_bytes())?;
+        stream.write_all(bytes)?;
+    }
+    stream.write_all(&start_seq.to_le_bytes())?;
+    stream.flush()?;
+    Ok(stream)
+}
+
 /// A warm standby replica that persists shipped log batches to its own
-/// directory, serves reads without running [`Program::check`], and can be
-/// promoted to a writable [`Engine<P>`].
+/// directory, runs background state slicing and log pruning, serves reads
+/// without running [`Program::check`], and can be promoted to a writable
+/// [`Engine<P>`].
 pub struct Standby<P: Program> {
     dir_path: PathBuf,
     store: Arc<Mutex<Option<Store<FileDir>>>>,
     published: Arc<RwLock<Publisher<P>>>,
     applied_seq: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    following: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
+    house: Arc<(Mutex<StandbyHouseState>, Condvar)>,
+    housekeeper: Option<JoinHandle<()>>,
     follower: Option<JoinHandle<Result<(), OpenError>>>,
 }
 
@@ -428,17 +517,43 @@ impl<P: Program> Standby<P> {
     pub fn open(dir: &Path, options: Options) -> Result<Self, OpenError> {
         let file_dir = FileDir::open(dir)?;
         let store::ReplayStore { store, state, seq } = store::open_for_replay::<P, FileDir>(
-            file_dir,
+            file_dir.clone(),
             options.log_size,
             options.limits.retry_window_ms,
         )?;
+        let init_gen = store.generation();
+        let init_stored_ms = store.stored_ms();
         let publisher = Publisher::from_state(state, seq);
+        let published = Arc::new(RwLock::new(publisher));
+        let last_error = Arc::new(Mutex::new(None));
+        let house = Arc::new((
+            Mutex::new(StandbyHouseState {
+                generation: init_gen,
+                stored_ms: init_stored_ms,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let housekeeper = {
+            let house_pair = house.clone();
+            let published_bg = published.clone();
+            let err_slot = last_error.clone();
+            thread::Builder::new()
+                .name("dimedb-standby-house".into())
+                .spawn(move || {
+                    standby_house_loop::<P>(file_dir, published_bg, house_pair, err_slot, options);
+                })?
+        };
         Ok(Standby {
             dir_path: dir.to_path_buf(),
             store: Arc::new(Mutex::new(Some(store))),
-            published: Arc::new(RwLock::new(publisher)),
+            published,
             applied_seq: Arc::new(AtomicU64::new(seq)),
             stop: Arc::new(AtomicBool::new(false)),
+            following: Arc::new(AtomicBool::new(false)),
+            last_error,
+            house,
+            housekeeper: Some(housekeeper),
             follower: None,
         })
     }
@@ -454,33 +569,70 @@ impl<P: Program> Standby<P> {
         self.applied_seq.load(Ordering::Acquire)
     }
 
+    /// True while a background follower thread (`follow_channel` or `follow_tcp`)
+    /// is actively running. Returns `false` before following starts, after shutdown,
+    /// or if an unrecoverable local storage/gap error stopped replication.
+    pub fn is_following(&self) -> bool {
+        self.following.load(Ordering::Acquire)
+    }
+
+    /// Most recent transient connection error or fatal replication error, if any.
+    /// Cleared automatically when a TCP follower successfully receives frames again.
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Applies one shipped batch durably to the standby's log and updates its
     /// readable state without running [`Program::check`].
     ///
     /// Already-applied batches (`last_seq <= applied_seq`) are skipped cleanly.
     pub fn apply_batch(&self, batch: &ShipBatch) -> Result<u64, OpenError> {
-        apply_batch_inner::<P>(&self.store, &self.published, &self.applied_seq, batch)
+        apply_batch_inner::<P>(
+            &self.store,
+            &self.published,
+            &self.applied_seq,
+            &self.house,
+            batch,
+        )
     }
 
     /// Spawns a background thread that follows an in-process [`BatchReceiver`].
     pub fn follow_channel(&mut self, rx: BatchReceiver) {
         self.stop_follower();
         self.stop.store(false, Ordering::Release);
+        set_err(&self.last_error, None);
+        self.following.store(true, Ordering::Release);
         let store = self.store.clone();
         let published = self.published.clone();
         let applied_seq = self.applied_seq.clone();
+        let house = self.house.clone();
         let stop = self.stop.clone();
+        let following = self.following.clone();
+        let last_error = self.last_error.clone();
         self.follower = Some(
             thread::Builder::new()
                 .name("dimedb-standby".into())
                 .spawn(move || {
+                    let _guard = FollowingGuard(following);
                     loop {
                         if stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
                         match rx.recv_timeout(Duration::from_millis(50)) {
                             Ok(batch) => {
-                                apply_batch_inner::<P>(&store, &published, &applied_seq, &batch)?;
+                                if let Err(e) = apply_batch_inner::<P>(
+                                    &store,
+                                    &published,
+                                    &applied_seq,
+                                    &house,
+                                    &batch,
+                                ) {
+                                    set_err(&last_error, Some(e.to_string()));
+                                    return Err(e);
+                                }
                             }
                             Err(mpsc::RecvTimeoutError::Timeout) => continue,
                             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
@@ -492,59 +644,122 @@ impl<P: Program> Standby<P> {
     }
 
     /// Spawns a background thread that connects to a primary's
-    /// [`ReplicationServer`] over TCP and applies batches as they arrive.
+    /// [`ReplicationServer`] over TCP and applies batches as they arrive,
+    /// automatically reconnecting across transient network drops or server restarts.
     pub fn follow_tcp(&mut self, addr: SocketAddr) -> io::Result<()> {
         self.follow_tcp_with_token(addr, None)
     }
 
     /// Spawns a background thread that connects to a primary's
     /// [`ReplicationServer`] over TCP, optionally authenticating with
-    /// `auth_token`, and applies batches as they arrive.
+    /// `auth_token`, and applies batches as they arrive, automatically
+    /// reconnecting across transient disconnects.
     pub fn follow_tcp_with_token(
         &mut self,
         addr: SocketAddr,
         auth_token: Option<&str>,
     ) -> io::Result<()> {
         self.stop_follower();
-        self.stop.store(false, Ordering::Release);
-        let mut stream = TcpStream::connect(addr)?;
-        stream.set_read_timeout(Some(Duration::from_millis(200)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-        if let Some(tok) = auth_token {
-            let bytes = tok.as_bytes();
-            if bytes.is_empty() || bytes.len() > MAX_AUTH_TOKEN_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("replication auth_token must be 1..={MAX_AUTH_TOKEN_LEN} bytes"),
-                ));
+        let token_bytes: Option<Arc<[u8]>> = match auth_token {
+            Some(tok) => {
+                let bytes = tok.as_bytes();
+                if bytes.is_empty() || bytes.len() > MAX_AUTH_TOKEN_LEN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("replication auth_token must be 1..={MAX_AUTH_TOKEN_LEN} bytes"),
+                    ));
+                }
+                Some(Arc::from(bytes))
             }
-            stream.write_all(&AUTH_MAGIC)?;
-            stream.write_all(&(bytes.len() as u16).to_le_bytes())?;
-            stream.write_all(bytes)?;
-        }
-        let start_seq = self.applied_seq();
-        stream.write_all(&start_seq.to_le_bytes())?;
-        stream.flush()?;
+            None => None,
+        };
+        let initial_stream =
+            connect_and_handshake(addr, token_bytes.as_deref(), self.applied_seq())?;
+        self.stop.store(false, Ordering::Release);
+        set_err(&self.last_error, None);
+        self.following.store(true, Ordering::Release);
 
         let store = self.store.clone();
         let published = self.published.clone();
         let applied_seq = self.applied_seq.clone();
+        let house = self.house.clone();
         let stop = self.stop.clone();
+        let following = self.following.clone();
+        let last_error = self.last_error.clone();
         self.follower = Some(
             thread::Builder::new()
                 .name("dimedb-standby-tcp".into())
                 .spawn(move || {
+                    let _guard = FollowingGuard(following);
+                    let mut next_stream = Some(initial_stream);
+                    let mut backoff = Duration::from_millis(50);
                     loop {
                         if stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
-                        match read_batch_interruptible(&mut stream, &stop) {
-                            Ok(Some(batch)) => {
-                                apply_batch_inner::<P>(&store, &published, &applied_seq, &batch)?;
+                        let mut stream = match next_stream.take() {
+                            Some(s) => s,
+                            None => match connect_and_handshake(
+                                addr,
+                                token_bytes.as_deref(),
+                                applied_seq.load(Ordering::Acquire),
+                            ) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    set_err(&last_error, Some(e.to_string()));
+                                    if !sleep_interruptible(backoff, &stop) {
+                                        return Ok(());
+                                    }
+                                    backoff = (backoff * 2).min(Duration::from_secs(1));
+                                    continue;
+                                }
+                            },
+                        };
+
+                        loop {
+                            if stop.load(Ordering::Acquire) {
+                                return Ok(());
                             }
-                            Ok(None) => return Ok(()),
-                            Err(e) => return Err(e.into()),
+                            let deadline = Some(Instant::now() + IDLE_READ_TIMEOUT);
+                            match read_batch_interruptible(&mut stream, &stop, deadline) {
+                                Ok(Some(batch)) => {
+                                    set_err(&last_error, None);
+                                    backoff = Duration::from_millis(50);
+                                    if let Err(e) = apply_batch_inner::<P>(
+                                        &store,
+                                        &published,
+                                        &applied_seq,
+                                        &house,
+                                        &batch,
+                                    ) {
+                                        set_err(&last_error, Some(e.to_string()));
+                                        return Err(e);
+                                    }
+                                }
+                                Ok(None) => {
+                                    if stop.load(Ordering::Acquire) {
+                                        return Ok(());
+                                    }
+                                    set_err(
+                                        &last_error,
+                                        Some("replication connection closed by server".into()),
+                                    );
+                                    break;
+                                }
+                                Err(e) => {
+                                    if stop.load(Ordering::Acquire) {
+                                        return Ok(());
+                                    }
+                                    set_err(&last_error, Some(e.to_string()));
+                                    break;
+                                }
+                            }
                         }
+
+                        if !sleep_interruptible(backoff, &stop) {
+                            return Ok(());
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(1));
                     }
                 })
                 .expect("spawn tcp standby follower"),
@@ -555,9 +770,9 @@ impl<P: Program> Standby<P> {
     /// Waits until the standby has applied at least `target_seq`, or returns
     /// `false` if `timeout` elapses first.
     pub fn wait_for_seq(&self, target_seq: u64, timeout: Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         while self.applied_seq() < target_seq {
-            if std::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return false;
             }
             thread::sleep(Duration::from_millis(2));
@@ -570,12 +785,27 @@ impl<P: Program> Standby<P> {
         if let Some(handle) = self.follower.take() {
             let _ = handle.join();
         }
+        self.following.store(false, Ordering::Release);
     }
 
-    /// Stops following and promotes this standby into a live writable
-    /// [`Engine<P>`] at its exact replicated state and sequence number.
+    fn stop_housekeeper(&mut self) {
+        let (lock, cv) = &*self.house;
+        {
+            let mut h = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            h.shutdown = true;
+        }
+        cv.notify_all();
+        if let Some(handle) = self.housekeeper.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Stops following and housekeeping, releases the directory lock, and
+    /// promotes this standby into a live writable [`Engine<P>`] at its exact
+    /// replicated state and sequence number.
     pub fn promote(mut self, options: Options) -> Result<Engine<P>, OpenError> {
         self.stop_follower();
+        self.stop_housekeeper();
         // Release the standby's FileDir lock by dropping its Store before opening Engine.
         {
             let mut guard = self.store.lock().expect("standby store poisoned");
@@ -588,13 +818,88 @@ impl<P: Program> Standby<P> {
 impl<P: Program> Drop for Standby<P> {
     fn drop(&mut self) {
         self.stop_follower();
+        self.stop_housekeeper();
     }
+}
+
+fn standby_house_loop<P: Program>(
+    dir: FileDir,
+    published: Arc<RwLock<Publisher<P>>>,
+    house: Arc<(Mutex<StandbyHouseState>, Condvar)>,
+    last_error: Arc<Mutex<Option<String>>>,
+    options: Options,
+) {
+    let (lock, cv) = &*house;
+    let mut handled: Option<u64> = None;
+    let mut id_cache = store::IdFileCache::default();
+    loop {
+        let (generation, stored_ms) = {
+            let mut h = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !h.shutdown && handled == Some(h.generation) {
+                h = cv.wait(h).unwrap_or_else(PoisonError::into_inner);
+            }
+            if h.shutdown {
+                return;
+            }
+            (h.generation, h.stored_ms)
+        };
+        handled = Some(generation);
+        if let Err(e) = standby_chores::<P>(
+            &dir,
+            &published,
+            &options,
+            generation,
+            stored_ms,
+            &mut id_cache,
+        ) {
+            set_err(
+                &last_error,
+                Some(format!("standby housekeeper error: {e}")),
+            );
+            return;
+        }
+    }
+}
+
+fn standby_chores<P: Program>(
+    dir: &FileDir,
+    published: &RwLock<Publisher<P>>,
+    options: &Options,
+    generation: u64,
+    stored_ms: u64,
+    id_cache: &mut store::IdFileCache,
+) -> Result<(), OpenError> {
+    store::ensure_spare(dir, options.log_size)?;
+    let slicer = store::Slicer::<P>::start(
+        dir,
+        generation,
+        options.snapshots,
+        false,
+        Faults::default(),
+    )?;
+    if let Some(mut slicer) = slicer {
+        loop {
+            let guard = published.read().expect("standby publish panicked");
+            let done = slicer.step(guard.state(), guard.seq());
+            drop(guard);
+            if done {
+                break;
+            }
+        }
+        let times = store::Times {
+            now_ms: stored_ms,
+            horizon: 0,
+        };
+        slicer.finish_with_cache(dir, &options.limits, times, Some(id_cache))?;
+    }
+    store::prune(dir, Faults::default(), &mut |_| {})
 }
 
 fn apply_batch_inner<P: Program>(
     store: &Mutex<Option<Store<FileDir>>>,
     published: &RwLock<Publisher<P>>,
     applied_seq: &AtomicU64,
+    house: &(Mutex<StandbyHouseState>, Condvar),
     batch: &ShipBatch,
 ) -> Result<u64, OpenError> {
     if batch.count == 0 {
@@ -635,17 +940,31 @@ fn apply_batch_inner<P: Program>(
         ));
     }
 
-    {
+    let (gen_after, stored_ms_after, rotated) = {
         let mut guard = store.lock().expect("standby store poisoned");
         let Some(store) = guard.as_mut() else {
             return Err(OpenError::Io(io::Error::other("standby is closed")));
         };
+        let before_gen = store.generation();
         store.append(batch.first_seq, batch.count, &batch.payload, batch.time_ms)?;
-    }
+        (
+            store.generation(),
+            store.stored_ms(),
+            store.generation() != before_gen,
+        )
+    };
     {
         let mut pub_guard = published.write().expect("standby publish panicked");
         pub_guard.publish(&changes, last_seq);
     }
     applied_seq.store(last_seq, Ordering::Release);
+    if rotated {
+        let (lock, cv) = house;
+        if let Ok(mut h) = lock.lock() {
+            h.generation = gen_after;
+            h.stored_ms = stored_ms_after;
+        }
+        cv.notify_one();
+    }
     Ok(last_seq)
 }

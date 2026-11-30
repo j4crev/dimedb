@@ -176,34 +176,54 @@ fn delete_seat(seat: u64) {
     }
 }
 
-/// Counts live seats for `buyer` using `host_find` on the `ByBuyer` index.
+/// Counts live seats for `buyer` using `host_find` on the `ByBuyer` index,
+/// collecting up to 16 expired hold seat IDs (excluding `target_seat`) for
+/// lazy cleanup.
 #[inline]
-fn live_seats(buyer: u64, now_ms: u64) -> usize {
+fn scan_buyer_seats(
+    buyer: u64,
+    target_seat: u64,
+    now_ms: u64,
+    expired: &mut [u64; 16],
+) -> (usize, usize) {
     let key = buyer.to_le_bytes();
     let out_ptr = unsafe { (&raw mut SCRATCH).cast::<u8>().add(8192) };
     let cap = 16384u32;
     let n = unsafe { host_find(TABLE_SEATS, key.as_ptr() as u32, 8, out_ptr as u32, cap) };
+    if n < 0 {
+        core::arch::wasm32::unreachable();
+    }
     if n < 4 {
-        return 0;
+        return (0, 0);
     }
     let buf = unsafe { core::slice::from_raw_parts(out_ptr, n as usize) };
     let count = read_u32(buf, 0).unwrap_or(0);
     let mut off = 4usize;
     let mut live = 0usize;
+    let mut expired_len = 0usize;
     for _ in 0..count {
         let Some(klen) = read_u32(buf, off) else { break };
-        off += 4 + klen as usize;
+        off += 4;
+        let s_id = if klen == 8 { read_u64(buf, off) } else { None };
+        off += klen as usize;
         let Some(vlen) = read_u32(buf, off) else { break };
         off += 4;
         if let Some(vbytes) = buf.get(off..off + vlen as usize)
             && let Some(seat) = Seat::decode(vbytes)
-            && seat.is_live(now_ms)
         {
-            live += 1;
+            if seat.is_live(now_ms) {
+                live += 1;
+            } else if let Some(s_id) = s_id
+                && s_id != target_seat
+                && expired_len < expired.len()
+            {
+                expired[expired_len] = s_id;
+                expired_len += 1;
+            }
         }
         off += vlen as usize;
     }
-    live
+    (live, expired_len)
 }
 
 #[inline]
@@ -330,8 +350,13 @@ pub extern "C" fn check(
             if get_seat(seat).is_some_and(|s| s.is_live(now_ms)) {
                 return reject(write_reply_tag(reply, REPLY_TAKEN));
             }
-            if live_seats(buyer, now_ms) >= SEATS_PER_BUYER {
+            let mut expired = [0u64; 16];
+            let (live, expired_len) = scan_buyer_seats(buyer, seat, now_ms, &mut expired);
+            if live >= SEATS_PER_BUYER {
                 return reject(write_reply_tag(reply, REPLY_TOO_MANY_SEATS));
+            }
+            for &old_seat in &expired[..expired_len] {
+                delete_seat(old_seat);
             }
             put_seat_held(seat, buyer, until_ms);
             write_reply_u64(reply, REPLY_HELD, until_ms)

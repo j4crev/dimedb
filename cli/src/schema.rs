@@ -71,6 +71,10 @@ pub struct Schema {
 pub struct AppConfig {
     pub name: String,
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,7 +412,22 @@ impl Schema {
         src: &str,
         lock_toml: Option<&str>,
     ) -> Result<(Self, TagLock, bool), SchemaError> {
-        let raw: RawSchema = toml::from_str(src).map_err(|e| SchemaError(e.to_string()))?;
+        let mut raw: RawSchema = toml::from_str(src).map_err(|e| SchemaError(e.to_string()))?;
+
+        // Expand built-in presets (`app.preset` / `app.presets`) identically to `dimedb-wasm`.
+        let mut preset_names = Vec::new();
+        if let Some(p) = &raw.app.preset {
+            preset_names.push(p.clone());
+        }
+        for p in &raw.app.presets {
+            if !preset_names.contains(p) {
+                preset_names.push(p.clone());
+            }
+        }
+        for preset_name in &preset_names {
+            expand_preset(&mut raw, preset_name)?;
+        }
+
         let existing_lock = match lock_toml {
             Some(s) => TagLock::from_toml(s)?,
             None => TagLock::default(),
@@ -693,6 +712,137 @@ fn validate_variants(kind: &str, variants: &[VariantDef]) -> Result<(), SchemaEr
             WireType::parse(&f.ty).map_err(|e| {
                 SchemaError(format!("{kind} `{}` field `{}`: {e}", v.name, f.name))
             })?;
+        }
+    }
+    Ok(())
+}
+
+fn preset_field(name: &str, ty: &str) -> FieldDef {
+    FieldDef {
+        name: name.into(),
+        ty: ty.into(),
+        default: None,
+    }
+}
+
+fn expand_preset(raw: &mut RawSchema, name: &str) -> Result<(), SchemaError> {
+    let (tables, commands, replies) = match name {
+        "ledger" => (
+            vec![(
+                "accounts",
+                "u64",
+                vec![
+                    preset_field("balance", "u64"),
+                    preset_field("credited", "u64"),
+                    preset_field("debited", "u64"),
+                ],
+                vec![],
+            )],
+            vec![
+                (
+                    "CreateAccount",
+                    vec![preset_field("account", "u64"), preset_field("balance", "u64")],
+                ),
+                (
+                    "Deposit",
+                    vec![preset_field("account", "u64"), preset_field("amount", "u64")],
+                ),
+                (
+                    "Debit",
+                    vec![preset_field("account", "u64"), preset_field("amount", "u64")],
+                ),
+                (
+                    "Transfer",
+                    vec![
+                        preset_field("from", "u64"),
+                        preset_field("to", "u64"),
+                        preset_field("amount", "u64"),
+                    ],
+                ),
+            ],
+            vec![
+                ("Ok", vec![]),
+                ("Balance", vec![preset_field("balance", "u64")]),
+                ("Exists", vec![]),
+                ("NoSuchAccount", vec![]),
+                ("Insufficient", vec![preset_field("balance", "u64")]),
+                ("Invalid", vec![]),
+            ],
+        ),
+        "holds" => (
+            vec![(
+                "holds",
+                "u64",
+                vec![
+                    preset_field("owner", "u64"),
+                    preset_field("amount", "u64"),
+                    preset_field("until_ms", "u64"),
+                    preset_field("status", "String"),
+                ],
+                vec!["owner".to_string()],
+            )],
+            vec![
+                (
+                    "Reserve",
+                    vec![
+                        preset_field("id", "u64"),
+                        preset_field("owner", "u64"),
+                        preset_field("amount", "u64"),
+                        preset_field("hold_ms", "u64"),
+                    ],
+                ),
+                (
+                    "Confirm",
+                    vec![preset_field("id", "u64"), preset_field("owner", "u64")],
+                ),
+                (
+                    "Cancel",
+                    vec![preset_field("id", "u64"), preset_field("owner", "u64")],
+                ),
+            ],
+            vec![
+                ("Ok", vec![]),
+                ("Held", vec![preset_field("until_ms", "u64")]),
+                ("Taken", vec![]),
+                ("NotHolder", vec![]),
+                ("Invalid", vec![]),
+            ],
+        ),
+        other => {
+            return Err(SchemaError(format!(
+                "unknown dimedb preset `{other}` (supported: `ledger`, `holds`)"
+            )));
+        }
+    };
+
+    for (tname, key, fields, indexes) in tables {
+        if !raw.tables.iter().any(|t| t.name == tname) {
+            raw.tables.push(RawTableDef {
+                name: tname.into(),
+                tag: None,
+                key: key.into(),
+                fields,
+                index: None,
+                indexes,
+            });
+        }
+    }
+    for (cname, fields) in commands {
+        if !raw.commands.iter().any(|c| c.name == cname) {
+            raw.commands.push(RawVariantDef {
+                name: cname.into(),
+                tag: None,
+                fields,
+            });
+        }
+    }
+    for (rname, fields) in replies {
+        if !raw.replies.iter().any(|r| r.name == rname) {
+            raw.replies.push(RawVariantDef {
+                name: rname.into(),
+                tag: None,
+                fields,
+            });
         }
     }
     Ok(())

@@ -7,14 +7,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use dimedb::wire::Reader;
+use dimedb::wire::{Decode, Encode, Reader, put_u64};
 use dimedb::{Checker, Verdict};
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
 
 use crate::dynamic::{
-    DynamicCommand, DynamicProgram, DynamicReply, DynamicSchema, DynamicState, DynamicWrite,
-    FieldSchema, TableSchema, VariantSchema, decode_json_value, encode_json_value,
+    DynWireType, DynamicCommand, DynamicProgram, DynamicReply, DynamicSchema, DynamicState,
+    DynamicWrite, FieldSchema, TableSchema, resolve_fallback_error_tag,
+    row_field_matches_typed,
 };
 
 // ---------------------------------------------------------------------------
@@ -829,50 +829,119 @@ enum EvalVal {
     Str(String),
     Bool(bool),
     Null,
+    List(Vec<EvalVal>),
     Row(BTreeMap<String, EvalVal>),
 }
 
-impl EvalVal {
-    fn from_json(v: &JsonValue) -> Option<Self> {
-        match v {
-            JsonValue::Null => Some(EvalVal::Null),
-            JsonValue::Bool(b) => Some(EvalVal::Bool(*b)),
-            JsonValue::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    Some(EvalVal::Int(i as i128))
-                } else {
-                    n.as_u64().map(|u| EvalVal::Int(u as i128))
+fn decode_eval_val(ty: &DynWireType, r: &mut Reader<'_>) -> Option<EvalVal> {
+    match ty {
+        DynWireType::Unit => Some(EvalVal::Null),
+        DynWireType::Bool => bool::decode(r).map(EvalVal::Bool),
+        DynWireType::U8 => u8::decode(r).map(|v| EvalVal::Int(i128::from(v))),
+        DynWireType::U16 => u16::decode(r).map(|v| EvalVal::Int(i128::from(v))),
+        DynWireType::U32 => u32::decode(r).map(|v| EvalVal::Int(i128::from(v))),
+        DynWireType::U64 => u64::decode(r).map(|v| EvalVal::Int(i128::from(v))),
+        DynWireType::U128 => u128::decode(r)
+            .and_then(|v| i128::try_from(v).ok())
+            .map(EvalVal::Int),
+        DynWireType::I8 => i8::decode(r).map(|v| EvalVal::Int(i128::from(v))),
+        DynWireType::I16 => i16::decode(r).map(|v| EvalVal::Int(i128::from(v))),
+        DynWireType::I32 => i32::decode(r).map(|v| EvalVal::Int(i128::from(v))),
+        DynWireType::I64 => i64::decode(r).map(|v| EvalVal::Int(i128::from(v))),
+        DynWireType::I128 => i128::decode(r).map(EvalVal::Int),
+        DynWireType::String => String::decode(r).map(EvalVal::Str),
+        DynWireType::Option(inner) => match r.u8()? {
+            0 => Some(EvalVal::Null),
+            1 => decode_eval_val(inner, r),
+            _ => None,
+        },
+        DynWireType::Vec(inner) => {
+            let len = usize::try_from(r.u64()?).ok()?;
+            if matches!(**inner, DynWireType::Unit) {
+                if len > 1_000_000 {
+                    return None;
                 }
+                return Some(EvalVal::List(vec![EvalVal::Null; len]));
             }
-            JsonValue::String(s) => Some(EvalVal::Str(s.clone())),
-            JsonValue::Object(map) => {
-                let mut out = BTreeMap::new();
-                for (k, val) in map {
-                    out.insert(k.clone(), Self::from_json(val)?);
-                }
-                Some(EvalVal::Row(out))
+            if len > r.remaining() {
+                return None;
             }
-            JsonValue::Array(_) => None,
+            let mut items = Vec::with_capacity(len);
+            for _ in 0..len {
+                items.push(decode_eval_val(inner, r)?);
+            }
+            Some(EvalVal::List(items))
         }
     }
+}
 
-    fn to_json(&self, target_ty: &str) -> Result<JsonValue, String> {
-        match (self, target_ty.trim()) {
-            (EvalVal::Null, _) => Ok(JsonValue::Null),
-            (EvalVal::Bool(b), _) => Ok(JsonValue::Bool(*b)),
-            (EvalVal::Str(s), _) => Ok(JsonValue::String(s.clone())),
-            (EvalVal::Int(n), "u128" | "i128") => Ok(JsonValue::String(n.to_string())),
-            (EvalVal::Int(n), _) => {
-                if *n >= 0 && *n <= u64::MAX as i128 {
-                    Ok(JsonValue::from(*n as u64))
-                } else if *n >= i64::MIN as i128 && *n <= i64::MAX as i128 {
-                    Ok(JsonValue::from(*n as i64))
-                } else {
-                    Err(format!("integer {n} out of range for `{target_ty}`"))
-                }
-            }
-            (EvalVal::Row(_), _) => Err("cannot encode row object as scalar field".into()),
+fn encode_eval_val(ty: &DynWireType, val: &EvalVal, out: &mut Vec<u8>) -> Result<(), ()> {
+    match (ty, val) {
+        (DynWireType::Unit, EvalVal::Null) => Ok(()),
+        (DynWireType::Bool, EvalVal::Bool(b)) => {
+            b.encode(out);
+            Ok(())
         }
+        (DynWireType::U8, EvalVal::Int(n)) => {
+            u8::try_from(*n).map_err(|_| ())?.encode(out);
+            Ok(())
+        }
+        (DynWireType::U16, EvalVal::Int(n)) => {
+            u16::try_from(*n).map_err(|_| ())?.encode(out);
+            Ok(())
+        }
+        (DynWireType::U32, EvalVal::Int(n)) => {
+            u32::try_from(*n).map_err(|_| ())?.encode(out);
+            Ok(())
+        }
+        (DynWireType::U64, EvalVal::Int(n)) => {
+            put_u64(out, u64::try_from(*n).map_err(|_| ())?);
+            Ok(())
+        }
+        (DynWireType::U128, EvalVal::Int(n)) => {
+            u128::try_from(*n).map_err(|_| ())?.encode(out);
+            Ok(())
+        }
+        (DynWireType::I8, EvalVal::Int(n)) => {
+            i8::try_from(*n).map_err(|_| ())?.encode(out);
+            Ok(())
+        }
+        (DynWireType::I16, EvalVal::Int(n)) => {
+            i16::try_from(*n).map_err(|_| ())?.encode(out);
+            Ok(())
+        }
+        (DynWireType::I32, EvalVal::Int(n)) => {
+            i32::try_from(*n).map_err(|_| ())?.encode(out);
+            Ok(())
+        }
+        (DynWireType::I64, EvalVal::Int(n)) => {
+            i64::try_from(*n).map_err(|_| ())?.encode(out);
+            Ok(())
+        }
+        (DynWireType::I128, EvalVal::Int(n)) => {
+            n.encode(out);
+            Ok(())
+        }
+        (DynWireType::String, EvalVal::Str(s)) => {
+            s.encode(out);
+            Ok(())
+        }
+        (DynWireType::Option(_), EvalVal::Null) => {
+            out.push(0);
+            Ok(())
+        }
+        (DynWireType::Option(inner), v) => {
+            out.push(1);
+            encode_eval_val(inner, v, out)
+        }
+        (DynWireType::Vec(inner), EvalVal::List(items)) => {
+            put_u64(out, items.len() as u64);
+            for item in items {
+                encode_eval_val(inner, item, out)?;
+            }
+            Ok(())
+        }
+        _ => Err(()),
     }
 }
 
@@ -963,17 +1032,50 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, EvalVal>) -> Result<EvalVal, ()
 // Compiled declarative rules + tiered checker (declarative -> optional Wasm)
 // ---------------------------------------------------------------------------
 
+struct CompiledTableSpec {
+    tag: u8,
+    key_ty: DynWireType,
+    fields: Vec<(String, DynWireType)>,
+    field_tys: Vec<DynWireType>,
+}
+
+impl CompiledTableSpec {
+    fn from_schema(t: &TableSchema) -> Result<Self, String> {
+        let key_ty = DynWireType::parse(&t.key)?;
+        let mut fields = Vec::with_capacity(t.fields.len());
+        let mut field_tys = Vec::with_capacity(t.fields.len());
+        for f in &t.fields {
+            let fty = DynWireType::parse(&f.ty)?;
+            fields.push((f.name.clone(), fty.clone()));
+            field_tys.push(fty);
+        }
+        Ok(CompiledTableSpec {
+            tag: t.tag,
+            key_ty,
+            fields,
+            field_tys,
+        })
+    }
+}
+
+struct CompiledIndexQuery {
+    field_pos: usize,
+    field_ty: DynWireType,
+    expr: Expr,
+    is_indexed: bool,
+}
+
 enum CompiledLoad {
     Get {
         var: String,
-        table: TableSchema,
+        table: CompiledTableSpec,
         key: Expr,
         or_reject: Option<CompiledReply>,
     },
     Count {
         var: String,
-        table: TableSchema,
-        index_field: Option<(String, String, Expr)>,
+        table: CompiledTableSpec,
+        index_query: Option<CompiledIndexQuery>,
         filter: Option<Expr>,
     },
 }
@@ -984,23 +1086,25 @@ struct CompiledRequire {
 }
 
 struct CompiledPut {
-    table: TableSchema,
+    table_tag: u8,
+    key_ty: DynWireType,
     key: Expr,
-    fields: Vec<(String, String, Expr)>,
+    fields: Vec<(DynWireType, Expr)>,
 }
 
 struct CompiledDelete {
-    table: TableSchema,
+    table_tag: u8,
+    key_ty: DynWireType,
     key: Expr,
 }
 
 struct CompiledReply {
     tag: u8,
-    fields: Vec<(String, String, Expr)>,
+    fields: Vec<(DynWireType, Expr)>,
 }
 
 struct CompiledCommandRule {
-    cmd: VariantSchema,
+    cmd_fields: Vec<(String, DynWireType)>,
     loads: Vec<CompiledLoad>,
     requires: Vec<CompiledRequire>,
     puts: Vec<CompiledPut>,
@@ -1039,7 +1143,7 @@ fn compile_reply(
                 f.name
             )
         })?;
-        compiled_fields.push((f.name.clone(), f.ty.clone(), parse_expr(expr_str)?));
+        compiled_fields.push((DynWireType::parse(&f.ty)?, parse_expr(expr_str)?));
     }
     for k in fields.keys() {
         if !variant.fields.iter().any(|f| f.name == *k) {
@@ -1054,22 +1158,23 @@ fn compile_reply(
 
 /// Validates and compiles all declarative `[commands.rule]` blocks in `schema`.
 pub(crate) fn compile_rules(schema: &DynamicSchema) -> Result<CompiledRuleSet, String> {
-    let invalid_reply_tag = schema
-        .replies
-        .iter()
-        .find(|r| r.name.eq_ignore_ascii_case("Invalid") && r.fields.is_empty())
-        .map(|r| r.tag)
-        .unwrap_or(11);
+    let invalid_reply_tag = resolve_fallback_error_tag(schema)?;
 
     let mut by_tag = BTreeMap::new();
     for cmd in &schema.commands {
         let Some(rule) = &cmd.rule else { continue };
 
+        let mut cmd_fields = Vec::with_capacity(cmd.fields.len());
+        for f in &cmd.fields {
+            cmd_fields.push((f.name.clone(), DynWireType::parse(&f.ty)?));
+        }
+
         let mut loads = Vec::with_capacity(rule.load.len());
         for (var, spec) in &rule.load {
             match (&spec.get, &spec.count) {
                 (Some(table_name), None) => {
-                    let table = find_table(schema, table_name)?.clone();
+                    let table_schema = find_table(schema, table_name)?;
+                    let table = CompiledTableSpec::from_schema(table_schema)?;
                     let key_str = spec.key.as_deref().ok_or_else(|| {
                         format!(
                             "command `{}` load `{var}` with `get` requires `key`",
@@ -1089,20 +1194,31 @@ pub(crate) fn compile_rules(schema: &DynamicSchema) -> Result<CompiledRuleSet, S
                     });
                 }
                 (None, Some(table_name)) => {
-                    let table = find_table(schema, table_name)?.clone();
-                    let index_field = match (&spec.index, &spec.value) {
+                    let table_schema = find_table(schema, table_name)?;
+                    let table = CompiledTableSpec::from_schema(table_schema)?;
+                    let index_query = match (&spec.index, &spec.value) {
                         (Some(idx_name), Some(val_str)) => {
-                            let f = table
+                            let field_pos = table_schema
                                 .fields
                                 .iter()
-                                .find(|f| f.name == *idx_name)
+                                .position(|f| f.name == *idx_name)
                                 .ok_or_else(|| {
                                     format!(
                                         "command `{}` load `{var}` references unknown field `{idx_name}` on table `{table_name}`",
                                         cmd.name
                                     )
                                 })?;
-                            Some((idx_name.clone(), f.ty.clone(), parse_expr(val_str)?))
+                            let field_ty = DynWireType::parse(&table_schema.fields[field_pos].ty)?;
+                            let is_indexed = table_schema
+                                .resolved_indexes()
+                                .iter()
+                                .any(|i| i.field == *idx_name);
+                            Some(CompiledIndexQuery {
+                                field_pos,
+                                field_ty,
+                                expr: parse_expr(val_str)?,
+                                is_indexed,
+                            })
                         }
                         (None, None) => None,
                         _ => {
@@ -1119,7 +1235,7 @@ pub(crate) fn compile_rules(schema: &DynamicSchema) -> Result<CompiledRuleSet, S
                     loads.push(CompiledLoad::Count {
                         var: var.clone(),
                         table,
-                        index_field,
+                        index_query,
                         filter,
                     });
                 }
@@ -1142,7 +1258,8 @@ pub(crate) fn compile_rules(schema: &DynamicSchema) -> Result<CompiledRuleSet, S
 
         let mut puts = Vec::with_capacity(rule.put.len());
         for put in &rule.put {
-            let table = find_table(schema, &put.table)?.clone();
+            let table = find_table(schema, &put.table)?;
+            let key_ty = DynWireType::parse(&table.key)?;
             let key = parse_expr(&put.key)?;
             let mut fields = Vec::with_capacity(table.fields.len());
             for f in &table.fields {
@@ -1152,7 +1269,7 @@ pub(crate) fn compile_rules(schema: &DynamicSchema) -> Result<CompiledRuleSet, S
                         cmd.name, table.name, f.name
                     )
                 })?;
-                fields.push((f.name.clone(), f.ty.clone(), parse_expr(expr_str)?));
+                fields.push((DynWireType::parse(&f.ty)?, parse_expr(expr_str)?));
             }
             for k in put.set.keys() {
                 if !table.fields.iter().any(|f| f.name == *k) {
@@ -1162,21 +1279,31 @@ pub(crate) fn compile_rules(schema: &DynamicSchema) -> Result<CompiledRuleSet, S
                     ));
                 }
             }
-            puts.push(CompiledPut { table, key, fields });
+            puts.push(CompiledPut {
+                table_tag: table.tag,
+                key_ty,
+                key,
+                fields,
+            });
         }
 
         let mut deletes = Vec::with_capacity(rule.delete.len());
         for del in &rule.delete {
-            let table = find_table(schema, &del.table)?.clone();
+            let table = find_table(schema, &del.table)?;
+            let key_ty = DynWireType::parse(&table.key)?;
             let key = parse_expr(&del.key)?;
-            deletes.push(CompiledDelete { table, key });
+            deletes.push(CompiledDelete {
+                table_tag: table.tag,
+                key_ty,
+                key,
+            });
         }
 
         let reply = compile_reply(schema, &rule.reply.kind, &rule.reply.fields)?;
         by_tag.insert(
             cmd.tag,
             CompiledCommandRule {
-                cmd: cmd.clone(),
+                cmd_fields,
                 loads,
                 requires,
                 puts,
@@ -1192,14 +1319,17 @@ pub(crate) fn compile_rules(schema: &DynamicSchema) -> Result<CompiledRuleSet, S
     })
 }
 
-fn decode_row_eval(table: &TableSchema, bytes: &[u8]) -> Option<BTreeMap<String, EvalVal>> {
+fn decode_row_eval(
+    fields: &[(String, DynWireType)],
+    bytes: &[u8],
+) -> Option<BTreeMap<String, EvalVal>> {
     let mut r = Reader::new(bytes);
     let mut map = BTreeMap::new();
-    for f in &table.fields {
-        let jv = decode_json_value(&f.ty, &mut r)?;
-        map.insert(f.name.clone(), EvalVal::from_json(&jv)?);
+    for (name, fty) in fields {
+        let ev = decode_eval_val(fty, &mut r)?;
+        map.insert(name.clone(), ev);
     }
-    Some(map)
+    r.is_empty().then_some(map)
 }
 
 fn encode_reply_bytes(
@@ -1207,10 +1337,9 @@ fn encode_reply_bytes(
     env: &BTreeMap<String, EvalVal>,
 ) -> Result<DynamicReply, ()> {
     let mut out = vec![reply.tag];
-    for (_, ty, expr) in &reply.fields {
+    for (fty, expr) in &reply.fields {
         let val = eval_expr(expr, env)?;
-        let jv = val.to_json(ty).map_err(|_| ())?;
-        encode_json_value(ty, &jv, &mut out).map_err(|_| ())?;
+        encode_eval_val(fty, &val, &mut out)?;
     }
     Ok(DynamicReply(out))
 }
@@ -1224,18 +1353,21 @@ impl CompiledRuleSet {
         now_ms: u64,
     ) -> Verdict<DynamicWrite, DynamicReply> {
         let invalid = || Verdict::Reject(DynamicReply(vec![self.invalid_reply_tag]));
+        if cmd_bytes.is_empty() {
+            return invalid();
+        }
 
-        // Decode command fields into `cmd.<field>`.
+        // Decode command fields directly from wire bytes into `cmd.<field>`.
         let mut r = Reader::new(&cmd_bytes[1..]);
         let mut cmd_map = BTreeMap::new();
-        for f in &rule.cmd.fields {
-            let Some(jv) = decode_json_value(&f.ty, &mut r) else {
+        for (name, fty) in &rule.cmd_fields {
+            let Some(ev) = decode_eval_val(fty, &mut r) else {
                 return invalid();
             };
-            let Some(ev) = EvalVal::from_json(&jv) else {
-                return invalid();
-            };
-            cmd_map.insert(f.name.clone(), ev);
+            cmd_map.insert(name.clone(), ev);
+        }
+        if !r.is_empty() {
+            return invalid();
         }
 
         let mut env = BTreeMap::new();
@@ -1254,16 +1386,13 @@ impl CompiledRuleSet {
                     let Ok(kv) = eval_expr(key, &env) else {
                         return invalid();
                     };
-                    let Ok(kj) = kv.to_json(&table.key) else {
-                        return invalid();
-                    };
                     let mut kb = Vec::new();
-                    if encode_json_value(&table.key, &kj, &mut kb).is_err() {
+                    if encode_eval_val(&table.key_ty, &kv, &mut kb).is_err() {
                         return invalid();
                     }
                     match state.get(table.tag, &kb) {
                         Some(vbytes) => {
-                            let Some(row_map) = decode_row_eval(table, vbytes) else {
+                            let Some(row_map) = decode_row_eval(&table.fields, vbytes) else {
                                 return invalid();
                             };
                             env.insert(var.clone(), EvalVal::Row(row_map));
@@ -1282,38 +1411,103 @@ impl CompiledRuleSet {
                 CompiledLoad::Count {
                     var,
                     table,
-                    index_field,
+                    index_query,
                     filter,
                 } => {
-                    let expected = match index_field {
-                        Some((fname, _, expr)) => {
-                            let Ok(v) = eval_expr(expr, &env) else {
+                    let count: i128 = match index_query {
+                        Some(iq) => {
+                            let Ok(want_val) = eval_expr(&iq.expr, &env) else {
                                 return invalid();
                             };
-                            Some((fname.as_str(), v))
-                        }
-                        None => None,
-                    };
-                    let mut count: i128 = 0;
-                    for (_, vbytes) in state.iter_table(table.tag) {
-                        let Some(row_map) = decode_row_eval(table, vbytes) else {
-                            continue;
-                        };
-                        if let Some((fname, ref want)) = expected
-                            && row_map.get(fname) != Some(want)
-                        {
-                            continue;
-                        }
-                        if let Some(fexpr) = filter {
-                            let mut row_env = env.clone();
-                            row_env.insert("row".into(), EvalVal::Row(row_map));
-                            match eval_expr(fexpr, &row_env) {
-                                Ok(EvalVal::Bool(true)) => {}
-                                _ => continue,
+                            let mut target_bytes = Vec::new();
+                            if encode_eval_val(&iq.field_ty, &want_val, &mut target_bytes).is_err()
+                            {
+                                return invalid();
+                            }
+                            if iq.is_indexed {
+                                if let Some(fexpr) = filter {
+                                    let mut c = 0i128;
+                                    let saved_row = env.remove("row");
+                                    for (_, vbytes) in
+                                        state.iter_indexed(table.tag, iq.field_pos, &target_bytes)
+                                    {
+                                        let Some(row_map) = decode_row_eval(&table.fields, vbytes)
+                                        else {
+                                            continue;
+                                        };
+                                        env.insert("row".into(), EvalVal::Row(row_map));
+                                        if matches!(eval_expr(fexpr, &env), Ok(EvalVal::Bool(true)))
+                                        {
+                                            c += 1;
+                                        }
+                                    }
+                                    env.remove("row");
+                                    if let Some(prev) = saved_row {
+                                        env.insert("row".into(), prev);
+                                    }
+                                    c
+                                } else {
+                                    state.count_indexed(table.tag, iq.field_pos, &target_bytes)
+                                        as i128
+                                }
+                            } else {
+                                let mut c = 0i128;
+                                let saved_row = env.remove("row");
+                                for (_, vbytes) in state.iter_table(table.tag) {
+                                    if !row_field_matches_typed(
+                                        vbytes,
+                                        &table.field_tys,
+                                        iq.field_pos,
+                                        &target_bytes,
+                                    ) {
+                                        continue;
+                                    }
+                                    if let Some(fexpr) = filter {
+                                        let Some(row_map) = decode_row_eval(&table.fields, vbytes)
+                                        else {
+                                            continue;
+                                        };
+                                        env.insert("row".into(), EvalVal::Row(row_map));
+                                        if !matches!(
+                                            eval_expr(fexpr, &env),
+                                            Ok(EvalVal::Bool(true))
+                                        ) {
+                                            continue;
+                                        }
+                                    }
+                                    c += 1;
+                                }
+                                env.remove("row");
+                                if let Some(prev) = saved_row {
+                                    env.insert("row".into(), prev);
+                                }
+                                c
                             }
                         }
-                        count += 1;
-                    }
+                        None => {
+                            if let Some(fexpr) = filter {
+                                let mut c = 0i128;
+                                let saved_row = env.remove("row");
+                                for (_, vbytes) in state.iter_table(table.tag) {
+                                    let Some(row_map) = decode_row_eval(&table.fields, vbytes)
+                                    else {
+                                        continue;
+                                    };
+                                    env.insert("row".into(), EvalVal::Row(row_map));
+                                    if matches!(eval_expr(fexpr, &env), Ok(EvalVal::Bool(true))) {
+                                        c += 1;
+                                    }
+                                }
+                                env.remove("row");
+                                if let Some(prev) = saved_row {
+                                    env.insert("row".into(), prev);
+                                }
+                                c
+                            } else {
+                                state.iter_table(table.tag).count() as i128
+                            }
+                        }
+                    };
                     env.insert(var.clone(), EvalVal::Int(count));
                 }
             }
@@ -1339,27 +1533,21 @@ impl CompiledRuleSet {
             let Ok(kv) = eval_expr(&put.key, &env) else {
                 return invalid();
             };
-            let Ok(kj) = kv.to_json(&put.table.key) else {
-                return invalid();
-            };
             let mut kb = Vec::new();
-            if encode_json_value(&put.table.key, &kj, &mut kb).is_err() {
+            if encode_eval_val(&put.key_ty, &kv, &mut kb).is_err() {
                 return invalid();
             }
             let mut vb = Vec::new();
-            for (_, ty, expr) in &put.fields {
+            for (fty, expr) in &put.fields {
                 let Ok(v) = eval_expr(expr, &env) else {
                     return invalid();
                 };
-                let Ok(jv) = v.to_json(ty) else {
-                    return invalid();
-                };
-                if encode_json_value(ty, &jv, &mut vb).is_err() {
+                if encode_eval_val(fty, &v, &mut vb).is_err() {
                     return invalid();
                 }
             }
             writes.push(DynamicWrite::Put {
-                table: put.table.tag,
+                table: put.table_tag,
                 key: kb,
                 val: vb,
             });
@@ -1368,15 +1556,12 @@ impl CompiledRuleSet {
             let Ok(kv) = eval_expr(&del.key, &env) else {
                 return invalid();
             };
-            let Ok(kj) = kv.to_json(&del.table.key) else {
-                return invalid();
-            };
             let mut kb = Vec::new();
-            if encode_json_value(&del.table.key, &kj, &mut kb).is_err() {
+            if encode_eval_val(&del.key_ty, &kv, &mut kb).is_err() {
                 return invalid();
             }
             writes.push(DynamicWrite::Delete {
-                table: del.table.tag,
+                table: del.table_tag,
                 key: kb,
             });
         }

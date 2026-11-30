@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dimedb::wire::{Reader, put_u32};
 
@@ -103,7 +103,15 @@ impl TcpTransport {
         let auth_token = cfg.auth_token.map(|s| Arc::<[u8]>::from(s.into_bytes()));
         let stop = Arc::new(AtomicBool::new(false));
         let active_conns = Arc::new(AtomicUsize::new(0));
+        let active_handshakes = Arc::new(AtomicUsize::new(0));
         let max_conns = cfg.max_inbound_connections.max(1);
+        // Cap concurrent unauthenticated handshakes so Slowloris connections can
+        // never exhaust slots needed by authenticated Raft peers.
+        let max_handshakes = if auth_token.is_some() {
+            (max_conns / 2).max(1)
+        } else {
+            max_conns
+        };
         let io_timeout = cfg.io_timeout;
 
         let listener_thread = {
@@ -129,22 +137,36 @@ impl TcpTransport {
                             drop(stream);
                             continue;
                         }
+                        let prev_hs = active_handshakes.fetch_add(1, Ordering::AcqRel);
+                        if prev_hs >= max_handshakes {
+                            active_handshakes.fetch_sub(1, Ordering::AcqRel);
+                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                            drop(stream);
+                            continue;
+                        }
                         let active_conns = active_conns.clone();
+                        let active_handshakes = active_handshakes.clone();
                         let auth_token = auth_token.clone();
                         let on_message = on_message.clone();
                         let stop = stop.clone();
-                        let _ = thread::Builder::new()
+                        if thread::Builder::new()
                             .name("dimedb-raft-in".into())
                             .spawn(move || {
+                                let mut hs_guard = Some(SlotGuard(active_handshakes));
+                                let _conn_guard = SlotGuard(active_conns);
                                 let _ = serve_inbound(
                                     &mut stream,
                                     auth_token.as_deref(),
                                     io_timeout,
                                     &stop,
+                                    &mut hs_guard,
                                     &*on_message,
                                 );
-                                active_conns.fetch_sub(1, Ordering::AcqRel);
-                            });
+                            })
+                            .is_err()
+                        {
+                            // Guards dropped locally if thread spawn fails.
+                        }
                     }
                 })?
         };
@@ -244,16 +266,37 @@ fn write_frame(stream: &mut TcpStream, msg: &Message) -> io::Result<()> {
     stream.flush()
 }
 
+struct SlotGuard(Arc<AtomicUsize>);
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn read_exact_interruptible(
     r: &mut TcpStream,
     buf: &mut [u8],
     stop: &AtomicBool,
     allow_eof_at_start: bool,
+    progress_timeout: Option<Duration>,
 ) -> io::Result<bool> {
     let mut filled = 0;
+    let mut last_progress = Instant::now();
     while filled < buf.len() {
         if stop.load(Ordering::Acquire) {
             return Ok(false);
+        }
+        // Enforce progress timeout whenever explicitly armed (e.g. auth handshake
+        // or frame body) OR once a frame header has partially arrived.
+        let armed = progress_timeout.filter(|_| !allow_eof_at_start || filled > 0);
+        if let Some(limit) = armed
+            && last_progress.elapsed() >= limit
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "consensus read timed out",
+            ));
         }
         match r.read(&mut buf[filled..]) {
             Ok(0) => {
@@ -265,7 +308,10 @@ fn read_exact_interruptible(
                     "unexpected EOF mid-raft-frame",
                 ));
             }
-            Ok(n) => filled += n,
+            Ok(n) => {
+                filled += n;
+                last_progress = Instant::now();
+            }
             Err(e)
                 if e.kind() == io::ErrorKind::WouldBlock
                     || e.kind() == io::ErrorKind::TimedOut
@@ -284,15 +330,18 @@ fn serve_inbound(
     expected_token: Option<&[u8]>,
     io_timeout: Duration,
     stop: &AtomicBool,
+    handshake_guard: &mut Option<SlotGuard>,
     on_message: &(dyn Fn(Message) + Send + Sync),
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
-    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let poll_quantum = io_timeout.min(Duration::from_millis(200)).max(Duration::from_millis(10));
+    stream.set_read_timeout(Some(poll_quantum))?;
     stream.set_write_timeout(Some(io_timeout))?;
 
     if let Some(expected) = expected_token {
+        let hs_deadline = Instant::now() + io_timeout;
         let mut hdr = [0u8; 6];
-        if !read_exact_interruptible(stream, &mut hdr, stop, true)? {
+        if !read_exact_interruptible(stream, &mut hdr, stop, false, Some(io_timeout))? {
             return Ok(());
         }
         if hdr[0..4] != AUTH_MAGIC {
@@ -308,8 +357,15 @@ fn serve_inbound(
                 "invalid consensus auth token length",
             ));
         }
+        let rem = hs_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "consensus auth handshake timed out",
+            ));
+        }
         let mut tok = vec![0u8; len];
-        if !read_exact_interruptible(stream, &mut tok, stop, false)? {
+        if !read_exact_interruptible(stream, &mut tok, stop, false, Some(rem))? {
             return Ok(());
         }
         if !ct_eq(&tok, expected) {
@@ -319,15 +375,19 @@ fn serve_inbound(
             ));
         }
     }
-
     let mut head = [0u8; 12];
+    let mut first_frame = true;
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        if !read_exact_interruptible(stream, &mut head, stop, true)? {
+        // Require the first frame to arrive within `io_timeout` too so idle 0-byte
+        // sockets on loopback cannot hold connection slots indefinitely.
+        if !read_exact_interruptible(stream, &mut head, stop, !first_frame, Some(io_timeout))? {
             return Ok(());
         }
+        first_frame = false;
+        *handshake_guard = None;
         let mut hr = Reader::new(&head);
         let magic = hr.u32().unwrap();
         let len = hr.u32().unwrap() as usize;
@@ -339,7 +399,7 @@ fn serve_inbound(
             ));
         }
         let mut body = vec![0u8; len];
-        if !read_exact_interruptible(stream, &mut body, stop, false)? {
+        if !read_exact_interruptible(stream, &mut body, stop, false, Some(io_timeout))? {
             return Ok(());
         }
         if crc32c::crc32c(&body) != crc {
