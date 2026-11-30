@@ -17,7 +17,11 @@ use dimedb::table::{Chunk, Tables};
 use dimedb::wire::{
     Decode, Encode, Reader, layout_hash_bytes, layout_hash_init, layout_hash_u64, put_u32, put_u64,
 };
-use dimedb::{Engine, Lookup, LookupError, Options, Outcome, Program, Stopped, Verdict};
+use dimedb::engine::Stats;
+use dimedb::{
+    Completion, Copied, Engine, Lookup, LookupError, Options, Outcome, Program, Sink, Stopped,
+    Verdict,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue, json};
 
@@ -273,6 +277,21 @@ fn resolve_tag_group(
 impl DynamicSchema {
     pub fn from_toml(src: &str) -> Result<Self, String> {
         let (schema, _, _) = Self::from_toml_with_lock(src, None)?;
+        Ok(schema)
+    }
+
+    /// Reads a `dimedb.toml` file from disk, automatically loading a sibling
+    /// `dimedb.lock` file if one exists.
+    pub fn from_file(schema_path: &Path) -> Result<Self, String> {
+        let src = std::fs::read_to_string(schema_path)
+            .map_err(|e| format!("failed to read `{}`: {e}", schema_path.display()))?;
+        let lock_path = TagLock::path_for(schema_path);
+        let lock_src = match std::fs::read_to_string(&lock_path) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("failed to read `{}`: {e}", lock_path.display())),
+        };
+        let (schema, _, _) = Self::from_toml_with_lock(&src, lock_src.as_deref())?;
         Ok(schema)
     }
 
@@ -1889,6 +1908,19 @@ impl DynamicEngine {
         ))
     }
 
+    /// Synchronous version of [`DynamicEngine::lookup_json_async`].
+    pub fn lookup_json(&self, request_id: u128) -> Result<JsonValue, String> {
+        let found = self
+            .engine
+            .lookup(request_id)
+            .map_err(|e: LookupError| e.to_string())?;
+        Ok(lookup_to_json(
+            &self.schema,
+            self.codec.fallback_error_tag,
+            found,
+        ))
+    }
+
     /// Looks up what became of `request_id` (applied / not_applied / forgotten).
     pub async fn lookup_json_async(&self, request_id: u128) -> Result<JsonValue, String> {
         let found = self
@@ -1901,6 +1933,60 @@ impl DynamicEngine {
             self.codec.fallback_error_tag,
             found,
         ))
+    }
+
+    /// Creates a consistent backup copy of the running database in `to` (which
+    /// must not already exist).
+    pub fn backup(&self, to: &Path) -> Result<Copied, String> {
+        let _g = enter_dynamic_codec(self.codec.clone());
+        self.engine.backup(to).map_err(|e| e.to_string())
+    }
+
+    /// The last sequence number committed and visible to readers.
+    pub fn published_seq(&self) -> u64 {
+        self.engine.published_seq()
+    }
+
+    /// Current engine counters (`batches`, `changes`, etc.).
+    pub fn stats(&self) -> Stats {
+        self.engine.stats()
+    }
+
+    /// True if the engine has stopped after a disk error or shutdown.
+    pub fn is_stopped(&self) -> bool {
+        self.engine.is_stopped()
+    }
+
+    /// Creates a `(Sink, Receiver)` completion channel pair for non-blocking
+    /// [`DynamicEngine::submit_json`] calls.
+    pub fn completions() -> (
+        Arc<dyn Sink<DynamicReply>>,
+        std::sync::mpsc::Receiver<Completion<DynamicReply>>,
+    ) {
+        dimedb::completions::<DynamicReply>()
+    }
+
+    /// Non-blocking submission of a named command. The outcome is delivered to
+    /// `sink` under `tag` once durable.
+    pub fn submit_json(
+        &self,
+        command_name: &str,
+        request_id: u128,
+        args: &JsonValue,
+        tag: u64,
+        sink: &Arc<dyn Sink<DynamicReply>>,
+    ) -> Result<(), String> {
+        let _g = enter_dynamic_codec(self.codec.clone());
+        let cmd_bytes = encode_command(&self.schema, command_name, args)?;
+        self.engine
+            .submit(request_id, DynamicCommand(cmd_bytes), tag, sink.clone())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Converts a raw [`Outcome<DynamicReply>`] from a completion sink into the
+    /// standard JSON `{ "outcome": ..., "reply": ... }` envelope.
+    pub fn outcome_to_json(&self, outcome: Outcome<DynamicReply>) -> JsonValue {
+        outcome_to_json(&self.schema, self.codec.fallback_error_tag, outcome)
     }
 
     /// Reads one row by JSON key from `table_name` in the published state.

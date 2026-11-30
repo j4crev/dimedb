@@ -1,0 +1,20 @@
+[package]
+name = "dimedb-node"
+version = "0.5.0"
+edition = "2024"
+description = "In-process Node.js and Bun native binding for dimeDB"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+dimedb = { path = "../.." }
+dimedb-wasm = { path = "../../wasm" }
+napi = { version = "2", default-features = false, features = ["napi8", "async", "tokio_rt", "serde-json"] }
+napi-derive = "2"
+serde_json = "1"
+
+[build-dependencies]
+napi-build = "2"

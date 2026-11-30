@@ -1,3 +1,15 @@
 /target
 /data
 /wasm/guest-rules/target
+/bindings/node/target
+/bindings/node/node_modules
+/bindings/node/*.node
+/bindings/python/target
+/bindings/python/.venv
+/bindings/python/uv.lock
+/bindings/python/**/__pycache__
+/bindings/python/*.egg-info
+/bindings/python/python/dimedb/*.so
+/bindings/python/python/dimedb/*.pyd
+/bindings/python/python/dimedb/*.dylib
+/bindings/go/libdimedb.*
