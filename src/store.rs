@@ -353,6 +353,16 @@ struct Placed<R> {
     recorded: Recorded<R>,
 }
 
+/// Non-blocking in-memory probe result for [`Ids::lookup_memory`].
+pub(crate) enum MemoryLookup<'a, R> {
+    /// Found in hot RAM or a cold bucket's in-memory overlay.
+    Found(&'a Recorded<R>),
+    /// Definitely absent from all tracked buckets (or rejected by cold Bloom filters).
+    Absent,
+    /// Cold bucket Bloom filter matched; if present, the record is durable on disk.
+    ColdHit,
+}
+
 impl<R> Ids<R> {
     /// Tables in the only group, without a window.
     const TABLES: usize = 4096;
@@ -455,6 +465,31 @@ impl<R> Ids<R> {
     /// True if an ID is older than the horizon, and so not kept.
     fn past(&self, id: u128) -> bool {
         self.slice.is_some() && key_time(id) < self.horizon
+    }
+
+    /// Probes only in-memory tables and Bloom filters without performing disk I/O.
+    pub(crate) fn lookup_memory(&self, id: u128) -> MemoryLookup<'_, R> {
+        let (group, table) = self.place(id);
+        match self.groups.get(&group) {
+            None => MemoryLookup::Absent,
+            Some(Group::Hot { tables, .. }) => match tables[table].get(&id) {
+                Some(rec) => MemoryLookup::Found(rec),
+                None => MemoryLookup::Absent,
+            },
+            Some(Group::Cold {
+                filters, overlay, ..
+            }) => {
+                if !overlay.is_empty()
+                    && let Some(rec) = overlay.get(&id)
+                {
+                    return MemoryLookup::Found(rec);
+                }
+                if self.loader.is_none() || !filters.iter().any(|f| f.might_contain(id)) {
+                    return MemoryLookup::Absent;
+                }
+                MemoryLookup::ColdHit
+            }
+        }
     }
 
     /// Looks up `id` in hot RAM first; for older buckets guarded by a Bloom

@@ -16,7 +16,7 @@
 //! `transfers_s`, the transfers confirmed per second. `mixed-transfer` also
 //! reports `ops_s`, and its latencies cover reads and transfers alike.
 //! `contention` is the share of `spread-transfer` transfers, in percent, that go
-//! from account 0 to 1 instead (0).
+//! from a random account to one hot account (0) instead (0).
 //!
 //! `rate` 0 is a closed loop: each connection sends its next request when the
 //! last is answered. Otherwise requests are due at fixed times, and latency is
@@ -342,7 +342,7 @@ struct Plan {
     address: SocketAddr,
     accounts: u64,
     scenario: Scenario,
-    /// Percent of spread transfers that go from account 0 to 1.
+    /// Percent of spread transfers that go from a random account to hot account 0.
     contention: u64,
     connections: usize,
     /// Nanoseconds between requests of one thread, or 0 for a closed loop.
@@ -375,13 +375,15 @@ fn generate(plan: Plan, mut connections: Vec<Connection>, mut poll: Poll) -> Out
             plan.scenario == Scenario::SpreadTransfer && rng.next() % 100 < plan.contention;
         let account = match plan.scenario {
             Scenario::Hot | Scenario::FeeHot | Scenario::HotTransfer => 0,
-            _ if contended => 0,
+            _ if contended => 1 + rng.next() % (plan.accounts - 1),
             _ => rng.next() % plan.accounts,
         };
         c.account = account;
         if c.transfer {
-            c.to = if plan.scenario == Scenario::HotTransfer || contended {
+            c.to = if plan.scenario == Scenario::HotTransfer {
                 1
+            } else if contended {
+                0
             } else {
                 let other = rng.next() % (plan.accounts - 1);
                 other + u64::from(other >= account)

@@ -14,8 +14,8 @@
 # SYSTEMS picks what runs ("dimedb tigerbeetle"; also "postgres",
 # "postgres-batch" and "redis"), LOADS what is measured
 # ("scenario:connections:rate[:contention] ..."), OUT where raw results go.
-# Contention is the share of spread-transfer transfers, in percent, between the
-# same two accounts.
+# Contention is the share of spread-transfer transfers, in percent, from a
+# random account to one hot account (0).
 # PG_CONNECTIONS, PG_BATCHERS, REDIS_CONNECTIONS, TB_CLIENTS and TB_WRITERS tune
 # the rivals. The first TB_WRITERS of the TB_CLIENTS TigerBeetle clients write,
 # in turn, and the others read; if all write, all read too. The defaults come

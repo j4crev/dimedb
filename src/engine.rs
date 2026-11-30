@@ -320,6 +320,9 @@ struct Front<P: Program> {
     /// New logs asked for, for backups, and those started.
     new_logs_asked: u64,
     new_logs_done: u64,
+    /// Retired published snapshots handed back by the flusher so the
+    /// allocating caller thread drops them into its thread-local slab pool.
+    retired: Vec<Arc<core::Snapshot<P>>>,
 }
 
 struct Shared<P: Program> {
@@ -375,7 +378,9 @@ struct Shared<P: Program> {
 
 struct LookupJob<P: Program> {
     request_id: u128,
-    outcome: Outcome<P::Reply>,
+    /// `Some(outcome)` for expired-key search after writer confirmation;
+    /// `None` for off-lock cold Bloom filter disk search.
+    outcome: Option<Outcome<P::Reply>>,
     searcher: Searcher<P::Reply>,
 }
 
@@ -516,6 +521,7 @@ impl<P: Program> Engine<P> {
                 close: false,
                 new_logs_asked: 0,
                 new_logs_done: 0,
+                retired: Vec::new(),
             }),
             work: Condvar::new(),
             room: Condvar::new(),
@@ -700,6 +706,11 @@ impl<P: Program> Engine<P> {
                 }
             }
         }
+        let retired = if !front.retired.is_empty() {
+            std::mem::take(&mut front.retired)
+        } else {
+            Vec::new()
+        };
         let wake_flusher = front.idle && front.writer.has_batch();
         if wake_flusher {
             // Cleared here, so that others do not wake the flusher as well.
@@ -709,6 +720,7 @@ impl<P: Program> Engine<P> {
         if wake_flusher {
             shared.work.notify_one();
         }
+        drop(retired);
         if !immediate.is_empty() {
             let mut wakes = Wakes(Vec::new());
             for (ticket, outcome) in immediate {
@@ -1043,13 +1055,35 @@ fn lookup<P: Program>(
     request_id: u128,
 ) -> Result<Lookup<P::Reply>, LookupError> {
     let (to, from) = completions();
-    match ask(shared, request_id, to)? {
+    match ask(shared, request_id, to, true)? {
         Ask::Flushed(reply) => return Ok(Lookup::Done(reply)),
         Ask::NotYet => return Ok(Lookup::NotYet),
+        Ask::ColdCheck => return conclude_cold(shared, request_id),
         Ask::Queued => {}
     }
     let (_, outcome) = from.recv().map_err(|_| LookupError::Stopped)?;
     conclude(shared, request_id, outcome)
+}
+
+fn conclude_cold<P: Program>(
+    shared: &Shared<P>,
+    request_id: u128,
+) -> Result<Lookup<P::Reply>, LookupError> {
+    if let Some((_, reply)) = (shared.find)(request_id).map_err(LookupError::Files)? {
+        return Ok(Lookup::Done(reply));
+    }
+    // Bloom false positive or concurrently pruned bucket: re-check without
+    // cold disk search so expiry / NotYet semantics match exactly.
+    let (to, from) = completions();
+    match ask(shared, request_id, to, false)? {
+        Ask::Flushed(reply) => Ok(Lookup::Done(reply)),
+        Ask::NotYet => Ok(Lookup::NotYet),
+        Ask::ColdCheck => unreachable!("allow_cold is false"),
+        Ask::Queued => {
+            let (_, outcome) = from.recv().map_err(|_| LookupError::Stopped)?;
+            conclude(shared, request_id, outcome)
+        }
+    }
 }
 
 async fn lookup_async<P: Program>(
@@ -1057,15 +1091,18 @@ async fn lookup_async<P: Program>(
     request_id: u128,
 ) -> Result<Lookup<P::Reply>, LookupError> {
     let slot = Slot::new();
-    match ask(shared, request_id, slot.clone())? {
+    let job_outcome = match ask(shared, request_id, slot.clone(), true)? {
         Ask::Flushed(reply) => return Ok(Lookup::Done(reply)),
         Ask::NotYet => return Ok(Lookup::NotYet),
-        Ask::Queued => {}
-    }
-    let outcome = Pending(slot).await.map_err(|_| LookupError::Stopped)?;
-    if outcome != Outcome::KeyExpired {
-        return conclude(shared, request_id, outcome);
-    }
+        Ask::ColdCheck => None,
+        Ask::Queued => {
+            let outcome = Pending(slot).await.map_err(|_| LookupError::Stopped)?;
+            if outcome != Outcome::KeyExpired {
+                return conclude(shared, request_id, outcome);
+            }
+            Some(outcome)
+        }
+    };
     // Searching reads files, which an async runtime's threads should not wait
     // for. Dispatch onto a bounded worker pool to prevent unbounded thread
     // creation under concurrent lookups.
@@ -1087,7 +1124,7 @@ async fn lookup_async<P: Program>(
         }
         pool.queue.push_back(LookupJob {
             request_id,
-            outcome,
+            outcome: job_outcome,
             searcher,
         });
         if pool.idle_workers == 0 && pool.workers < pool.max_workers {
@@ -1150,7 +1187,10 @@ fn lookup_worker_loop<P: Program>(shared: Arc<Shared<P>>) {
                 }
             }
         };
-        let answer = conclude(&shared, job.request_id, job.outcome);
+        let answer = match job.outcome {
+            Some(outcome) => conclude(&shared, job.request_id, outcome),
+            None => conclude_cold(&shared, job.request_id),
+        };
         job.searcher.0.put(answer);
     }
 }
@@ -1159,6 +1199,7 @@ enum Ask<R> {
     Queued,
     Flushed(R),
     NotYet,
+    ColdCheck,
 }
 
 /// Asks the writer about a request ID.
@@ -1166,6 +1207,7 @@ fn ask<P: Program>(
     shared: &Shared<P>,
     request_id: u128,
     to: Arc<dyn Sink<P::Reply>>,
+    allow_cold: bool,
 ) -> Result<Ask<P::Reply>, LookupError> {
     if shared.stopped.load(Ordering::Acquire) {
         return Err(LookupError::Stopped);
@@ -1180,16 +1222,20 @@ fn ask<P: Program>(
         let flushed = shared.flushed_seq.load(Ordering::Acquire);
         match front
             .writer
-            .find_with_flushed(ticket, request_id, now, flushed)
+            .find_with_flushed_nonblocking(ticket, request_id, now, flushed, allow_cold)
         {
-            Ok(core::FindResult::Queued) => break,
-            Ok(core::FindResult::Flushed(mut unused, reply)) => {
+            Ok(core::FindNonblocking::Result(core::FindResult::Queued)) => break,
+            Ok(core::FindNonblocking::Result(core::FindResult::Flushed(mut unused, reply))) => {
                 unused.to = None;
                 return Ok(Ask::Flushed(reply));
             }
-            Ok(core::FindResult::NotYet(mut unused)) => {
+            Ok(core::FindNonblocking::Result(core::FindResult::NotYet(mut unused))) => {
                 unused.to = None;
                 return Ok(Ask::NotYet);
+            }
+            Ok(core::FindNonblocking::ColdCheck(mut unused)) => {
+                unused.to = None;
+                return Ok(Ask::ColdCheck);
             }
             Err(back) => {
                 ticket = back;
@@ -1511,6 +1557,7 @@ fn flush_loop<P: Program, D: Dir>(
 ) {
     let mut reported = false;
     let mut wakes = Wakes(Vec::new());
+    let mut pending_retired: Option<Arc<core::Snapshot<P>>> = None;
     loop {
         let (batch, new_log) = {
             let mut front = match shared.front.lock() {
@@ -1524,6 +1571,14 @@ fn flush_loop<P: Program, D: Dir>(
                     return;
                 }
             };
+            let mut overflow_drop = None;
+            if let Some(old) = pending_retired.take() {
+                if front.retired.len() < 4 {
+                    front.retired.push(old);
+                } else {
+                    overflow_drop = Some(old);
+                }
+            }
             front.writer.set_stored_ms(store.stored_ms());
             front
                 .writer
@@ -1535,13 +1590,23 @@ fn flush_loop<P: Program, D: Dir>(
             match (batch, new_log) {
                 (None, None) if front.shutdown => {
                     let (close, next) = (front.close, front.writer.last_seq() + 1);
+                    let retired = std::mem::take(&mut front.retired);
                     drop(front);
+                    drop(overflow_drop);
+                    drop(retired);
                     if close && !store.is_poisoned() {
                         start_empty_log(&mut store, &shared, next);
                     }
                     return;
                 }
                 (None, None) => {
+                    if !front.retired.is_empty() || overflow_drop.is_some() {
+                        let retired = std::mem::take(&mut front.retired);
+                        drop(front);
+                        drop(overflow_drop);
+                        drop(retired);
+                        continue;
+                    }
                     front.idle = true;
                     // If it is poisoned, the next lap finds out.
                     if let Ok(mut front) = shared.work.wait(front) {
@@ -1549,11 +1614,15 @@ fn flush_loop<P: Program, D: Dir>(
                     }
                     continue;
                 }
-                found => found,
+                found => {
+                    drop(front);
+                    drop(overflow_drop);
+                    found
+                }
             }
         };
         if let Some(batch) = batch {
-            commit(&mut store, &shared, batch, &mut wakes, &mut reported);
+            pending_retired = commit(&mut store, &shared, batch, &mut wakes, &mut reported);
         }
         if let Some((_, next)) = new_log
             && !store.is_poisoned()
@@ -1603,16 +1672,20 @@ fn attach_shipper_shared<P: Program>(shared: &Shared<P>) -> BatchReceiver {
 }
 
 /// Stores a batch, publishes it and answers it.
+///
+/// Returns the previously published snapshot so the flusher can hand it back
+/// to the allocating caller thread instead of dropping it on the flush path.
 fn commit<P: Program, D: Dir>(
     store: &mut Store<D>,
     shared: &Shared<P>,
     mut batch: core::Batch<P, Ticket<P::Reply>>,
     wakes: &mut Wakes<P::Reply>,
     reported: &mut bool,
-) {
+) -> Option<Arc<core::Snapshot<P>>> {
     shared.room.notify_all();
     let count = batch.len() as u64;
     let mut snapshot = batch.take_snapshot();
+    let mut retired: Option<Arc<core::Snapshot<P>>> = None;
     let need_payload = shared.has_subscribers.load(Ordering::Relaxed)
         || shared.has_shippers.load(Ordering::Relaxed);
     let mut ship = (need_payload && !batch.is_empty()).then(|| ShipBatch {
@@ -1631,7 +1704,7 @@ fn commit<P: Program, D: Dir>(
             shared.batches.fetch_add(1, Ordering::Relaxed);
             shared.changes.fetch_add(count, Ordering::Relaxed);
             if let Some(state) = snapshot.take() {
-                shared.published.publish_snapshot(state, seq);
+                retired = Some(shared.published.publish_snapshot_returning(state, seq));
             } else {
                 shared.published.publish(changes, seq);
             }
@@ -1680,4 +1753,5 @@ fn commit<P: Program, D: Dir>(
             eprintln!("dimedb: stopping after a disk error: {e}");
         }
     }
+    retired
 }

@@ -13,9 +13,10 @@
 //! before acknowledging the payment. Neither the read nor the two legs count
 //! as extra transfers.
 //!
-//! `contention` is the share of `spread` transfers, in percent, that go from
-//! account 0 to 1 instead (0). Every listed contention is run at every listed
-//! number outstanding, and the ledger is checked once, against all of them.
+//! `contention` is the share of `spread` transfers, in percent, that go from a
+//! random account to one hot account (0) instead (0). Every listed contention is
+//! run at every listed number outstanding, and the ledger is checked once,
+//! against all of them.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -63,8 +64,10 @@ async fn pay(client: Arc<tb::Client>, plan: Plan, mut random: u64) -> Result<Don
         if sent >= plan.until {
             return Ok(done);
         }
-        let (source, destination) = if plan.hot || draw() % 100 < plan.contention {
+        let (source, destination) = if plan.hot {
             (0, 1)
+        } else if draw() % 100 < plan.contention {
+            (1 + draw() % (plan.accounts - 1), 0)
         } else {
             let source = draw() % plan.accounts;
             let other = draw() % (plan.accounts - 1);

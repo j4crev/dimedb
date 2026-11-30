@@ -1,62 +1,499 @@
-//! Persistent Copy-on-Write B+-tree backed by `Arc` nodes.
+//! Persistent Copy-on-Write B+-tree backed by inline-storage refcounted nodes.
 //!
-//! Cloning a [`CowBTreeMap`] or [`CowBTreeSet`] is O(1) (a single `Arc::clone`
-//! of the root). Mutations call `Arc::make_mut` only along the root-to-leaf
-//! path of touched keys, leaving untouched subtrees shared in RAM. When a node
-//! has `strong_count == 1`, `Arc::make_mut` mutates it in place with zero
-//! allocation.
+//! Cloning a [`CowBTreeMap`] or [`CowBTreeSet`] is O(1) (a single atomic
+//! reference-count bump on the root). Mutations path-copy only along the
+//! root-to-leaf path of touched keys, leaving untouched subtrees shared in RAM.
+//! When a node has `refs == 1`, it is mutated in place with zero allocation.
 //!
-//! Node sizing (`MIN_KEYS = 15`, `MAX_KEYS = 30`) keeps every internal `Vec`
-//! at or below 32 elements even right before a split, avoiding 64-slot power-of-
-//! two capacity doubling and keeping per-row overhead tiny.
+//! Each node stores its keys and values/children inline in fixed-capacity
+//! [`InlineVec`] arrays (`MIN_KEYS = 11`, `MAX_KEYS = 23`), reducing per-node
+//! heap allocations from 3 to 1 and eliminating pointer chasing per B-tree
+//! level. Freed node slabs are recycled in a bounded thread-local pool so
+//! same-thread snapshot reclamation avoids allocator churn and keeps recycled
+//! slabs cache-warm.
 
+use std::alloc::{self, Layout};
+use std::cell::RefCell;
 use std::fmt::{self, Debug};
 use std::iter::FusedIterator;
-use std::mem;
-use std::sync::Arc;
+use std::marker::PhantomData;
+use std::mem::{self, MaybeUninit};
+use std::ops::{Deref, DerefMut};
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{self, AtomicUsize, Ordering};
 
-const MIN_KEYS: usize = 15;
-const MAX_KEYS: usize = 30;
-const MIN_CHILDREN: usize = MIN_KEYS + 1; // 16
-const MAX_CHILDREN: usize = MAX_KEYS + 1; // 31
+const MIN_KEYS: usize = 11;
+const MAX_KEYS: usize = 23;
+const MIN_CHILDREN: usize = MIN_KEYS + 1; // 12
+const MAX_CHILDREN: usize = MAX_KEYS + 1; // 24
 
+/// Capacity holds `MAX_KEYS + 1` so an overflowing insert can split cleanly.
+const KEY_CAP: usize = MAX_KEYS + 1; // 24
+/// Capacity holds `MAX_CHILDREN + 1` so an overflowing internal split works cleanly.
+const CHILD_CAP: usize = MAX_CHILDREN + 1; // 25
+
+/// Maximum recycled raw node slabs retained per `(size, align)` layout per thread.
+const MAX_POOLED_SLABS: usize = 8192;
+
+// ---- Thread-local slab recycler for refcounted B-tree nodes -----------------
+
+struct ThreadSlabs {
+    /// Typically 1–4 layouts (one per table schema), so a tiny linear scan is
+    /// faster than hashing and avoids any extra dependencies.
+    buckets: Vec<(Layout, Vec<NonNull<u8>>)>,
+}
+
+impl ThreadSlabs {
+    const fn new() -> Self {
+        ThreadSlabs {
+            buckets: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self, layout: Layout) -> Option<NonNull<u8>> {
+        for (l, ptrs) in &mut self.buckets {
+            if *l == layout {
+                return ptrs.pop();
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn push(&mut self, layout: Layout, ptr: NonNull<u8>) -> bool {
+        for (l, ptrs) in &mut self.buckets {
+            if *l == layout {
+                if ptrs.len() < MAX_POOLED_SLABS {
+                    ptrs.push(ptr);
+                    return true;
+                }
+                return false;
+            }
+        }
+        let mut ptrs = Vec::with_capacity(256);
+        ptrs.push(ptr);
+        self.buckets.push((layout, ptrs));
+        true
+    }
+}
+
+impl Drop for ThreadSlabs {
+    fn drop(&mut self) {
+        for (layout, mut ptrs) in self.buckets.drain(..) {
+            for p in ptrs.drain(..) {
+                // SAFETY: Every pointer in `ptrs` was allocated with `layout`
+                // and has no remaining live `SlabArc` references.
+                unsafe { alloc::dealloc(p.as_ptr(), layout) };
+            }
+        }
+    }
+}
+
+thread_local! {
+    static SLABS: RefCell<ThreadSlabs> = const { RefCell::new(ThreadSlabs::new()) };
+}
+
+#[repr(C)]
+struct SlabBox<T> {
+    refs: AtomicUsize,
+    value: T,
+}
+
+/// An `Arc`-like strong-only reference-counted pointer backed by `SLABS`.
+struct SlabArc<T> {
+    ptr: NonNull<SlabBox<T>>,
+    _marker: PhantomData<SlabBox<T>>,
+}
+
+// SAFETY: `SlabArc<T>` provides shared immutable access (`&T`) across threads
+// and only yields `&mut T` when `refs == 1` (Acquire/Release synchronized),
+// matching `std::sync::Arc<T>`.
+unsafe impl<T: Send + Sync> Send for SlabArc<T> {}
+unsafe impl<T: Send + Sync> Sync for SlabArc<T> {}
+
+impl<T> SlabArc<T> {
+    #[inline]
+    fn new(value: T) -> Self {
+        let layout = Layout::new::<SlabBox<T>>();
+        let raw = SLABS
+            .try_with(|s| s.borrow_mut().pop(layout))
+            .ok()
+            .flatten();
+        let ptr = match raw {
+            Some(nn) => nn.cast::<SlabBox<T>>(),
+            None => {
+                // SAFETY: `SlabBox<T>` always contains `AtomicUsize`, so its
+                // size is strictly non-zero.
+                let mem = unsafe { alloc::alloc(layout) };
+                let Some(nn) = NonNull::new(mem) else {
+                    alloc::handle_alloc_error(layout);
+                };
+                nn.cast::<SlabBox<T>>()
+            }
+        };
+        // SAFETY: `ptr` is valid, properly aligned for `SlabBox<T>`, and
+        // uniquely owned by this constructor.
+        unsafe {
+            ptr.as_ptr().write(SlabBox {
+                refs: AtomicUsize::new(1),
+                value,
+            });
+        }
+        SlabArc {
+            ptr,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    fn inner(&self) -> &SlabBox<T> {
+        // SAFETY: `self.ptr` points to a live initialized `SlabBox<T>` while
+        // `self` is alive.
+        unsafe { self.ptr.as_ref() }
+    }
+
+    #[inline]
+    fn is_unique(&self) -> bool {
+        // No `Weak` pointers exist, so `refs == 1` with Acquire ordering
+        // synchronizes with all prior `fetch_sub(..., Release)` drops and
+        // guarantees exclusive access.
+        self.inner().refs.load(Ordering::Acquire) == 1
+    }
+
+    #[inline]
+    fn make_mut(&mut self) -> &mut T
+    where
+        T: Clone,
+    {
+        if !self.is_unique() {
+            let cloned = (**self).clone();
+            *self = SlabArc::new(cloned);
+        }
+        // SAFETY: `self` is now uniquely owned (`refs == 1`).
+        unsafe { &mut (*self.ptr.as_ptr()).value }
+    }
+
+    #[inline]
+    fn try_unwrap(this: Self) -> Result<T, Self> {
+        if !this.is_unique() {
+            return Err(this);
+        }
+        let ptr = this.ptr;
+        mem::forget(this);
+        // SAFETY: `this` was the sole owner; move `value` out and recycle raw
+        // memory without running `T`'s destructor.
+        let value = unsafe { ptr::read(&(*ptr.as_ptr()).value) };
+        recycle_raw::<T>(ptr);
+        Ok(value)
+    }
+
+    #[inline]
+    fn ptr_eq(a: &Self, b: &Self) -> bool {
+        a.ptr == b.ptr
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn as_ptr(this: &Self) -> *const T {
+        // SAFETY: `this.ptr` is valid and points to an initialized `SlabBox<T>`.
+        unsafe { ptr::addr_of!((*this.ptr.as_ptr()).value) }
+    }
+}
+
+#[inline]
+fn recycle_raw<T>(ptr: NonNull<SlabBox<T>>) {
+    let layout = Layout::new::<SlabBox<T>>();
+    let raw = ptr.cast::<u8>();
+    let pooled = SLABS
+        .try_with(|s| s.borrow_mut().push(layout, raw))
+        .unwrap_or(false);
+    if !pooled {
+        // SAFETY: `raw` was allocated with `layout` and is no longer referenced.
+        unsafe { alloc::dealloc(raw.as_ptr(), layout) };
+    }
+}
+
+impl<T> Clone for SlabArc<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        let old = self.inner().refs.fetch_add(1, Ordering::Relaxed);
+        if old > isize::MAX as usize {
+            std::process::abort();
+        }
+        SlabArc {
+            ptr: self.ptr,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Deref for SlabArc<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.inner().value
+    }
+}
+
+impl<T> Drop for SlabArc<T> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.inner().refs.fetch_sub(1, Ordering::Release) != 1 {
+            return;
+        }
+        atomic::fence(Ordering::Acquire);
+        // SAFETY: Refcount reached zero with Acquire fence; drop `value` in
+        // place and recycle the slab. Even if `T::drop` unwinds, recycle via a
+        // guard so we never leak the slab allocation.
+        struct RecycleGuard<T>(NonNull<SlabBox<T>>);
+        impl<T> Drop for RecycleGuard<T> {
+            fn drop(&mut self) {
+                recycle_raw(self.0);
+            }
+        }
+        let _guard = RecycleGuard(self.ptr);
+        unsafe {
+            ptr::drop_in_place(&mut (*self.ptr.as_ptr()).value);
+        }
+    }
+}
+
+// ---- Fixed-capacity inline vector for B-tree node storage -------------------
+
+struct InlineVec<T, const CAP: usize> {
+    len: u8,
+    data: [MaybeUninit<T>; CAP],
+}
+
+impl<T, const CAP: usize> InlineVec<T, CAP> {
+    #[inline]
+    fn new() -> Self {
+        debug_assert!(CAP <= u8::MAX as usize);
+        InlineVec {
+            len: 0,
+            data: [const { MaybeUninit::uninit() }; CAP],
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn push(&mut self, val: T) {
+        let len = self.len as usize;
+        assert!(len < CAP, "InlineVec overflow (cap={CAP})");
+        self.data[len].write(val);
+        self.len = (len + 1) as u8;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        // SAFETY: Element at old `len - 1` was initialized.
+        Some(unsafe { self.data[self.len as usize].assume_init_read() })
+    }
+
+    #[inline]
+    fn insert(&mut self, idx: usize, val: T) {
+        let len = self.len as usize;
+        assert!(idx <= len && len < CAP, "InlineVec insert out of bounds");
+        // SAFETY: `idx..len` fits into `idx + 1..len + 1 <= CAP`.
+        unsafe {
+            let p = self.data.as_mut_ptr().add(idx);
+            ptr::copy(p, p.add(1), len - idx);
+            (*p).write(val);
+        }
+        self.len = (len + 1) as u8;
+    }
+
+    #[inline]
+    fn remove(&mut self, idx: usize) -> T {
+        let len = self.len as usize;
+        assert!(idx < len, "InlineVec remove out of bounds");
+        // SAFETY: `idx < len`, read element at `idx`, shift `idx + 1..len` left.
+        let val = unsafe {
+            let p = self.data.as_mut_ptr().add(idx);
+            let val = (*p).assume_init_read();
+            ptr::copy(p.add(1), p, len - idx - 1);
+            val
+        };
+        self.len = (len - 1) as u8;
+        val
+    }
+
+    #[inline]
+    fn split_off(&mut self, at: usize) -> Self {
+        let len = self.len as usize;
+        assert!(at <= len, "InlineVec split_off out of bounds");
+        let count = len - at;
+        let mut other = Self::new();
+        // SAFETY: Move initialized elements `at..len` into `other[0..count]`.
+        unsafe {
+            ptr::copy_nonoverlapping(self.data.as_ptr().add(at), other.data.as_mut_ptr(), count);
+        }
+        self.len = at as u8;
+        other.len = count as u8;
+        other
+    }
+
+    #[inline]
+    fn extend_owned(&mut self, mut other: Self) {
+        let len = self.len as usize;
+        let add = other.len as usize;
+        assert!(len + add <= CAP, "InlineVec extend_owned overflow");
+        // Zero `other.len` before copying so `other`'s Drop never double-drops.
+        other.len = 0;
+        // SAFETY: Move `add` initialized elements from `other` into `self`.
+        unsafe {
+            ptr::copy_nonoverlapping(other.data.as_ptr(), self.data.as_mut_ptr().add(len), add);
+        }
+        self.len = (len + add) as u8;
+    }
+
+    #[inline]
+    fn extend_from_slice_cloned(&mut self, slice: &[T])
+    where
+        T: Clone,
+    {
+        assert!(
+            self.len as usize + slice.len() <= CAP,
+            "InlineVec extend_from_slice_cloned overflow"
+        );
+        for item in slice {
+            self.push(item.clone());
+        }
+    }
+}
+
+impl<T, const CAP: usize> Deref for InlineVec<T, CAP> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        // SAFETY: `data[0..self.len]` are initialized.
+        unsafe { std::slice::from_raw_parts(self.data.as_ptr() as *const T, self.len as usize) }
+    }
+}
+
+impl<T, const CAP: usize> DerefMut for InlineVec<T, CAP> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        // SAFETY: `data[0..self.len]` are initialized.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.data.as_mut_ptr() as *mut T, self.len as usize)
+        }
+    }
+}
+
+impl<T: Clone, const CAP: usize> Clone for InlineVec<T, CAP> {
+    #[inline]
+    fn clone(&self) -> Self {
+        let mut out = Self::new();
+        for (i, item) in self.deref().iter().enumerate() {
+            out.data[i].write(item.clone());
+            out.len = (i + 1) as u8;
+        }
+        out
+    }
+}
+
+impl<T, const CAP: usize> InlineVec<T, CAP> {
+    /// Clones `self` while replacing element `replace_idx` with `replacement`
+    /// without cloning the overwritten element.
+    #[inline]
+    fn clone_with_replaced(&self, replace_idx: usize, replacement: T) -> Self
+    where
+        T: Clone,
+    {
+        let slice = self.deref();
+        debug_assert!(replace_idx < slice.len());
+        let mut out = Self::new();
+        for (i, item) in slice[..replace_idx].iter().enumerate() {
+            out.data[i].write(item.clone());
+            out.len = (i + 1) as u8;
+        }
+        out.data[replace_idx].write(replacement);
+        out.len = (replace_idx + 1) as u8;
+        for (offset, item) in slice[replace_idx + 1..].iter().enumerate() {
+            let i = replace_idx + 1 + offset;
+            out.data[i].write(item.clone());
+            out.len = (i + 1) as u8;
+        }
+        out
+    }
+}
+
+impl<T, const CAP: usize> Drop for InlineVec<T, CAP> {
+    #[inline]
+    fn drop(&mut self) {
+        if mem::needs_drop::<T>() {
+            let len = self.len as usize;
+            // SAFETY: `data[0..len]` are initialized; `drop_in_place` on the
+            // slice safely drops remaining elements even on unwind.
+            unsafe {
+                ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
+                    self.data.as_mut_ptr() as *mut T,
+                    len,
+                ));
+            }
+        }
+    }
+}
+
+// ---- B+-tree nodes ----------------------------------------------------------
+
+// Inline storage intentionally avoids extra heap allocations per node;
+// concrete row types (e.g. `u64 -> Account`) make `Leaf` larger than `Internal`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 enum Node<K, V> {
     Leaf {
-        keys: Vec<K>,
-        vals: Vec<V>,
+        keys: InlineVec<K, KEY_CAP>,
+        vals: InlineVec<V, KEY_CAP>,
     },
     Internal {
         /// Separator keys: all keys in `children[i]` are `< keys[i]`,
         /// and all keys in `children[i + 1]` are `>= keys[i]`.
-        keys: Vec<K>,
-        children: Vec<Arc<Node<K, V>>>,
+        keys: InlineVec<K, KEY_CAP>,
+        children: InlineVec<SlabArc<Node<K, V>>, CHILD_CAP>,
     },
 }
 
 enum InsertOutcome<K, V> {
     Replaced(V),
     Inserted,
-    Split(K, Arc<Node<K, V>>),
+    Split(K, SlabArc<Node<K, V>>),
 }
 
 impl<K, V> Node<K, V> {
+    #[inline]
     fn key_len(&self) -> usize {
         match self {
             Node::Leaf { keys, .. } | Node::Internal { keys, .. } => keys.len(),
         }
     }
 
+    #[inline]
     fn child_index(keys: &[K], target: &K) -> usize
     where
         K: Ord,
     {
-        match keys.binary_search(target) {
-            Ok(i) => i + 1,
-            Err(i) => i,
-        }
+        keys.partition_point(|k| k <= target)
     }
 
+    #[inline]
     fn get(&self, key: &K) -> Option<&V>
     where
         K: Ord,
@@ -104,12 +541,123 @@ impl<K, V> Node<K, V> {
             }
             Node::Internal { keys, children } => {
                 let idx = Self::child_index(keys, key);
-                Arc::make_mut(&mut children[idx]).get_mut(key)
+                children[idx].make_mut().get_mut(key)
             }
         }
     }
 
-    fn insert(&mut self, key: K, val: V) -> InsertOutcome<K, V>
+    fn insert_arc(node: &mut SlabArc<Self>, key: K, val: V) -> InsertOutcome<K, V>
+    where
+        K: Ord + Clone,
+        V: Clone,
+    {
+        if node.is_unique() {
+            // SAFETY: `node.is_unique()` guarantees exclusive ownership.
+            return unsafe { &mut (*node.ptr.as_ptr()).value }.insert_unique(key, val);
+        }
+        let (outcome, new_node) = Self::insert_shared(node, key, val);
+        *node = new_node;
+        outcome
+    }
+
+    /// Inserts into a shared (`refs > 1`) node without cloning the descended
+    /// child `SlabArc` or the overwritten leaf value.
+    fn insert_shared(node: &Self, key: K, val: V) -> (InsertOutcome<K, V>, SlabArc<Self>)
+    where
+        K: Ord + Clone,
+        V: Clone,
+    {
+        match node {
+            Node::Leaf { keys, vals } => match keys.binary_search(&key) {
+                Ok(i) => {
+                    let old = vals[i].clone();
+                    let new_leaf = SlabArc::new(Node::Leaf {
+                        keys: keys.clone(),
+                        vals: vals.clone_with_replaced(i, val),
+                    });
+                    (InsertOutcome::Replaced(old), new_leaf)
+                }
+                Err(i) => {
+                    let mut new_keys = keys.clone();
+                    let mut new_vals = vals.clone();
+                    new_keys.insert(i, key);
+                    new_vals.insert(i, val);
+                    if new_keys.len() <= MAX_KEYS {
+                        return (
+                            InsertOutcome::Inserted,
+                            SlabArc::new(Node::Leaf {
+                                keys: new_keys,
+                                vals: new_vals,
+                            }),
+                        );
+                    }
+                    let mid = new_keys.len() / 2;
+                    let right_keys = new_keys.split_off(mid);
+                    let right_vals = new_vals.split_off(mid);
+                    let sep = right_keys[0].clone();
+                    let left = SlabArc::new(Node::Leaf {
+                        keys: new_keys,
+                        vals: new_vals,
+                    });
+                    let right = SlabArc::new(Node::Leaf {
+                        keys: right_keys,
+                        vals: right_vals,
+                    });
+                    (InsertOutcome::Split(sep, right), left)
+                }
+            },
+            Node::Internal { keys, children } => {
+                let idx = Self::child_index(keys, &key);
+                let (outcome, new_child) = Self::insert_shared(&children[idx], key, val);
+                let mut new_keys = keys.clone();
+                let mut new_children = children.clone_with_replaced(idx, new_child);
+                match outcome {
+                    InsertOutcome::Replaced(old) => (
+                        InsertOutcome::Replaced(old),
+                        SlabArc::new(Node::Internal {
+                            keys: new_keys,
+                            children: new_children,
+                        }),
+                    ),
+                    InsertOutcome::Inserted => (
+                        InsertOutcome::Inserted,
+                        SlabArc::new(Node::Internal {
+                            keys: new_keys,
+                            children: new_children,
+                        }),
+                    ),
+                    InsertOutcome::Split(sep, right) => {
+                        new_keys.insert(idx, sep);
+                        new_children.insert(idx + 1, right);
+                        if new_keys.len() <= MAX_KEYS {
+                            return (
+                                InsertOutcome::Inserted,
+                                SlabArc::new(Node::Internal {
+                                    keys: new_keys,
+                                    children: new_children,
+                                }),
+                            );
+                        }
+                        let mid = new_keys.len() / 2;
+                        let right_keys = new_keys.split_off(mid + 1);
+                        let promoted = new_keys.pop().expect("internal split has median key");
+                        let right_children = new_children.split_off(mid + 1);
+                        let left = SlabArc::new(Node::Internal {
+                            keys: new_keys,
+                            children: new_children,
+                        });
+                        let right = SlabArc::new(Node::Internal {
+                            keys: right_keys,
+                            children: right_children,
+                        });
+                        (InsertOutcome::Split(promoted, right), left)
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert_unique(&mut self, key: K, val: V) -> InsertOutcome<K, V>
     where
         K: Ord + Clone,
         V: Clone,
@@ -126,12 +674,12 @@ impl<K, V> Node<K, V> {
                     if keys.len() <= MAX_KEYS {
                         return InsertOutcome::Inserted;
                     }
-                    // len == MAX_KEYS + 1 (31): split 15 / 16.
+                    // len == MAX_KEYS + 1 (24): split 12 / 12.
                     let mid = keys.len() / 2;
                     let right_keys = keys.split_off(mid);
                     let right_vals = vals.split_off(mid);
                     let sep = right_keys[0].clone();
-                    let right = Arc::new(Node::Leaf {
+                    let right = SlabArc::new(Node::Leaf {
                         keys: right_keys,
                         vals: right_vals,
                     });
@@ -140,7 +688,7 @@ impl<K, V> Node<K, V> {
             },
             Node::Internal { keys, children } => {
                 let idx = Self::child_index(keys, &key);
-                match Arc::make_mut(&mut children[idx]).insert(key, val) {
+                match Self::insert_arc(&mut children[idx], key, val) {
                     InsertOutcome::Replaced(old) => InsertOutcome::Replaced(old),
                     InsertOutcome::Inserted => InsertOutcome::Inserted,
                     InsertOutcome::Split(sep, right) => {
@@ -149,15 +697,15 @@ impl<K, V> Node<K, V> {
                         if keys.len() <= MAX_KEYS {
                             return InsertOutcome::Inserted;
                         }
-                        // len == MAX_KEYS + 1 (31 keys, 32 children):
-                        // left gets 0..15 (15 keys, 16 children),
-                        // promoted is keys[15],
-                        // right gets 16..31 (15 keys, 16 children).
+                        // len == MAX_KEYS + 1 (24 keys, 25 children):
+                        // left gets 0..12 (12 keys, 13 children),
+                        // promoted is keys[12],
+                        // right gets 13..24 (11 keys, 12 children).
                         let mid = keys.len() / 2;
                         let right_keys = keys.split_off(mid + 1);
                         let promoted = keys.pop().expect("internal split has median key");
                         let right_children = children.split_off(mid + 1);
-                        let right = Arc::new(Node::Internal {
+                        let right = SlabArc::new(Node::Internal {
                             keys: right_keys,
                             children: right_children,
                         });
@@ -181,7 +729,7 @@ impl<K, V> Node<K, V> {
             }
             Node::Internal { keys, children } => {
                 let idx = Self::child_index(keys, key);
-                let removed = Arc::make_mut(&mut children[idx]).remove(key)?;
+                let removed = children[idx].make_mut().remove(key)?;
                 if children[idx].key_len() < MIN_KEYS {
                     rebalance_child(keys, children, idx);
                 }
@@ -194,15 +742,15 @@ impl<K, V> Node<K, V> {
 /// Restores `MIN_KEYS` on `children[idx]` by borrowing from a neighbor or
 /// merging with one.
 fn rebalance_child<K: Clone, V: Clone>(
-    keys: &mut Vec<K>,
-    children: &mut Vec<Arc<Node<K, V>>>,
+    keys: &mut InlineVec<K, KEY_CAP>,
+    children: &mut InlineVec<SlabArc<Node<K, V>>, CHILD_CAP>,
     idx: usize,
 ) {
     // 1. Try borrowing from the left sibling.
     if idx > 0 && children[idx - 1].key_len() > MIN_KEYS {
         let (left_slice, right_slice) = children.split_at_mut(idx);
-        let left = Arc::make_mut(&mut left_slice[idx - 1]);
-        let right = Arc::make_mut(&mut right_slice[0]);
+        let left = left_slice[idx - 1].make_mut();
+        let right = right_slice[0].make_mut();
         match (left, right) {
             (
                 Node::Leaf {
@@ -244,8 +792,8 @@ fn rebalance_child<K: Clone, V: Clone>(
     // 2. Try borrowing from the right sibling.
     if idx + 1 < children.len() && children[idx + 1].key_len() > MIN_KEYS {
         let (left_slice, right_slice) = children.split_at_mut(idx + 1);
-        let left = Arc::make_mut(&mut left_slice[idx]);
-        let right = Arc::make_mut(&mut right_slice[0]);
+        let left = left_slice[idx].make_mut();
+        let right = right_slice[0].make_mut();
         match (left, right) {
             (
                 Node::Leaf {
@@ -288,8 +836,8 @@ fn rebalance_child<K: Clone, V: Clone>(
     let left_idx = if idx > 0 { idx - 1 } else { idx };
     let sep = keys.remove(left_idx);
     let right_arc = children.remove(left_idx + 1);
-    let left = Arc::make_mut(&mut children[left_idx]);
-    match Arc::try_unwrap(right_arc) {
+    let left = children[left_idx].make_mut();
+    match SlabArc::try_unwrap(right_arc) {
         Ok(right) => merge_nodes_owned(left, sep, right),
         Err(right_arc) => merge_nodes_cloned(left, sep, &right_arc),
     }
@@ -307,8 +855,8 @@ fn merge_nodes_owned<K, V>(left: &mut Node<K, V>, sep: K, right: Node<K, V>) {
                 vals: rv,
             },
         ) => {
-            lk.extend(rk);
-            lv.extend(rv);
+            lk.extend_owned(rk);
+            lv.extend_owned(rv);
         }
         (
             Node::Internal {
@@ -321,8 +869,8 @@ fn merge_nodes_owned<K, V>(left: &mut Node<K, V>, sep: K, right: Node<K, V>) {
             },
         ) => {
             lk.push(sep);
-            lk.extend(rk);
-            lc.extend(rc);
+            lk.extend_owned(rk);
+            lc.extend_owned(rc);
         }
         _ => unreachable!("all siblings share the same depth"),
     }
@@ -340,8 +888,8 @@ fn merge_nodes_cloned<K: Clone, V: Clone>(left: &mut Node<K, V>, sep: K, right: 
                 vals: rv,
             },
         ) => {
-            lk.extend(rk.iter().cloned());
-            lv.extend(rv.iter().cloned());
+            lk.extend_from_slice_cloned(rk);
+            lv.extend_from_slice_cloned(rv);
         }
         (
             Node::Internal {
@@ -354,8 +902,8 @@ fn merge_nodes_cloned<K: Clone, V: Clone>(left: &mut Node<K, V>, sep: K, right: 
             },
         ) => {
             lk.push(sep);
-            lk.extend(rk.iter().cloned());
-            lc.extend(rc.iter().cloned());
+            lk.extend_from_slice_cloned(rk);
+            lc.extend_from_slice_cloned(rc);
         }
         _ => unreachable!("all siblings share the same depth"),
     }
@@ -384,9 +932,9 @@ fn bulk_chunk_sizes(total: usize, min: usize, max: usize) -> Vec<usize> {
     sizes
 }
 
-/// An ordered map backed by an `Arc`-node Copy-on-Write B+-tree.
+/// An ordered map backed by a Copy-on-Write B+-tree with inline node storage.
 pub(crate) struct CowBTreeMap<K, V> {
-    root: Option<Arc<Node<K, V>>>,
+    root: Option<SlabArc<Node<K, V>>>,
     len: usize,
 }
 
@@ -403,6 +951,7 @@ impl<K, V> CowBTreeMap<K, V> {
         self.len == 0
     }
 
+    #[inline]
     pub fn get(&self, key: &K) -> Option<&V>
     where
         K: Ord,
@@ -410,6 +959,7 @@ impl<K, V> CowBTreeMap<K, V> {
         self.root.as_deref()?.get(key)
     }
 
+    #[inline]
     pub fn contains_key(&self, key: &K) -> bool
     where
         K: Ord,
@@ -431,7 +981,7 @@ impl<K, V> CowBTreeMap<K, V> {
             return None;
         }
         let root = self.root.as_mut()?;
-        Arc::make_mut(root).get_mut(key)
+        root.make_mut().get_mut(key)
     }
 
     pub fn insert(&mut self, key: K, value: V) -> Option<V>
@@ -440,14 +990,15 @@ impl<K, V> CowBTreeMap<K, V> {
         V: Clone,
     {
         let Some(root) = self.root.as_mut() else {
-            self.root = Some(Arc::new(Node::Leaf {
-                keys: vec![key],
-                vals: vec![value],
-            }));
+            let mut keys = InlineVec::new();
+            keys.push(key);
+            let mut vals = InlineVec::new();
+            vals.push(value);
+            self.root = Some(SlabArc::new(Node::Leaf { keys, vals }));
             self.len = 1;
             return None;
         };
-        match Arc::make_mut(root).insert(key, value) {
+        match Node::insert_arc(root, key, value) {
             InsertOutcome::Replaced(old) => Some(old),
             InsertOutcome::Inserted => {
                 self.len += 1;
@@ -455,10 +1006,12 @@ impl<K, V> CowBTreeMap<K, V> {
             }
             InsertOutcome::Split(sep, right) => {
                 let left = self.root.take().expect("root existed");
-                self.root = Some(Arc::new(Node::Internal {
-                    keys: vec![sep],
-                    children: vec![left, right],
-                }));
+                let mut keys = InlineVec::new();
+                keys.push(sep);
+                let mut children = InlineVec::new();
+                children.push(left);
+                children.push(right);
+                self.root = Some(SlabArc::new(Node::Internal { keys, children }));
                 self.len += 1;
                 None
             }
@@ -475,7 +1028,7 @@ impl<K, V> CowBTreeMap<K, V> {
             return None;
         }
         let root = self.root.as_mut()?;
-        let removed = Arc::make_mut(root).remove(key)?;
+        let removed = root.make_mut().remove(key)?;
         self.len -= 1;
         // Shrink root if it became empty or a single-child internal node.
         let shrink = match self.root.as_deref() {
@@ -503,37 +1056,37 @@ impl<K, V> CowBTreeMap<K, V> {
             return CowBTreeMap::new();
         }
         if len <= MAX_KEYS {
-            let mut keys = Vec::with_capacity(len);
-            let mut vals = Vec::with_capacity(len);
+            let mut keys = InlineVec::new();
+            let mut vals = InlineVec::new();
             for (k, v) in entries {
                 keys.push(k);
                 vals.push(v);
             }
             return CowBTreeMap {
-                root: Some(Arc::new(Node::Leaf { keys, vals })),
+                root: Some(SlabArc::new(Node::Leaf { keys, vals })),
                 len,
             };
         }
 
         let mut iter = entries.into_iter();
         let leaf_sizes = bulk_chunk_sizes(len, MIN_KEYS, MAX_KEYS);
-        let mut level: Vec<(K, Arc<Node<K, V>>)> = Vec::with_capacity(leaf_sizes.len());
+        let mut level: Vec<(K, SlabArc<Node<K, V>>)> = Vec::with_capacity(leaf_sizes.len());
         for sz in leaf_sizes {
-            let mut keys = Vec::with_capacity(sz);
-            let mut vals = Vec::with_capacity(sz);
+            let mut keys = InlineVec::new();
+            let mut vals = InlineVec::new();
             for _ in 0..sz {
                 let (k, v) = iter.next().expect("bulk leaf sizes sum to len");
                 keys.push(k);
                 vals.push(v);
             }
             let first = keys[0].clone();
-            level.push((first, Arc::new(Node::Leaf { keys, vals })));
+            level.push((first, SlabArc::new(Node::Leaf { keys, vals })));
         }
 
         while level.len() > 1 {
             if level.len() <= MAX_CHILDREN {
-                let mut children = Vec::with_capacity(level.len());
-                let mut keys = Vec::with_capacity(level.len() - 1);
+                let mut children = InlineVec::new();
+                let mut keys = InlineVec::new();
                 let mut it = level.into_iter();
                 let (_, first_child) = it.next().expect("level non-empty");
                 children.push(first_child);
@@ -542,7 +1095,7 @@ impl<K, V> CowBTreeMap<K, V> {
                     children.push(child);
                 }
                 return CowBTreeMap {
-                    root: Some(Arc::new(Node::Internal { keys, children })),
+                    root: Some(SlabArc::new(Node::Internal { keys, children })),
                     len,
                 };
             }
@@ -551,8 +1104,8 @@ impl<K, V> CowBTreeMap<K, V> {
             let mut next_level = Vec::with_capacity(parent_sizes.len());
             let mut it = level.into_iter();
             for sz in parent_sizes {
-                let mut children = Vec::with_capacity(sz);
-                let mut keys = Vec::with_capacity(sz - 1);
+                let mut children = InlineVec::new();
+                let mut keys = InlineVec::new();
                 let (first_key, first_child) = it.next().expect("parent sizes sum to level.len()");
                 children.push(first_child);
                 for _ in 1..sz {
@@ -560,7 +1113,7 @@ impl<K, V> CowBTreeMap<K, V> {
                     keys.push(sep);
                     children.push(child);
                 }
-                next_level.push((first_key, Arc::new(Node::Internal { keys, children })));
+                next_level.push((first_key, SlabArc::new(Node::Internal { keys, children })));
             }
             level = next_level;
         }
@@ -615,14 +1168,14 @@ impl<K, V> CowBTreeMap<K, V> {
         iter
     }
 
-    /// Collects the raw pointer addresses of all `Arc<Node>`s in this tree.
+    /// Collects the raw pointer addresses of all nodes in this tree.
     /// Useful for measuring structural sharing between CoW snapshots.
     #[cfg(test)]
     pub(crate) fn node_ptrs(&self) -> std::collections::HashSet<usize> {
-        fn walk<K, V>(node: &Arc<Node<K, V>>, out: &mut std::collections::HashSet<usize>) {
-            out.insert(Arc::as_ptr(node) as usize);
-            if let Node::Internal { children, .. } = node.as_ref() {
-                for c in children {
+        fn walk<K, V>(node: &SlabArc<Node<K, V>>, out: &mut std::collections::HashSet<usize>) {
+            out.insert(SlabArc::as_ptr(node) as usize);
+            if let Node::Internal { children, .. } = node.deref() {
+                for c in children.deref() {
                     walk(c, out);
                 }
             }
@@ -734,7 +1287,7 @@ impl<K: PartialEq, V: PartialEq> PartialEq for CowBTreeMap<K, V> {
         }
         match (&self.root, &other.root) {
             (None, None) => true,
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+            (Some(a), Some(b)) if SlabArc::ptr_eq(a, b) => true,
             _ => self.iter().eq(other.iter()),
         }
     }
@@ -742,7 +1295,7 @@ impl<K: PartialEq, V: PartialEq> PartialEq for CowBTreeMap<K, V> {
 
 impl<K: Eq, V: Eq> Eq for CowBTreeMap<K, V> {}
 
-type StackFrame<'a, K, V> = (&'a [Arc<Node<K, V>>], usize);
+type StackFrame<'a, K, V> = (&'a [SlabArc<Node<K, V>>], usize);
 
 pub(crate) struct Iter<'a, K, V> {
     stack: Vec<StackFrame<'a, K, V>>,
