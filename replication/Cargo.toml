@@ -1,6 +1,6 @@
 [package]
 name = "dimedb-replication"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2024"
 description = "Asynchronous TCP log shipping and warm standby replication for dimeDB"
 license = "MIT"
@@ -8,4 +8,4 @@ repository = "https://github.com/j4crev/dimedb"
 
 [dependencies]
 crc32c = "0.6.9"
-dimedb = { version = "0.4.3", path = ".." }
+dimedb = { version = "0.5.0", path = ".." }

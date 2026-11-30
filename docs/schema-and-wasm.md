@@ -26,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/j4crev/dimedb/main/install.sh | sh
 
 The script checks the archive's SHA-256 and, when the GitHub CLI (`gh`) is
 installed and signed in, the release's build attestation. Set
-`DIMEDB_VERSION=v0.4.3` to pin a release, `DIMEDB_INSTALL_DIR` to install
+`DIMEDB_VERSION=v0.5.0` to pin a release, `DIMEDB_INSTALL_DIR` to install
 elsewhere, and `DIMEDB_VERIFY=1` to require the attestation check (or `0` to
 skip it). The binaries and `.sha256` files can also be downloaded by hand from
 the [releases page](https://github.com/j4crev/dimedb/releases).
