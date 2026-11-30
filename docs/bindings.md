@@ -22,7 +22,7 @@ npm run test:bun  # Bun
 ```
 
 ```ts
-import { DimeDB, uuidv7 } from "dimedb";
+import { DimeDB, uuidv7 } from "@dimedb/dimedb";
 
 const db = DimeDB.open("data/ledger", {
   schemaPath: "dimedb.toml", // or schemaToml: "..."

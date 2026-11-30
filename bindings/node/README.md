@@ -1,4 +1,4 @@
-# `dimedb` — Node.js & Bun In-Process Binding
+# `@dimedb/dimedb` — Node.js & Bun In-Process Binding
 
 In-process native binding for [dimeDB](../../README.md) powered by `napi-rs` and `DynamicEngine` (`dimedb-wasm`).
 
@@ -19,7 +19,7 @@ npm run test:bun  # Bun
 ## Quick Start
 
 ```ts
-import { DimeDB, uuidv7 } from "dimedb";
+import { DimeDB, uuidv7 } from "@dimedb/dimedb";
 
 const db = DimeDB.open("data/ledger", {
   schemaToml: `
