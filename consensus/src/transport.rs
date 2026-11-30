@@ -27,6 +27,9 @@ const MAX_AUTH_TOKEN_LEN: usize = 1024;
 /// Maximum single Raft RPC frame (256 MiB to accommodate InstallSnapshot).
 const MAX_FRAME_BYTES: usize = 256 << 20;
 const OUTBOUND_QUEUE_CAP: usize = 256;
+/// Tight deadline for the initial `dmra` auth header + token (`<= 1030` bytes)
+/// so unauthenticated Slowloris sockets release handshake slots quickly.
+const MAX_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -137,12 +140,27 @@ impl TcpTransport {
                             drop(stream);
                             continue;
                         }
+                        let mut counted_hs = true;
                         let prev_hs = active_handshakes.fetch_add(1, Ordering::AcqRel);
                         if prev_hs >= max_handshakes {
                             active_handshakes.fetch_sub(1, Ordering::AcqRel);
-                            active_conns.fetch_sub(1, Ordering::AcqRel);
-                            drop(stream);
-                            continue;
+                            counted_hs = false;
+                            // When unauthenticated handshake slots are saturated, still admit
+                            // peers into the reserved authenticated half of `max_conns` if they
+                            // have already sent the `dmra` auth preamble (whereas 0-byte Slowloris
+                            // sockets are dropped within 5ms without spawning a thread).
+                            let has_auth_magic = if auth_token.is_some() {
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(5)));
+                                let mut magic = [0u8; 4];
+                                matches!(stream.peek(&mut magic), Ok(4) if magic == AUTH_MAGIC)
+                            } else {
+                                false
+                            };
+                            if !has_auth_magic {
+                                active_conns.fetch_sub(1, Ordering::AcqRel);
+                                drop(stream);
+                                continue;
+                            }
                         }
                         let active_conns = active_conns.clone();
                         let active_handshakes = active_handshakes.clone();
@@ -152,7 +170,8 @@ impl TcpTransport {
                         if thread::Builder::new()
                             .name("dimedb-raft-in".into())
                             .spawn(move || {
-                                let mut hs_guard = Some(SlotGuard(active_handshakes));
+                                let mut hs_guard =
+                                    counted_hs.then(|| SlotGuard(active_handshakes));
                                 let _conn_guard = SlotGuard(active_conns);
                                 let _ = serve_inbound(
                                     &mut stream,
@@ -339,9 +358,10 @@ fn serve_inbound(
     stream.set_write_timeout(Some(io_timeout))?;
 
     if let Some(expected) = expected_token {
-        let hs_deadline = Instant::now() + io_timeout;
+        let hs_timeout = io_timeout.min(MAX_HANDSHAKE_TIMEOUT);
+        let hs_deadline = Instant::now() + hs_timeout;
         let mut hdr = [0u8; 6];
-        if !read_exact_interruptible(stream, &mut hdr, stop, false, Some(io_timeout))? {
+        if !read_exact_interruptible(stream, &mut hdr, stop, false, Some(hs_timeout))? {
             return Ok(());
         }
         if hdr[0..4] != AUTH_MAGIC {
@@ -374,6 +394,8 @@ fn serve_inbound(
                 "invalid consensus auth token",
             ));
         }
+        // Release the unauthenticated handshake slot immediately once authenticated.
+        *handshake_guard = None;
     }
     let mut head = [0u8; 12];
     let mut first_frame = true;
@@ -433,6 +455,12 @@ fn connect_peer(
                 .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no socket addr"))
         })?;
     let mut stream = TcpStream::connect_timeout(&sock_addr, connect_timeout)?;
+    if stream.local_addr().ok() == Some(sock_addr) {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "rejecting TCP loopback self-connect",
+        ));
+    }
     let _ = stream.set_nodelay(true);
     stream.set_write_timeout(Some(io_timeout))?;
     if let Some(tok) = auth_token {
@@ -462,6 +490,7 @@ fn outbound_loop(
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
+        let was_cached = conn.is_some();
         if conn.is_none() {
             conn = connect_peer(addr, auth_token, connect_timeout, io_timeout).ok();
         }
@@ -469,6 +498,14 @@ fn outbound_loop(
             && write_frame(stream, &msg).is_err()
         {
             conn = None;
+            if was_cached {
+                conn = connect_peer(addr, auth_token, connect_timeout, io_timeout).ok();
+                if let Some(fresh) = conn.as_mut()
+                    && write_frame(fresh, &msg).is_err()
+                {
+                    conn = None;
+                }
+            }
         }
     }
 }
