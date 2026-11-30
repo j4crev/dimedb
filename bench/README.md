@@ -1,6 +1,6 @@
 # dimeDB Benchmarks
 
-All figures below were collected on **2026-11-30** on a 4-vCPU AMD EPYC 9354P host (Linux 6.12, 16 GiB RAM, ext4). Raw outputs live in [`results/`](results/):
+All figures below were collected on **2026-11-30** on a 4-vCPU AMD EPYC 9354P host (Linux 6.12, 16 GiB RAM, ext4). In the tables below, **`outstanding`** is the number of concurrent in-flight requests kept open simultaneously (so `1` = sequential with no group-commit batching, while `64`–`10,000` = concurrent callers sharing `fsync` batches), and **`peak RSS`** is the process's peak physical RAM usage (Resident Set Size). Raw outputs live in [`results/`](results/):
 
 - [`2026-11-30-suite-scale-raw.txt`](results/2026-11-30-suite-scale-raw.txt) — direct in-process `dimeDB` vs. `TigerBeetle` (1M & 10M accounts, 3 reps × 5 s)
 - [`2026-11-30-suite-http-raw.txt`](results/2026-11-30-suite-http-raw.txt) — HTTP API `dimeDB` vs. `TigerBeetle` (10k accounts, 2 server vCPUs, 3 reps × 5 s)

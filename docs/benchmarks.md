@@ -118,7 +118,8 @@ cargo run --release -p dimedb-wasm --bin wasm-bench -- /tmp/rules_v1.wasm /tmp/r
 
 ### Published results
 
-- [Sliced-state suite (dimeDB vs TigerBeetle)](../bench/results/2026-11-27-193351-slices-suite.rNTp5s/)
+- [Full benchmark summary (2026-11-30: direct scale, HTTP, features, Wasm)](../bench/README.md)
+- [Sliced-state suite (2026-11-27, dimeDB vs TigerBeetle)](../bench/results/2026-11-27-193351-slices-suite.rNTp5s/)
   ([interactive chart](../bench/results/2026-11-27-193351-slices-suite.rNTp5s/comparison.html))
 - [Opening and saving with 10M accounts](../bench/results/2026-11-27-slices-open-10m-raw.txt)
 - [Writer latency during slice saves](../bench/results/2026-11-27-slices-stall-raw.txt)

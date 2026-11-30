@@ -2,11 +2,11 @@
 
 **D**urable **I**n-**M**emory **E**mbedded **D**ata**B**ase for transactional OLTP-style work.
 
-dimeDB lives directly inside your
-Rust process, with no query language or database server boundary.
+dimeDB lives directly inside your Rust, Node.js/Bun, Python, or Go process,
+with no query language or database server boundary.
 
 Early-stage software; evaluate carefully before trusting it
-with critical production data.
+with critical production data. Before v1.0.0, there could be breaking changes at any time.
 
 ### Core embedded library
 
@@ -17,11 +17,11 @@ with critical production data.
 
 Built on top of the embedded core:
 
+- In-process language bindings for Node.js/Bun, Python, and Go ([docs/bindings.md](docs/bindings.md))
 - The `dimedb` CLI (`diff`, `plan`, `gen`, `export`, `feed`) and `dimedb.toml` / `dimedb.lock` tooling (`dimedb-cli`)
 - Asynchronous TCP log shipping and warm `Standby` replicas (`dimedb-replication`)
-- Raft-based RPO=0 consensus replication and unattended automatic failover (`dimedb-consensus`)
+- Raft-based consensus replication and unattended automatic failover (`dimedb-consensus`)
 - Declarative TOML rules & presets (`ledger`, `holds`), sandboxed WebAssembly rules with hot-swap & shadow mode, and schema-driven `DynamicEngine` (`dimedb-wasm`)
-- In-process language bindings for Node.js/Bun (`bindings/node`), Python (`bindings/python`), and zero-cgo Go (`bindings/go` + shared C ABI `bindings/ffi`) ([docs/bindings.md](docs/bindings.md))
 
 ## How it works
 
@@ -44,20 +44,23 @@ diagram, sliced snapshots, recovery semantics, and on-disk file format.
 
 ## When dimeDB fits, and when it doesn't
 
-Figures are from [the suite](bench/results/2026-11-27-193351-slices-suite.rNTp5s/)
-on 4 virtual CPUs in 5 s transfer runs (debit one account, credit another):
-10M accounts in-process, and 10,000 over HTTP (server on 2 CPUs). Reopening is
-from [`bench recover`](bench/results/2026-11-27-slices-open-10m-raw.txt).
+Figures are from [the full benchmark suite](bench/README.md) on 4 virtual CPUs
+in 5 s transfer runs (debit one account, credit another): 1M and 10M accounts
+in-process, and 10,000 over HTTP (server on 2 CPUs).
 
 | Shines when | Don't use it when |
 |---|---|
-| All data fits in memory, with room for 2–3 copies (10M accounts peaked at 5.3 GiB in the suite, mostly request IDs) | The dataset is, or will grow, larger than memory |
+| All data fits in memory (10M accounts peaked at 1.77 GiB of RAM and 1M at 463 MiB) | The dataset is, or will grow, larger than memory |
 | One process owns the state, or a small 3–5 node cluster runs [`dimedb-consensus`](docs/replication.md#raft-consensus--automatic-failover-dimedb-consensus) | Many independent writers must mutate files directly or scale writes horizontally past one leader |
 | Small writes are guarded by strict business rules (no overspending, expiring holds), each decided against the newest state | You need ad-hoc queries or SQL inside the engine (offline export to SQLite/JSONL and a live change feed are available instead) |
 | Clients retry and every `request_id` must apply at most once | Wire formats change without a clean close: a new `Program::VERSION` opens only [what the old one closed](docs/guarantees.md#changing-the-program) |
-| Concurrent writes share flushes (group commit): ~345k–400k transfers/s in-process across random accounts (up to 770k hot), 113k–128k/s over HTTP | Writes arrive strictly one at a time, each waiting for `fsync` (~4,300–4,800/s in-process, 3,000–3,400/s over HTTP) |
-| Reads are frequent (157k–187k/s over HTTP) and tail latency matters (1.2–1.4 ms p99 at 10k transfers/s over HTTP) | Cold-restarting a single large instance must be instant (reopening 10M accounts took 2.8–4.9 s; use [`dimedb-wasm`](docs/schema-and-wasm.md#webassembly-rules-hot-swap-and-shadow-mode) for zero-restart rule deploys, [`dimedb-replication`](docs/replication.md) for warm cutovers, or [`dimedb-consensus`](docs/replication.md#raft-consensus--automatic-failover-dimedb-consensus) for automatic failover) |
+| Concurrent writes share flushes (group commit): 145k–214k transfers/s in-process at 10M accounts (215k–306k/s at 1M, up to ~573k/s hot-pair), 112k–124k/s over HTTP | Writes arrive strictly one at a time, each waiting for `fsync` (~3,650–4,340/s in-process at 1M–10M accounts, ~3,100/s over HTTP) |
+| Reads are frequent (172k/s over HTTP; 3.58M/s lock-free in-process) and tail latency matters (1.30 ms p99 / 423 µs p50 at 10k transfers/s over HTTP) | Cold-restarting a single large instance must be instant (reopening 10M accounts took 2.79 s, 1M took 1.45 s; use [`dimedb-wasm`](docs/schema-and-wasm.md#webassembly-rules-hot-swap-and-shadow-mode) for zero-restart rule deploys, [`dimedb-replication`](docs/replication.md) for warm cutovers, or [`dimedb-consensus`](docs/replication.md#raft-consensus--automatic-failover-dimedb-consensus) for automatic failover) |
 | You want no separate database server to install, run, or operate | You need built-in TLS, HTTP/2, or auth (replication and consensus require a pre-shared `auth_token` off loopback and expect an encrypted private network or tunnel) |
+
+See [bench/README.md](bench/README.md) for the complete direct-scale, HTTP,
+recovery, replication, lookup, and WebAssembly/`DynamicEngine` benchmark
+results (including comparisons against TigerBeetle).
 
 ## Quick start
 
@@ -99,18 +102,23 @@ let db = DynamicEngine::open_with_rules(
     WasmConfig::default(),
 )?;
 
-// Every call takes a request_id and applies at most once:
-assert_eq!(db.call_json("CreateAccount", 1, &json!({ "account": 7, "balance": 100 }))?, json!({ "outcome": "done",     "reply": { "kind": "Ok" } }));
-assert_eq!(db.call_json("Debit",         2, &json!({ "account": 7, "amount": 30 }))?,   json!({ "outcome": "done",     "reply": { "kind": "Balance", "balance": 70 } }));
-assert_eq!(db.call_json("Debit",         2, &json!({ "account": 7, "amount": 30 }))?,   json!({ "outcome": "done",     "reply": { "kind": "Balance", "balance": 70 } })); // retry: not debited twice
-assert_eq!(db.call_json("Debit",         3, &json!({ "account": 7, "amount": 99 }))?,   json!({ "outcome": "rejected", "reply": { "kind": "Insufficient", "balance": 70 } }));
+// dimeDB has no auto-increment: your app generates or supplies each row's primary key
+// (e.g., an existing user/account ID or a generated ID; custom tables also support String/u128).
+let account_id: u64 = 10_001;
 
-let account = db.get_json("accounts", &json!(7))?; // { "balance": 70, "credited": 100, "debited": 30 }
+// Every call takes a request_id and applies at most once:
+assert_eq!(db.call_json("CreateAccount", 1, &json!({ "account": account_id, "balance": 100 }))?, json!({ "outcome": "done",     "reply": { "kind": "Ok" } }));
+assert_eq!(db.call_json("Debit",         2, &json!({ "account": account_id, "amount": 30 }))?,   json!({ "outcome": "done",     "reply": { "kind": "Balance", "balance": 70 } }));
+assert_eq!(db.call_json("Debit",         2, &json!({ "account": account_id, "amount": 30 }))?,   json!({ "outcome": "done",     "reply": { "kind": "Balance", "balance": 70 } })); // retry: not debited twice
+assert_eq!(db.call_json("Debit",         3, &json!({ "account": account_id, "amount": 99 }))?,   json!({ "outcome": "rejected", "reply": { "kind": "Insufficient", "balance": 70 } }));
+
+let account = db.get_json("accounts", &json!(account_id))?; // { "balance": 70, "credited": 100, "debited": 30 }
 ```
 
 - **Pure Rust (zero JSON / zero `dimedb-wasm`):** For maximum in-process
-  throughput (~400k tx/s), add only `dimedb` and derive
-  `#[derive(Tables, Encode, Decode)]` with `impl Program` directly in Rust
+  throughput (215k–306k transfers/s at 1M accounts, up to ~573k/s hot-pair),
+  add only `dimedb` and derive `#[derive(Tables, Encode, Decode)]` with
+  `impl Program` directly in Rust
   ([docs/schema-and-wasm.md](docs/schema-and-wasm.md#three-ways-to-define-a-schema)).
 - **Custom rules without Wasm, or tiered Wasm fallback:** Add inline
   `[commands.rule]` blocks (`load`, `require`, `put`, `delete`, `reply`) right
@@ -127,6 +135,16 @@ let account = db.get_json("accounts", &json!(7))?; // { "balance": 70, "credited
   runtime dependencies; dropping the engine is crash-safe, and `Engine::close()`
   writes a single snapshot for instant restarts and `VERSION` upgrades.
 
+### Using dimeDB from Node.js / Bun, Python, or Go
+
+Embed dimeDB directly in non-Rust processes with prebuilt Linux and macOS binaries (no separate server or Rust toolchain required):
+
+| Language | Install | Guide |
+|---|---|---|
+| **JS / TS** (Node 18+ & Bun) | `npm install @dimedb/dimedb` (or `bun add @dimedb/dimedb`) | [Node & Bun guide](docs/bindings.md#nodejs--bun-dimedbdimedb) |
+| **Python** (3.9+) | `pip install dimedb` (or `uv add dimedb`) | [Python guide](docs/bindings.md#python-dimedb) |
+| **Go** (`CGO_ENABLED=0`) | `go get github.com/j4crev/dimedb/bindings/go@latest` + [prebuilt `libdimedb`](https://github.com/j4crev/dimedb/releases) | [Go & C ABI guide](docs/bindings.md#go-cgo_enabled0--shared-c-abi-libdimedb) |
+
 ## Documentation
 
 | Topic | Guide |
@@ -136,6 +154,8 @@ let account = db.get_json("accounts", &json!(7))?; // { "balance": 70, "credited
 | Async warm standbys (`dimedb-replication`) & Raft consensus (`dimedb-consensus`) | [docs/replication.md](docs/replication.md) |
 | `dimedb.toml` / `dimedb.lock` CLI, invariants, change feed, Wasm rules & `DynamicEngine` | [docs/schema-and-wasm.md](docs/schema-and-wasm.md) |
 | In-process JS/TS, Python, and Go (`CGO_ENABLED=0`) bindings & C ABI | [docs/bindings.md](docs/bindings.md) |
+| Full benchmark results (direct scale, HTTP vs. TigerBeetle, recovery, Wasm) | [bench/README.md](bench/README.md) |
+| Benchmark methodology, demo HTTP server & deterministic crash testing | [docs/benchmarks.md](docs/benchmarks.md) |
 
 ## License
 
