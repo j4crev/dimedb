@@ -162,8 +162,10 @@ yet.)
 See [the roadmap](roadmap.md) for what we plan to address and what is an
 intentional trade-off.
 
-- **Request IDs dominate memory**, even with a retry window. Without a window
-  they grow without bound in memory and in `ids-*` files. Use
+- **Request IDs without a retry window** grow without bound in memory and in
+  `ids-*` files. With `Limits::retry_window_ms`, only the newest few seconds of
+  IDs stay hot in RAM while older buckets in the window are compacted into
+  ~2 bytes/ID Bloom filters backed by `ids-*` files on disk. Use
   `Limits::max_request_ids` as a hard cap.
 - **ID files grow with the lookup window** and write rate. Set
   `Options::disk_limit` (`--disk-limit-mb`) to cap disk usage.
@@ -176,9 +178,11 @@ intentional trade-off.
 - **Housekeeper backpressure:** once more than `Options::max_pending_logs` (4)
   closed logs await housekeeping, the flusher blocks writers and lookups (not
   library reads). Setting `None` disables backpressure and lets logs accumulate.
-- **Memory overhead:** all data must fit in memory twice (writer + reader
-  copies), plus the slice being written; open/close also buffer a whole file
-  when present. `Limits::max_rows` caps row count, not byte size.
+- **Memory overhead:** all data must fit in memory (`Table` uses an `Arc`-node
+  Copy-on-Write B+-tree so writer and readers share ~99.98% of nodes, keeping
+  state overhead near ~1.01× instead of 2×), plus the slice being written;
+  open/close also buffer a whole file when present. `Limits::max_rows` caps row
+  count, not byte size.
 - **State must be tables.** Counters are single-row tables (`Table<(), u64>`);
   lists are tables keyed by position.
 - **Layout fingerprints** catch derived format changes, but hand-written
@@ -186,10 +190,9 @@ intentional trade-off.
   checked automatically.
 - **Closing waits for an in-progress save** and writes the whole state
   (1.2–1.5 s for 10 million accounts).
-- **Reads and publishing share one lock**, so a slow `read` closure delays
-  replies.
 - **Full batches** make submitters wait for the disk or housekeeper (in the demo
-  HTTP server, that delays reads too).
+  HTTP server, that delays reads too). Library `Engine::read` calls are
+  lock-free (`Arc` pointer load) and never stall publishing or write replies.
 - **No built-in TLS, HTTP/2, HTTP auth, or in-engine SQL.** Both
   `dimedb-replication` and `dimedb-consensus` require a pre-shared `auth_token`
   off loopback, and non-loopback peer traffic should run over an encrypted

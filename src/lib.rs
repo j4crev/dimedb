@@ -49,6 +49,7 @@
 extern crate self as dimedb;
 
 pub mod app;
+pub(crate) mod btree;
 pub mod core;
 pub mod disk;
 pub mod engine;

@@ -18,12 +18,12 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::core::{self, Faults, Limits, Outcome, Publisher, Writer, key_time};
+use crate::core::{self, AtomicPublisher, Faults, Limits, Outcome, Writer, key_time};
 use crate::disk::{Dir, FileDir};
 use crate::feed::{self, BatchReceiver, ChangeEvent, FeedSubscription, LogShipper, ShipBatch};
 use crate::log::OpenError;
@@ -328,7 +328,7 @@ struct Shared<P: Program> {
     work: Condvar,
     /// The flusher took the batch, so there is room again.
     room: Condvar,
-    published: RwLock<Publisher<P>>,
+    published: AtomicPublisher<P>,
     /// Highest sequence number already flushed to disk and published to readers.
     flushed_seq: AtomicU64,
     stopped: AtomicBool,
@@ -495,11 +495,12 @@ impl<P: Program> Engine<P> {
             mut writer,
             publisher,
             store,
-        } = core::open(
+        } = core::open_with_scope(
             dir.clone(),
             options.log_size,
             options.limits,
             Faults::default(),
+            scope.clone(),
         )?;
         let initial_used = store::disk_use(&dir)?;
         let initial_full = options
@@ -518,7 +519,7 @@ impl<P: Program> Engine<P> {
             }),
             work: Condvar::new(),
             room: Condvar::new(),
-            published: RwLock::new(publisher),
+            published: AtomicPublisher::from_publisher(publisher),
             flushed_seq: AtomicU64::new(initial_seq),
             stopped: AtomicBool::new(false),
             house: Mutex::new(House {
@@ -923,19 +924,16 @@ impl<P: Program> Engine<P> {
         self.shared.lookup_work.notify_all();
     }
 
-    /// Reads the state as it is on disk. Keep `f` short: it delays publishing.
+    /// Reads the state as it is on disk. Lock-free: long closures do not delay
+    /// publishing or write replies.
     pub fn read<R>(&self, f: impl FnOnce(&P::State) -> R) -> R {
-        let published = self.shared.published.read().expect("publish panicked");
-        f(published.state())
+        let published = self.shared.published.load();
+        f(&published.state)
     }
 
     /// The last sequence number committed and visible to readers.
     pub fn published_seq(&self) -> u64 {
-        self.shared
-            .published
-            .read()
-            .expect("publish panicked")
-            .seq()
+        self.shared.published.seq()
     }
 
     /// Hot-swaps the rule evaluator used for incoming commands without
@@ -1371,18 +1369,14 @@ fn chores<P: Program, D: Dir>(
         Faults::default(),
     )?;
     if let Some(mut slicer) = slicer {
-        loop {
-            // Held for one chunk, so that changes can be shown in between.
-            let published = shared.published.read().map_err(|_| publishing())?;
-            let at = Instant::now();
-            let done = slicer.step(published.state(), published.seq());
-            drop(published);
-            let us = at.elapsed().as_micros() as u64;
-            shared.max_chunk_us.fetch_max(us, Ordering::Relaxed);
-            if done {
-                break;
-            }
-        }
+        // Clone one `Arc<Snapshot<P>>` in nanoseconds for a zero-pause,
+        // single-instant snapshot with no lock contention.
+        let at = Instant::now();
+        let snap = shared.published.snapshot();
+        let us = at.elapsed().as_micros() as u64;
+        shared.max_chunk_us.fetch_max(us, Ordering::Relaxed);
+        while !slicer.step(&snap.state, snap.seq) {}
+        drop(snap);
         let times = times(shared)?;
         let built = slicer.finish_with_cache(dir, &options.limits, times, Some(id_cache))?;
         if let Some(window) = options.limits.retry_window_ms {
@@ -1430,23 +1424,19 @@ fn closing_chores<P: Program, D: Dir>(
     id_cache: &mut store::IdFileCache,
 ) -> Result<(), OpenError> {
     let times = times(shared)?;
-    let published = shared.published.read().map_err(|_| publishing())?;
+    let snap = shared.published.snapshot();
     store::write_closed_whole_with_cache::<P, D>(
         dir,
         generation,
-        published.state(),
-        published.seq(),
+        &snap.state,
+        snap.seq,
         &options.limits,
         times,
         Faults::default(),
         Some(id_cache),
     )?;
-    drop(published);
+    drop(snap);
     prune(dir, shared)
-}
-
-fn publishing() -> OpenError {
-    OpenError::Io(io::Error::other("publishing a change panicked"))
 }
 
 fn judging() -> OpenError {
@@ -1535,6 +1525,9 @@ fn flush_loop<P: Program, D: Dir>(
                 }
             };
             front.writer.set_stored_ms(store.stored_ms());
+            front
+                .writer
+                .set_durable_seq(shared.flushed_seq.load(Ordering::Acquire));
             let batch = front.writer.take_batch();
             // After the batch just taken, which ends at the last change.
             let new_log = (front.new_logs_asked > front.new_logs_done)
@@ -1613,12 +1606,13 @@ fn attach_shipper_shared<P: Program>(shared: &Shared<P>) -> BatchReceiver {
 fn commit<P: Program, D: Dir>(
     store: &mut Store<D>,
     shared: &Shared<P>,
-    batch: core::Batch<P, Ticket<P::Reply>>,
+    mut batch: core::Batch<P, Ticket<P::Reply>>,
     wakes: &mut Wakes<P::Reply>,
     reported: &mut bool,
 ) {
     shared.room.notify_all();
     let count = batch.len() as u64;
+    let mut snapshot = batch.take_snapshot();
     let need_payload = shared.has_subscribers.load(Ordering::Relaxed)
         || shared.has_shippers.load(Ordering::Relaxed);
     let mut ship = (need_payload && !batch.is_empty()).then(|| ShipBatch {
@@ -1636,11 +1630,11 @@ fn commit<P: Program, D: Dir>(
             // reply finds it included.
             shared.batches.fetch_add(1, Ordering::Relaxed);
             shared.changes.fetch_add(count, Ordering::Relaxed);
-            shared
-                .published
-                .write()
-                .expect("a reader panicked while publishing")
-                .publish(changes, seq);
+            if let Some(state) = snapshot.take() {
+                shared.published.publish_snapshot(state, seq);
+            } else {
+                shared.published.publish(changes, seq);
+            }
             shared.flushed_seq.store(seq, Ordering::Release);
             if let Some(batch) = ship.take() {
                 if shared.has_shippers.load(Ordering::Relaxed) {

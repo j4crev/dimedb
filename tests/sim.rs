@@ -599,6 +599,7 @@ impl Sim {
         p.failed |= result.is_err();
         if result.is_ok() {
             p.writer.set_stored_ms(p.store.stored_ms());
+            p.writer.set_durable_seq(p.publisher.seq());
         }
         for (token, outcome) in released {
             check!(token == p.answered, "replies out of order or repeated");
@@ -978,7 +979,7 @@ impl Sim {
                 continue;
             }
             check!(
-                p.writer.recorded(a.id) == Some((i as u64 + 1, &a.reply)),
+                p.writer.recorded(a.id) == Some((i as u64 + 1, a.reply)),
                 "request {} was forgotten",
                 a.id
             );

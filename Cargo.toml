@@ -13,6 +13,7 @@ readme = "README.md"
 exclude = ["bench/", "data/", "docs/"]
 
 [dependencies]
+arc-swap = "1.9"
 crc32c = "0.6.9"
 dimedb-derive = { version = "0.4.3", path = "derive" }
 

@@ -9,6 +9,9 @@
 use std::cmp::Ordering;
 use std::io;
 use std::mem;
+use std::sync::Arc;
+
+use arc_swap::{ArcSwap, Guard};
 
 use crate::disk::Dir;
 use crate::log::{self, Entry, OpenError, frame_size};
@@ -132,6 +135,12 @@ pub struct Batch<P: Program, T> {
     /// The newest time by which a request ID in it was refused as expired. It
     /// must be on disk before the refusal goes out.
     refused_ms: u64,
+    /// O(1) Copy-on-Write snapshot of `Writer.state` captured when this batch
+    /// was taken (present whenever `count > 0`). Publishing this snapshot lets
+    /// `Writer` and `Publisher` share ~99.98% of their B-tree nodes in RAM.
+    snapshot: Option<P::State>,
+    /// A cold request-ID disk lookup failed while building this batch.
+    io_failed: bool,
 }
 
 impl<P: Program, T> Batch<P, T> {
@@ -144,6 +153,8 @@ impl<P: Program, T> Batch<P, T> {
             waiters: Vec::new(),
             time_ms: 0,
             refused_ms: 0,
+            snapshot: None,
+            io_failed: false,
         }
     }
 
@@ -171,6 +182,12 @@ impl<P: Program, T> Batch<P, T> {
 
     pub(crate) fn payload(&self) -> &[u8] {
         &self.payload
+    }
+
+    /// Takes the Copy-on-Write state snapshot captured when this batch was
+    /// closed, if the batch contains changes.
+    pub(crate) fn take_snapshot(&mut self) -> Option<P::State> {
+        self.snapshot.take()
     }
 
     /// The newest time by which a request ID in this batch was refused as
@@ -253,6 +270,8 @@ pub struct Writer<P: Program, T> {
     /// Accepted request IDs, until they are too old to be retried.
     ids: Ids<P::Reply>,
     next_seq: u64,
+    /// Highest sequence number known to be durable on disk.
+    durable_seq: u64,
     now_ms: u64,
     /// Newest batch timestamp known to be durable on disk.
     stored_ms: u64,
@@ -267,6 +286,12 @@ pub struct Writer<P: Program, T> {
     full: bool,
     /// Optional dynamic rule checker (overrides `P::check` when `Some`).
     checker: Option<Checker<P>>,
+}
+
+/// An immutable published snapshot: the state on disk at `seq`.
+pub struct Snapshot<P: Program> {
+    pub state: P::State,
+    pub seq: u64,
 }
 
 /// The state readers see: only changes that are on disk.
@@ -295,6 +320,77 @@ impl<P: Program> Publisher<P> {
         }
         self.seq = last_seq;
     }
+
+    pub fn publish_snapshot(&mut self, state: P::State, last_seq: u64) {
+        self.state = state;
+        self.seq = last_seq;
+    }
+}
+
+/// Lock-free published state backed by an atomic `Arc<Snapshot<P>>` pointer
+/// swap.
+///
+/// Readers (`load` / `snapshot`) are wait-free and never block or get blocked
+/// by publishing. Background slicers clone a single `Arc<Snapshot<P>>` in
+/// nanoseconds for a zero-pause, single-instant snapshot.
+pub struct AtomicPublisher<P: Program> {
+    current: ArcSwap<Snapshot<P>>,
+}
+
+impl<P: Program> AtomicPublisher<P> {
+    pub fn from_publisher(publisher: Publisher<P>) -> Self {
+        AtomicPublisher {
+            current: ArcSwap::from_pointee(Snapshot {
+                state: publisher.state,
+                seq: publisher.seq,
+            }),
+        }
+    }
+
+    pub fn from_state(state: P::State, seq: u64) -> Self {
+        AtomicPublisher {
+            current: ArcSwap::from_pointee(Snapshot { state, seq }),
+        }
+    }
+
+    /// Wait-free guard to the current published snapshot.
+    pub fn load(&self) -> Guard<Arc<Snapshot<P>>> {
+        self.current.load()
+    }
+
+    /// Clones an owned `Arc<Snapshot<P>>` for long-running readers or
+    /// background state slicing.
+    pub fn snapshot(&self) -> Arc<Snapshot<P>> {
+        self.current.load_full()
+    }
+
+    /// The last change included in the published state.
+    pub fn seq(&self) -> u64 {
+        self.current.load().seq
+    }
+
+    /// Atomically swaps in a pre-built Copy-on-Write state snapshot at
+    /// `last_seq`.
+    pub fn publish_snapshot(&self, state: P::State, last_seq: u64) {
+        self.current.store(Arc::new(Snapshot {
+            state,
+            seq: last_seq,
+        }));
+    }
+
+    /// Applies `changes` on a Copy-on-Write clone of the current published
+    /// state and atomically swaps it in.
+    pub fn publish(&self, changes: &[Write<P>], last_seq: u64) {
+        let cur = self.current.load_full();
+        let mut next_state = cur.state.clone();
+        for change in changes {
+            next_state.apply(change);
+        }
+        self.current.store(Arc::new(Snapshot {
+            state: next_state,
+            seq: last_seq,
+        }));
+    }
 }
 
 pub struct Opened<P: Program, T, D: Dir> {
@@ -305,14 +401,26 @@ pub struct Opened<P: Program, T, D: Dir> {
 
 /// Recovers a database from its files, or creates an empty one. New logs are
 /// `log_size` bytes.
-pub fn open<P: Program, T, D: Dir>(
+pub fn open<P: Program, T, D: Dir + Clone + Send + Sync + 'static>(
     dir: D,
     log_size: u64,
     limits: Limits,
     faults: Faults,
 ) -> Result<Opened<P, T, D>, OpenError> {
+    open_with_scope(dir, log_size, limits, faults, None)
+}
+
+/// Like [`open`], binding `scope` inside the cold-ID disk loader so dynamic
+/// schemas (`DynamicEngine`) decode cold replies cleanly.
+pub(crate) fn open_with_scope<P: Program, T, D: Dir + Clone + Send + Sync + 'static>(
+    dir: D,
+    log_size: u64,
+    limits: Limits,
+    faults: Faults,
+    scope: Option<store::ScopeEnter>,
+) -> Result<Opened<P, T, D>, OpenError> {
     let store::Recovered { mut store, image } =
-        store::open::<P, D>(dir, log_size, limits.retry_window_ms, faults)?;
+        store::open_with_scope::<P, D>(dir, log_size, limits.retry_window_ms, faults, scope)?;
     // Measured only, for the report of where opening took its time.
     let copying = std::time::Instant::now();
     let publisher = Publisher {
@@ -326,6 +434,7 @@ pub fn open<P: Program, T, D: Dir>(
         state: image.state,
         ids: image.ids,
         next_seq: image.seq + 1,
+        durable_seq: image.seq,
         now_ms: image.now_ms,
         stored_ms,
         durable_horizon,
@@ -372,6 +481,7 @@ impl<P: Program, T> Writer<P, T> {
             state,
             ids,
             next_seq: seq + 1,
+            durable_seq: seq,
             now_ms,
             stored_ms: now_ms,
             durable_horizon,
@@ -389,14 +499,26 @@ impl<P: Program, T> Writer<P, T> {
         &self.state
     }
 
+    pub fn ids(&self) -> &Ids<P::Reply> {
+        &self.ids
+    }
+
     /// The last change accepted, on disk or not.
     pub fn last_seq(&self) -> u64 {
         self.next_seq - 1
     }
 
+    /// Updates the highest sequence number known to be durable on disk so
+    /// older hot request-ID buckets can be compacted into Bloom filters.
+    pub fn set_durable_seq(&mut self, seq: u64) {
+        self.durable_seq = self.durable_seq.max(seq);
+    }
+
     /// Where a request ID was recorded, and what it was answered.
-    pub fn recorded(&self, request_id: u128) -> Option<(u64, &P::Reply)> {
-        self.ids.get(request_id).map(|r| (r.seq, &r.reply))
+    pub fn recorded(&self, request_id: u128) -> Option<(u64, P::Reply)> {
+        self.ids
+            .get(request_id)
+            .map(|r| (r.seq, r.reply.clone()))
     }
 
     /// True if replies are waiting in the current batch.
@@ -473,6 +595,7 @@ impl<P: Program, T> Writer<P, T> {
                 self.now_ms.saturating_sub(window)
             };
             self.ids.forget_before(forget_to);
+            self.ids.demote_hot(self.now_ms, self.durable_seq, 1);
         }
     }
 
@@ -503,15 +626,24 @@ impl<P: Program, T> Writer<P, T> {
         if self.batch.waiters.len() >= self.limits.max_waiters.max(1) {
             return Err(token);
         }
+        self.durable_seq = self.durable_seq.max(flushed_seq);
         self.tick(now_ms);
-        if let Some(seen) = self.ids.get(request_id) {
-            if seen.seq <= flushed_seq {
-                return Ok(FindResult::Flushed(token, seen.reply.clone()));
+        match self.ids.lookup(request_id) {
+            Ok(Some(seen)) => {
+                if seen.seq <= flushed_seq {
+                    return Ok(FindResult::Flushed(token, seen.reply.clone()));
+                }
+                self.batch
+                    .waiters
+                    .push((token, Outcome::Done(seen.reply.clone())));
+                return Ok(FindResult::Queued);
             }
-            self.batch
-                .waiters
-                .push((token, Outcome::Done(seen.reply.clone())));
-            return Ok(FindResult::Queued);
+            Ok(None) => {}
+            Err(_) => {
+                self.batch.io_failed = true;
+                self.batch.waiters.push((token, Outcome::Unknown));
+                return Ok(FindResult::Queued);
+            }
         }
         if let Some(window) = self.limits.retry_window_ms {
             let made = key_time(request_id);
@@ -558,6 +690,7 @@ impl<P: Program, T> Writer<P, T> {
         if self.batch.waiters.len() >= self.limits.max_waiters.max(1) {
             return Err(token);
         }
+        self.durable_seq = self.durable_seq.max(flushed_seq);
         self.scratch.clear();
         command.encode(&mut self.scratch);
         let command_hash = hash128(&self.scratch);
@@ -596,22 +729,33 @@ impl<P: Program, T> Writer<P, T> {
                 oldest
             };
             self.ids.forget_before(forget_to);
+            self.ids.demote_hot(self.now_ms, self.durable_seq, 1);
         }
 
         // A retry of an already-flushed change can be answered immediately;
         // otherwise it waits with the current batch so it cannot be answered
         // before the original is on disk.
-        if let Some(seen) = self.ids.get(request_id) {
-            let outcome = if seen.command_hash == command_hash {
-                Outcome::Done(seen.reply.clone())
-            } else {
-                Outcome::IdConflict
-            };
-            if seen.seq <= flushed_seq {
-                return Ok(Some((token, outcome)));
+        match self.ids.lookup(request_id) {
+            Ok(Some(seen)) => {
+                let outcome = if seen.command_hash == command_hash {
+                    Outcome::Done(seen.reply.clone())
+                } else {
+                    Outcome::IdConflict
+                };
+                if seen.seq <= flushed_seq {
+                    return Ok(Some((token, outcome)));
+                }
+                self.batch.waiters.push((token, outcome));
+                return Ok(None);
             }
-            self.batch.waiters.push((token, outcome));
-            return Ok(None);
+            Ok(None) => {}
+            Err(_) => {
+                // Disk read failed while checking a cold Bloom hit; never
+                // risk applying a duplicate.
+                self.batch.io_failed = true;
+                self.batch.waiters.push((token, Outcome::Unknown));
+                return Ok(None);
+            }
         }
 
         let verdict = match &mut self.checker {
@@ -703,6 +847,9 @@ impl<P: Program, T> Writer<P, T> {
             return None;
         }
         self.batch.time_ms = self.now_ms;
+        if !self.batch.is_empty() {
+            self.batch.snapshot = Some(self.state.clone());
+        }
         Some(mem::replace(&mut self.batch, Batch::new(self.next_seq)))
     }
 }
@@ -734,6 +881,9 @@ pub fn commit<P: Program, T, D: Dir>(
         for (token, outcome) in batch.waiters {
             release(token, outcome);
         }
+        if batch.io_failed {
+            return Err(io::Error::other("disk read failed during request-ID lookup"));
+        }
         return Ok(());
     }
     let last_seq = batch.first_seq + u64::from(batch.count) - 1;
@@ -759,5 +909,92 @@ pub fn commit<P: Program, T, D: Dir>(
     for (token, outcome) in batch.waiters {
         release(token, outcome);
     }
+    if batch.io_failed {
+        return Err(io::Error::other("disk read failed during request-ID lookup"));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Account, App, Command, State};
+
+    #[test]
+    fn writer_and_atomic_publisher_keep_over_98_percent_cow_sharing_across_batches() {
+        let mut state = State::default();
+        for id in 0..50_000u64 {
+            state.accounts.put(
+                id,
+                Account {
+                    balance: 1_000,
+                    credited: 1_000,
+                    debited: 0,
+                },
+            );
+        }
+        let published = AtomicPublisher::<App>::from_state(state.clone(), 0);
+        let mut writer = Writer::<App, u64>::from_parts(
+            state,
+            store::Ids::new_for_test(None),
+            0,
+            1_000,
+            1 << 20,
+            Limits::default(),
+        );
+
+        let mut req_id = 1u128;
+        // Run 50 batches, each updating 5 scattered accounts, and publish via CoW snapshot swap.
+        for b in 0..50u64 {
+            for j in 0..5u64 {
+                let acct = (b * 997 + j * 101) % 50_000;
+                writer
+                    .submit(
+                        req_id as u64,
+                        req_id,
+                        &Command::Credit {
+                            account: acct,
+                            amount: 1,
+                        },
+                        1_000 + b,
+                    )
+                    .unwrap();
+                req_id += 1;
+            }
+            let mut batch = writer.take_batch().unwrap();
+            let last_seq = batch.first_seq() + u64::from(batch.count()) - 1;
+            let snap = batch
+                .take_snapshot()
+                .expect("non-empty batch must carry CoW snapshot");
+            published.publish_snapshot(snap, last_seq);
+        }
+
+        // Now start one more in-flight batch on Writer (simulating writes during fsync).
+        for j in 0..10u64 {
+            writer
+                .submit(
+                    req_id as u64,
+                    req_id,
+                    &Command::Credit {
+                        account: j * 3_331,
+                        amount: 7,
+                    },
+                    2_000,
+                )
+                .unwrap();
+            req_id += 1;
+        }
+
+        let writer_ptrs = writer.state().accounts.row_node_ptrs();
+        let pub_snap = published.snapshot();
+        let pub_ptrs = pub_snap.state.accounts.row_node_ptrs();
+        let shared = writer_ptrs.intersection(&pub_ptrs).count();
+        let ratio = shared as f64 / pub_ptrs.len() as f64;
+        assert!(
+            ratio > 0.98,
+            "expected >98% node sharing between Writer and AtomicPublisher after 50 batches, got {:.2}% ({shared}/{})",
+            ratio * 100.0,
+            pub_ptrs.len()
+        );
+    }
 }

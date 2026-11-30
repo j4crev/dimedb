@@ -35,11 +35,12 @@
 //! rows, does: raise [`crate::Program::VERSION`].
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::{self, Debug};
 use std::marker::PhantomData;
-use std::ops::{self, Bound};
+use std::ops;
 
+use crate::btree::{CowBTreeMap, CowBTreeSet};
 use crate::wire::{self, Decode, Encode, Reader};
 
 /// A write to one row: the whole new row, or its removal. Either replaces
@@ -113,17 +114,20 @@ impl<V> IndexBy<V> for NoIndex {
 }
 
 /// Rows of `V` by key `K`, in key order, and found by `I` too.
+///
+/// Backed by an `Arc`-node Copy-on-Write B+-tree: cloning a table is O(1) and
+/// shares all untouched nodes in RAM until a path is mutated.
 pub struct Table<K, V, I: IndexBy<V> = NoIndex> {
-    rows: BTreeMap<K, V>,
-    index: BTreeMap<I::Key, BTreeSet<K>>,
+    rows: CowBTreeMap<K, V>,
+    index: CowBTreeMap<I::Key, CowBTreeSet<K>>,
     by: PhantomData<fn() -> I>,
 }
 
 impl<K: Ord + Clone, V, I: IndexBy<V>> Table<K, V, I> {
     pub fn new() -> Self {
         Table {
-            rows: BTreeMap::new(),
-            index: BTreeMap::new(),
+            rows: CowBTreeMap::new(),
+            index: CowBTreeMap::new(),
             by: PhantomData,
         }
     }
@@ -144,6 +148,11 @@ impl<K: Ord + Clone, V, I: IndexBy<V>> Table<K, V, I> {
         self.rows.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn row_node_ptrs(&self) -> std::collections::HashSet<usize> {
+        self.rows.node_ptrs()
+    }
+
     /// The rows, in key order.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.rows.iter()
@@ -162,25 +171,37 @@ impl<K: Ord + Clone, V, I: IndexBy<V>> Table<K, V, I> {
         self.index
             .get(key)
             .into_iter()
-            .flatten()
-            .map(|k| (k, &self.rows[k]))
+            .flat_map(|keys| keys.iter())
+            .map(|k| (k, self.rows.get(k).expect("indexed row missing")))
     }
 
     /// Puts a row in place of any with its key. A running database changes
     /// its state only by writes: this is for building one, as an upgrade does.
-    pub fn put(&mut self, key: K, value: V) {
+    pub fn put(&mut self, key: K, value: V)
+    where
+        V: Clone,
+    {
         let filed = I::key(&value);
         let copy = filed.as_ref().map(|_| key.clone());
         if let Some(old) = self.rows.insert(key.clone(), value) {
             self.unindex(&key, &old);
         }
         if let (Some(filed), Some(key)) = (filed, copy) {
-            self.index.entry(filed).or_default().insert(key);
+            if let Some(keys) = self.index.get_mut(&filed) {
+                keys.insert(key);
+            } else {
+                let mut set = CowBTreeSet::new();
+                set.insert(key);
+                self.index.insert(filed, set);
+            }
         }
     }
 
     /// Removes the row with this key, if there is one. As for [`Table::put`].
-    pub fn delete(&mut self, key: &K) {
+    pub fn delete(&mut self, key: &K)
+    where
+        V: Clone,
+    {
         if let Some(old) = self.rows.remove(key) {
             self.unindex(key, &old);
         }
@@ -215,7 +236,7 @@ impl<K: Ord + Clone, V, I: IndexBy<V>> Default for Table<K, V, I> {
     }
 }
 
-impl<K: Clone, V: Clone, I: IndexBy<V>> Clone for Table<K, V, I> {
+impl<K, V, I: IndexBy<V>> Clone for Table<K, V, I> {
     fn clone(&self) -> Self {
         Table {
             rows: self.rows.clone(),
@@ -228,7 +249,7 @@ impl<K: Clone, V: Clone, I: IndexBy<V>> Clone for Table<K, V, I> {
 /// The rows: the index follows from them.
 impl<K: Debug, V: Debug, I: IndexBy<V>> Debug for Table<K, V, I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map().entries(&self.rows).finish()
+        f.debug_map().entries(self.rows.iter()).finish()
     }
 }
 
@@ -259,7 +280,7 @@ impl<K: Encode, V: Encode, I: IndexBy<V>> Encode for Table<K, V, I> {
 
     fn encode(&self, out: &mut Vec<u8>) {
         (self.rows.len() as u64).encode(out);
-        for (key, value) in &self.rows {
+        for (key, value) in self.rows.iter() {
             key.encode(out);
             value.encode(out);
         }
@@ -280,18 +301,24 @@ impl<K: Decode + Ord + Clone, V: Decode, I: IndexBy<V>> Decode for Table<K, V, I
             }
             sorted.push((key, V::decode(input)?));
         }
-        // Rows in key order make the tree in one pass, not a search for each.
-        let mut table = Table {
-            rows: sorted.into_iter().collect(),
-            index: BTreeMap::new(),
-            by: PhantomData,
-        };
-        for (key, value) in &table.rows {
+        // Rows in key order bulk-load the CoW tree in one pass.
+        let rows = CowBTreeMap::from_sorted_vec(sorted);
+        let mut by_key: BTreeMap<I::Key, Vec<K>> = BTreeMap::new();
+        for (key, value) in rows.iter() {
             if let Some(filed) = I::key(value) {
-                table.index.entry(filed).or_default().insert(key.clone());
+                by_key.entry(filed).or_default().push(key.clone());
             }
         }
-        Some(table)
+        let index_entries: Vec<(I::Key, CowBTreeSet<K>)> = by_key
+            .into_iter()
+            .map(|(ik, keys)| (ik, CowBTreeSet::from_sorted_vec(keys)))
+            .collect();
+        let index = CowBTreeMap::from_sorted_vec(index_entries);
+        Some(Table {
+            rows,
+            index,
+            by: PhantomData,
+        })
     }
 }
 
@@ -388,8 +415,7 @@ where
             Some(bytes) => Some(decode_key::<K>(bytes)?),
             None => None,
         };
-        let from = after.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
-        let mut following = self.rows.range((from, Bound::Unbounded));
+        let mut following = self.rows.range_after(after.as_ref());
         let (mut rows, mut last) = (0, None);
         for (key, value) in following.by_ref().take(max) {
             key.encode(out);
