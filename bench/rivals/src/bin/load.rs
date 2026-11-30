@@ -12,9 +12,11 @@
 //!
 //! Transfers debit one account and credit another in one request, of one unit:
 //! `hot-transfer` (account 0 to 1), `spread-transfer` (distinct random
-//! accounts) and `mixed-transfer` (9 reads to 1 spread transfer). They report
-//! `transfers_s`, the transfers confirmed per second. `mixed-transfer` also
-//! reports `ops_s`, and its latencies cover reads and transfers alike.
+//! accounts), `mixed-transfer` (9 reads to 1 spread transfer), and
+//! `write-heavy-transfer` (9 spread transfers to 1 read). They report
+//! `transfers_s`, the transfers confirmed per second. `mixed-transfer` and
+//! `write-heavy-transfer` also report `ops_s`, and their latencies cover reads
+//! and transfers alike.
 //! `contention` is the share of `spread-transfer` transfers, in percent, that go
 //! from a random account to one hot account (0) instead (0).
 //!
@@ -63,6 +65,7 @@ enum Scenario {
     HotTransfer,
     SpreadTransfer,
     MixedTransfer,
+    WriteHeavyTransfer,
 }
 
 impl Scenario {
@@ -73,7 +76,10 @@ impl Scenario {
     fn transfers(self) -> bool {
         matches!(
             self,
-            Scenario::HotTransfer | Scenario::SpreadTransfer | Scenario::MixedTransfer
+            Scenario::HotTransfer
+                | Scenario::SpreadTransfer
+                | Scenario::MixedTransfer
+                | Scenario::WriteHeavyTransfer
         )
     }
 }
@@ -368,11 +374,14 @@ fn generate(plan: Plan, mut connections: Vec<Connection>, mut poll: Poll) -> Out
         };
         c.transfer = match plan.scenario {
             Scenario::MixedTransfer => rng.next().is_multiple_of(10),
+            Scenario::WriteHeavyTransfer => !rng.next().is_multiple_of(10),
             Scenario::HotTransfer | Scenario::SpreadTransfer => true,
             _ => false,
         };
-        let contended =
-            plan.scenario == Scenario::SpreadTransfer && rng.next() % 100 < plan.contention;
+        let contended = matches!(
+            plan.scenario,
+            Scenario::SpreadTransfer | Scenario::WriteHeavyTransfer
+        ) && rng.next() % 100 < plan.contention;
         let account = match plan.scenario {
             Scenario::Hot | Scenario::FeeHot | Scenario::HotTransfer => 0,
             _ if contended => 1 + rng.next() % (plan.accounts - 1),
@@ -604,11 +613,17 @@ fn run(
         "hot-transfer" => Scenario::HotTransfer,
         "spread-transfer" => Scenario::SpreadTransfer,
         "mixed-transfer" => Scenario::MixedTransfer,
+        "write-heavy-transfer" => Scenario::WriteHeavyTransfer,
         _ => panic!("unknown scenario {name}"),
     };
     assert!(
-        contention == 0 || (contention <= 100 && scenario == Scenario::SpreadTransfer),
-        "contention is 0 to 100, for spread-transfer only"
+        contention == 0
+            || (contention <= 100
+                && matches!(
+                    scenario,
+                    Scenario::SpreadTransfer | Scenario::WriteHeavyTransfer
+                )),
+        "contention is 0 to 100, for spread-transfer or write-heavy-transfer only"
     );
     assert!(
         !scenario.transfers() || accounts >= 2,
@@ -691,7 +706,7 @@ fn run(
     );
     let rates = match scenario {
         Scenario::HotTransfer | Scenario::SpreadTransfer => transfers,
-        Scenario::MixedTransfer => format!("{ops} {transfers}"),
+        Scenario::MixedTransfer | Scenario::WriteHeavyTransfer => format!("{ops} {transfers}"),
         _ => ops,
     };
     let contention = if scenario.transfers() {
