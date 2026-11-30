@@ -11,8 +11,8 @@
 # measured.
 #
 # OUTSTANDING lists how many requests are kept in flight ("1 1000 10000"), and
-# CONTENTION what share of transfers, in percent, go between the same two hot
-# accounts, 0 and 1 ("0 10 50 90"). The rest go between distinct random accounts.
+# CONTENTION what share of transfers, in percent, go from a random account to
+# one hot account, 0 ("0 10 50 90"). The rest go between distinct random accounts.
 # TB_MODES is "plain", and "balance" adds a read of the balance to each
 # TigerBeetle transfer. SQLite ignores OUTSTANDING and CONTENTION.
 #

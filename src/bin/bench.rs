@@ -19,7 +19,8 @@
 //!
 //! For `spread`, `OUTSTANDING` lists how many requests to keep in flight
 //! ("1 16 256 1000 10000"), and `CONTENTION` what share of transfers, in percent,
-//! go from account 0 to account 1 instead of between random accounts ("0").
+//! go from a random account to one hot account (0) instead of between two random
+//! accounts ("0").
 //! `MAX_PENDING_LOGS` sets [`Options::max_pending_logs`] (a number, or `none`).
 //! `SAMPLE=1` prints what the database is doing four times a second.
 //! `PASS_LOGS` sets [`dimedb::SnapshotPolicy::pass_logs`], also for `recover`.
@@ -746,7 +747,8 @@ fn spread(dir: &Path, accounts: u64, seconds: u64, workload: Workload) {
                 let load = measure(&db, outstanding as usize, seconds, workload, || {
                     made += 1;
                     if workload.is_transfer() && draw() % 100 < contention {
-                        return (timed_id(made), 0, 1);
+                        let source = 1 + draw() % (accounts - 1);
+                        return (timed_id(made), source, 0);
                     }
                     let source = draw() % accounts;
                     let destination = if workload.is_transfer() {

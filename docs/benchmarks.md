@@ -84,7 +84,7 @@ bench/suite.sh   # dimeDB vs TigerBeetle; needs Docker and 4 CPUs; ~40 minutes
 
 Runs `compare-scale.sh` (in-process, 1M and 10M accounts) and `compare-http.sh`
 (over HTTP). Both accept `[repetitions] [seconds]` (defaults: `3` and `5`).
-Contention is the fraction of transfers targeting the same two hot accounts
+Contention is the fraction of transfers from random accounts to one hot account
 (`0`, `10`, `50`, `90` percent), run sequentially on the same database.
 
 | Variable | Script | Default |

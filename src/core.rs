@@ -16,7 +16,7 @@ use arc_swap::{ArcSwap, Guard};
 use crate::disk::Dir;
 use crate::log::{self, Entry, OpenError, frame_size};
 use crate::program::{Program, Verdict, Write};
-use crate::store::{self, Ids, Recorded, Store};
+use crate::store::{self, Ids, MemoryLookup, Recorded, Store};
 use crate::table::Tables;
 use crate::wire::{Encode, hash128};
 
@@ -378,6 +378,16 @@ impl<P: Program> AtomicPublisher<P> {
         }));
     }
 
+    /// Atomically swaps in a pre-built Copy-on-Write state snapshot at
+    /// `last_seq`, returning the previously published snapshot so the caller
+    /// can reclaim it off the flush path (e.g. on the allocating thread).
+    pub fn publish_snapshot_returning(&self, state: P::State, last_seq: u64) -> Arc<Snapshot<P>> {
+        self.current.swap(Arc::new(Snapshot {
+            state,
+            seq: last_seq,
+        }))
+    }
+
     /// Applies `changes` on a Copy-on-Write clone of the current published
     /// state and atomically swaps it in.
     pub fn publish(&self, changes: &[Write<P>], last_seq: u64) {
@@ -451,6 +461,13 @@ pub(crate) fn open_with_scope<P: Program, T, D: Dir + Clone + Send + Sync + 'sta
         publisher,
         store,
     })
+}
+
+/// Non-blocking outcome of [`Writer::find_with_flushed_nonblocking`].
+pub(crate) enum FindNonblocking<T, R> {
+    Result(FindResult<T, R>),
+    /// Cold Bloom filter matched; the caller should check `ids-*`/`log-*` off-lock.
+    ColdCheck(T),
 }
 
 /// Outcome of [`Writer::find_with_flushed`].
@@ -659,6 +676,58 @@ impl<P: Program, T> Writer<P, T> {
             }
         }
         Ok(FindResult::NotYet(token))
+    }
+
+    /// Non-blocking variant of [`Self::find_with_flushed`] for [`crate::Engine`].
+    ///
+    /// Never performs disk I/O under the writer lock: when `allow_cold` is true
+    /// and a cold Bloom filter matches, returns [`FindNonblocking::ColdCheck`]
+    /// so the caller can search `ids-*`/`log-*` after releasing the lock.
+    pub(crate) fn find_with_flushed_nonblocking(
+        &mut self,
+        token: T,
+        request_id: u128,
+        now_ms: u64,
+        flushed_seq: u64,
+        allow_cold: bool,
+    ) -> Result<FindNonblocking<T, P::Reply>, T> {
+        if self.batch.waiters.len() >= self.limits.max_waiters.max(1) {
+            return Err(token);
+        }
+        self.durable_seq = self.durable_seq.max(flushed_seq);
+        self.tick(now_ms);
+        match self.ids.lookup_memory(request_id) {
+            MemoryLookup::Found(seen) => {
+                if seen.seq <= flushed_seq {
+                    return Ok(FindNonblocking::Result(FindResult::Flushed(
+                        token,
+                        seen.reply.clone(),
+                    )));
+                }
+                self.batch
+                    .waiters
+                    .push((token, Outcome::Done(seen.reply.clone())));
+                return Ok(FindNonblocking::Result(FindResult::Queued));
+            }
+            MemoryLookup::ColdHit if allow_cold => {
+                return Ok(FindNonblocking::ColdCheck(token));
+            }
+            MemoryLookup::ColdHit | MemoryLookup::Absent => {}
+        }
+        if let Some(window) = self.limits.retry_window_ms {
+            let made = key_time(request_id);
+            let oldest = self.now_ms.saturating_sub(window);
+            if made < oldest.max(self.ids.horizon()) {
+                let needed_ms = self.needed_ms_for_expiry(made, window);
+                if self.full && made >= self.ids.horizon() && needed_ms > self.stored_ms {
+                    return Ok(FindNonblocking::Result(FindResult::NotYet(token)));
+                }
+                self.batch.refused_ms = self.batch.refused_ms.max(needed_ms);
+                self.batch.waiters.push((token, Outcome::KeyExpired));
+                return Ok(FindNonblocking::Result(FindResult::Queued));
+            }
+        }
+        Ok(FindNonblocking::Result(FindResult::NotYet(token)))
     }
 
     /// Judges a command and adds it to the current batch. The reply comes out

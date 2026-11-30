@@ -1,0 +1,32 @@
+# 2026-11-30T11:52:46+00:00 dimedb-wasm + DynamicEngine + shadow + live hot-swap (3s per point)
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+=== 1. Pure `check` micro-benchmark (generic host ABI, 200,000 calls) ===
+MICRO workload=debit    | native=  23.9 ns/op (  41903k/s) | wasm= 256.7 ns/op (   3896k/s, 10.8x) | wasm+fuel= 256.5 ns/op (   3899k/s, 10.7x)
+MICRO workload=transfer | native=  21.9 ns/op (  45714k/s) | wasm= 436.5 ns/op (   2291k/s, 20.0x) | wasm+fuel= 451.8 ns/op (   2214k/s, 20.7x)
+MICRO swap_module compile=6532us instantiate=28us total=6560us
+
+=== 2. End-to-end Engine benchmark (3s per point, WAL + group commit) ===
+E2E workload=debit    outstanding=1    | native=   34363 ops/s (p50=   26us) | wasm=   36697 ops/s (p50=   25us) | wasm/native=106.8%
+E2E workload=debit    outstanding=16   | native=  750951 ops/s (p50=   14us) | wasm=  484662 ops/s (p50=   31us) | wasm/native= 64.5%
+E2E workload=debit    outstanding=64   | native=  897751 ops/s (p50=   57us) | wasm=  415510 ops/s (p50=  146us) | wasm/native= 46.3%
+E2E workload=debit    outstanding=256  | native=  861542 ops/s (p50=  236us) | wasm=  450168 ops/s (p50=  562us) | wasm/native= 52.3%
+E2E workload=debit    outstanding=1000 | native=  697339 ops/s (p50= 1379us) | wasm=  461217 ops/s (p50= 2210us) | wasm/native= 66.1%
+E2E workload=transfer outstanding=1    | native=   35771 ops/s (p50=   25us) | wasm=   34519 ops/s (p50=   26us) | wasm/native= 96.5%
+E2E workload=transfer outstanding=16   | native=  589297 ops/s (p50=   24us) | wasm=  567348 ops/s (p50=   21us) | wasm/native= 96.3%
+E2E workload=transfer outstanding=64   | native=  559859 ops/s (p50=  108us) | wasm=  422071 ops/s (p50=  146us) | wasm/native= 75.4%
+E2E workload=transfer outstanding=256  | native=  624415 ops/s (p50=  407us) | wasm=  354551 ops/s (p50=  705us) | wasm/native= 56.8%
+E2E workload=transfer outstanding=1000 | native=  533524 ops/s (p50= 1821us) | wasm=  472472 ops/s (p50= 1959us) | wasm/native= 88.6%
+
+=== 3. Schema-driven DynamicEngine (JSON ↔ wire + Wasm, as embedded in Unsworn) ===
+RESULT system=dimedb-dynamic scenario=get-json ops_s=3583794 ns_op=279.0 verified=yes
+RESULT system=dimedb-dynamic scenario=retry-json ops_s=1240558 ns_op=806.1 verified=yes
+RESULT system=dimedb-dynamic scenario=call-json-debit threads=1 ops_s=31435 p50_us=28 p99_us=61 verified=yes
+RESULT system=dimedb-dynamic scenario=call-json-debit threads=16 ops_s=113832 p50_us=129 p99_us=385 verified=yes
+RESULT system=dimedb-dynamic scenario=call-json-debit threads=64 ops_s=125614 p50_us=486 p99_us=1259 verified=yes
+RESULT system=dimedb-dynamic scenario=call-json-transfer threads=1 ops_s=33144 p50_us=27 p99_us=55 verified=yes
+RESULT system=dimedb-dynamic scenario=call-json-transfer threads=16 ops_s=108065 p50_us=132 p99_us=417 verified=yes
+RESULT system=dimedb-dynamic scenario=call-json-transfer threads=64 ops_s=101104 p50_us=553 p99_us=1783 verified=yes
+
+=== 4. Shadow mode under load & live hot-swap under active traffic ===
+RESULT system=dimedb-wasm scenario=shadow-e2e outstanding=64 single_ops_s=363037 single_p50_us=164 shadow_ops_s=273008 shadow_p50_us=226 shadow_p99_us=349 ratio_pct=75.2 matches=904621 mismatches=0 verified=yes
+RESULT system=dimedb-wasm scenario=live-hotswap outstanding=64 precompile_us=9359 swap_us=196 before_p99_us=270 after_p99_us=270 after_max_us=1527 ops_during_swap=435545 verified=yes
