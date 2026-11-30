@@ -1,0 +1,23 @@
+# 2026-11-30T16:40:09+00:00 reps=3 seconds=5 accounts=10000
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# PG_CONNECTIONS=16 PG_BATCHERS=2 REDIS_CONNECTIONS=2 TB_CLIENTS=1 TB_WRITERS=1 DIMEDB_LOG_MB=64 RETRY_WINDOW_S=600
+# repetition 1, load before: 1.68 0.47 0.16
+# dimedb: 10000 accounts in 0 s
+RESULT system=dimedb accounts=10000 scenario=write-heavy-transfer connections=256 rate=0 contention=0 ops_s=111689 transfers_s=100495 p50_us=2217 p99_us=5712 p999_us=8109 max_us=14991 cpu_us=16.46 server_cores=1.84 load_cores=1.46 checked_accounts=10000 verified=yes
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 0 s
+RESULT system=tigerbeetle accounts=10000 scenario=write-heavy-transfer connections=256 rate=0 contention=0 ops_s=46393 transfers_s=41765 p50_us=3980 p99_us=26578 p999_us=37702 max_us=47871 cpu_us=27.98 server_cores=1.30 load_cores=0.81 checked_accounts=10000 verified=yes
+# repetition 2, load before: 2.02 0.66 0.23
+# dimedb: 10000 accounts in 0 s
+RESULT system=dimedb accounts=10000 scenario=write-heavy-transfer connections=256 rate=0 contention=0 ops_s=113693 transfers_s=102294 p50_us=2132 p99_us=6199 p999_us=10018 max_us=13693 cpu_us=15.90 server_cores=1.81 load_cores=1.54 checked_accounts=10000 verified=yes
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 1 s
+RESULT system=tigerbeetle accounts=10000 scenario=write-heavy-transfer connections=256 rate=0 contention=0 ops_s=44752 transfers_s=40260 p50_us=4206 p99_us=27988 p999_us=34950 max_us=53551 cpu_us=28.78 server_cores=1.29 load_cores=0.74 checked_accounts=10000 verified=yes
+# repetition 3, load before: 2.87 0.97 0.35
+# dimedb: 10000 accounts in 0 s
+RESULT system=dimedb accounts=10000 scenario=write-heavy-transfer connections=256 rate=0 contention=0 ops_s=118553 transfers_s=106717 p50_us=2041 p99_us=6222 p999_us=11097 max_us=16075 cpu_us=15.18 server_cores=1.80 load_cores=1.56 checked_accounts=10000 verified=yes
+# TigerBeetle version 0.17.9+cc1c06a, one replica, grid cache 4GiB, accounts cache 2GiB, run directly; Allocated 8097MiB during replica init; net.core.rmem_max=8388608
+# tigerbeetle: 10000 accounts in 1 s
+RESULT system=tigerbeetle accounts=10000 scenario=write-heavy-transfer connections=256 rate=0 contention=0 ops_s=45818 transfers_s=41221 p50_us=4127 p99_us=26630 p999_us=33272 max_us=40344 cpu_us=28.29 server_cores=1.30 load_cores=0.73 checked_accounts=10000 verified=yes

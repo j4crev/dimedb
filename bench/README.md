@@ -3,9 +3,17 @@
 All figures below were collected on **2026-11-30** on a 4-vCPU AMD EPYC 9354P host (Linux 6.12, 16 GiB RAM, ext4). In the tables below, **`outstanding`** is the number of concurrent in-flight requests kept open simultaneously (so `1` = sequential with no group-commit batching, while `64`–`10,000` = concurrent callers sharing `fsync` batches), and **`peak RSS`** is the process's peak physical RAM usage (Resident Set Size). Raw outputs live in [`results/`](results/):
 
 - [`2026-11-30-suite-scale-raw.txt`](results/2026-11-30-suite-scale-raw.txt) — direct in-process `dimeDB` vs. `TigerBeetle` (1M & 10M accounts, 3 reps × 5 s)
-- [`2026-11-30-suite-http-raw.txt`](results/2026-11-30-suite-http-raw.txt) — HTTP API `dimeDB` vs. `TigerBeetle` (10k accounts, 2 server vCPUs, 3 reps × 5 s)
+- [`2026-11-30-suite-http-raw.txt`](results/2026-11-30-suite-http-raw.txt) & [`2026-11-30-http-write-heavy-raw.txt`](results/2026-11-30-http-write-heavy-raw.txt) — HTTP API `dimeDB` vs. `TigerBeetle` (10k accounts, 2 server vCPUs, 3 reps × 5 s)
 - [`2026-11-30-features-raw.txt`](results/2026-11-30-features-raw.txt) — core engine, recovery, replication/feed, lookup, invariants, and capacity limits (5 s each)
 - [`2026-11-30-wasm-raw.txt`](results/2026-11-30-wasm-raw.txt) — native vs. `WasmRuntime`, schema-driven `DynamicEngine`, shadow mode under load, and live `hot_swap` (3 s/point)
+
+---
+
+## Highlights: dimeDB vs. TigerBeetle
+
+![dimeDB vs. TigerBeetle — Throughput](charts/throughput.svg)
+
+![dimeDB vs. TigerBeetle — p99 Tail Latency](charts/latency-p99.svg)
 
 ---
 
@@ -57,6 +65,7 @@ Medians of 3 runs (5 s each), server pinned to CPUs 0–1 and load generator to 
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
 | `read` | 256 | max | — | 172,413 | 1.46 ms | 2.03 ms | 86,284 | 2.85 ms | 5.35 ms |
 | `mixed-transfer` (90% R / 10% W) | 256 | max | 0% | 139,261 (14.0k W/s) | 1.58 ms | 6.16 ms | 81,025 (8.0k W/s) | 2.94 ms | 6.63 ms |
+| `write-heavy-transfer` (90% W / 10% R) | 256 | max | 0% | 113,693 (102.3k W/s) | 2.13 ms | 6.20 ms | 45,818 (41.2k W/s) | 4.13 ms | 26.63 ms |
 | `spread-transfer` | 1 | max | 0% | 3,092 | 312 µs | 530 µs | 1,648 | 580 µs | 1.09 ms |
 | `spread-transfer` | 256 | max | 0% | 111,845 | 2.17 ms | 5.46 ms | 48,982 | 3.81 ms | 31.59 ms |
 | `spread-transfer` | 256 | max | 10% | 115,856 | 2.07 ms | 5.64 ms | 48,842 | 3.64 ms | 32.31 ms |

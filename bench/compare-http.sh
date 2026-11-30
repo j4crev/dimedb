@@ -41,8 +41,9 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DATA="$ROOT/data"
 OUT=${OUT:-"$ROOT/bench/results/$(date +%F)-http-raw.txt"}
 SYSTEMS=${SYSTEMS:-"dimedb tigerbeetle"}
-LOADS=${LOADS:-"read:256:0 mixed-transfer:256:0 spread-transfer:1:0 spread-transfer:256:0
-    spread-transfer:256:0:10 spread-transfer:256:0:50 spread-transfer:256:0:90
+LOADS=${LOADS:-"read:256:0 mixed-transfer:256:0 write-heavy-transfer:256:0
+    spread-transfer:1:0 spread-transfer:256:0 spread-transfer:256:0:10
+    spread-transfer:256:0:50 spread-transfer:256:0:90
     hot-transfer:256:0 spread-transfer:256:10000"}
 PG_CONNECTIONS=${PG_CONNECTIONS:-16}
 PG_BATCHERS=${PG_BATCHERS:-2}

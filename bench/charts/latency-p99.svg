@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 576" width="760" height="576" role="img" aria-label="dimeDB vs. TigerBeetle — p99 Tail Latency">
+<style>
+  :root {
+    --bg: #ffffff;
+    --border: #e5e7eb;
+    --fg: #111827;
+    --muted: #6b7280;
+    --track: #f3f4f6;
+    --dime: #2563eb;
+    --dime-bg: rgba(37, 99, 235, 0.12);
+    --tb: #f59e0b;
+    --tb-bg: rgba(245, 158, 11, 0.15);
+    --tb-fg: #b45309;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117;
+      --border: #30363d;
+      --fg: #e6edf3;
+      --muted: #8b949e;
+      --track: #21262d;
+      --dime: #60a5fa;
+      --dime-bg: rgba(96, 165, 250, 0.16);
+      --tb: #fbbf24;
+      --tb-bg: rgba(251, 191, 36, 0.16);
+      --tb-fg: #fbbf24;
+    }
+  }
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  .card { fill: var(--bg); stroke: var(--border); stroke-width: 1; }
+  .divider { stroke: var(--border); stroke-width: 1; }
+  .title { fill: var(--fg); font-size: 16px; font-weight: 700; }
+  .dir { fill: var(--muted); font-size: 12px; font-weight: 500; }
+  .legend { fill: var(--fg); font-size: 12px; font-weight: 500; }
+  .meta { fill: var(--muted); font-size: 11.5px; }
+  .row-title { fill: var(--fg); font-size: 13px; font-weight: 600; }
+  .row-sub { fill: var(--muted); font-size: 11.5px; }
+  .sys { fill: var(--muted); font-size: 12px; font-weight: 500; }
+  .sys-dime { fill: var(--fg); font-size: 12px; font-weight: 600; }
+  .track { fill: var(--track); }
+  .fill-dime { fill: var(--dime); }
+  .fill-tb { fill: var(--tb); opacity: 0.9; }
+  .val { fill: var(--muted); font-size: 12px; }
+  .val-win { fill: var(--fg); font-size: 12px; font-weight: 700; }
+  .badge-dime-bg { fill: var(--dime-bg); }
+  .badge-dime-fg { fill: var(--dime); font-size: 11px; font-weight: 600; }
+  .badge-tb-bg { fill: var(--tb-bg); }
+  .badge-tb-fg { fill: var(--tb-fg); font-size: 11px; font-weight: 600; }
+  .footer { fill: var(--muted); font-size: 11px; }
+</style>
+<rect class="card" x="0.5" y="0.5" width="759" height="575" rx="12" />
+<text class="title" x="24" y="31">dimeDB vs. TigerBeetle — p99 Tail Latency</text>
+<text class="dir" x="736" y="31" text-anchor="end">← Lower is better</text>
+<rect class="fill-dime" x="24" y="47" width="11" height="11" rx="3" />
+<text class="legend" x="41" y="57">dimeDB (v0.5)</text>
+<rect class="fill-tb" x="142" y="47" width="11" height="11" rx="3" />
+<text class="legend" x="159" y="57">TigerBeetle (0.17.9)</text>
+<text class="meta" x="736" y="57" text-anchor="end">Medians of 3×5 s runs · 4 vCPU AMD EPYC · ext4</text>
+<line class="divider" x1="24" y1="72" x2="736" y2="72" />
+<text class="row-title" x="24" y="99">HTTP Paced Production Load (10k tx/s) <tspan class="row-sub">· p50: 0.42 ms vs 1.09 ms</tspan></text>
+<rect class="badge-dime-bg" x="603.0" y="86" width="133.0" height="18" rx="9" />
+<text class="badge-dime-fg" x="669.5" y="98.5" text-anchor="middle">dimeDB 12.8× lower</text>
+<text class="sys-dime" x="24" y="121">dimeDB</text>
+<rect class="track" x="114" y="109" width="526" height="16" rx="4" />
+<rect class="fill-dime" x="114" y="109" width="7.0" height="16" rx="4" />
+<text class="val-win mono" x="736" y="121" text-anchor="end">1.30 ms</text>
+<text class="sys" x="24" y="142">TigerBeetle</text>
+<rect class="track" x="114" y="130" width="526" height="16" rx="4" />
+<rect class="fill-tb" x="114" y="130" width="89.5" height="16" rx="4" />
+<text class="val mono" x="736" y="142" text-anchor="end">16.68 ms</text>
+<text class="row-title" x="24" y="173">HTTP Write-Heavy (90% W / 10% R) <tspan class="row-sub">· p50: 2.13 ms vs 4.13 ms</tspan></text>
+<rect class="badge-dime-bg" x="609.5" y="160" width="126.5" height="18" rx="9" />
+<text class="badge-dime-fg" x="672.8" y="172.5" text-anchor="middle">dimeDB 4.3× lower</text>
+<text class="sys-dime" x="24" y="195">dimeDB</text>
+<rect class="track" x="114" y="183" width="526" height="16" rx="4" />
+<rect class="fill-dime" x="114" y="183" width="33.3" height="16" rx="4" />
+<text class="val-win mono" x="736" y="195" text-anchor="end">6.20 ms</text>
+<text class="sys" x="24" y="216">TigerBeetle</text>
+<rect class="track" x="114" y="204" width="526" height="16" rx="4" />
+<rect class="fill-tb" x="114" y="204" width="142.9" height="16" rx="4" />
+<text class="val mono" x="736" y="216" text-anchor="end">26.63 ms</text>
+<text class="row-title" x="24" y="247">HTTP Hot-Wallet Writes (50% contention) <tspan class="row-sub">· p50: 1.90 ms vs 3.70 ms</tspan></text>
+<rect class="badge-dime-bg" x="609.5" y="234" width="126.5" height="18" rx="9" />
+<text class="badge-dime-fg" x="672.8" y="246.5" text-anchor="middle">dimeDB 5.5× lower</text>
+<text class="sys-dime" x="24" y="269">dimeDB</text>
+<rect class="track" x="114" y="257" width="526" height="16" rx="4" />
+<rect class="fill-dime" x="114" y="257" width="29.8" height="16" rx="4" />
+<text class="val-win mono" x="736" y="269" text-anchor="end">5.56 ms</text>
+<text class="sys" x="24" y="290">TigerBeetle</text>
+<rect class="track" x="114" y="278" width="526" height="16" rx="4" />
+<rect class="fill-tb" x="114" y="278" width="163.7" height="16" rx="4" />
+<text class="val mono" x="736" y="290" text-anchor="end">30.51 ms</text>
+<text class="row-title" x="24" y="321">Direct 1M Accounts (50% contention, 1k in-flight) <tspan class="row-sub">· p50: 3.59 ms vs 2.56 ms</tspan></text>
+<rect class="badge-dime-bg" x="609.5" y="308" width="126.5" height="18" rx="9" />
+<text class="badge-dime-fg" x="672.8" y="320.5" text-anchor="middle">dimeDB 7.5× lower</text>
+<text class="sys-dime" x="24" y="343">dimeDB</text>
+<rect class="track" x="114" y="331" width="526" height="16" rx="4" />
+<rect class="fill-dime" x="114" y="331" width="29.6" height="16" rx="4" />
+<text class="val-win mono" x="736" y="343" text-anchor="end">5.51 ms</text>
+<text class="sys" x="24" y="364">TigerBeetle</text>
+<rect class="track" x="114" y="352" width="526" height="16" rx="4" />
+<rect class="fill-tb" x="114" y="352" width="221.6" height="16" rx="4" />
+<text class="val mono" x="736" y="364" text-anchor="end">41.30 ms</text>
+<text class="row-title" x="24" y="395">Direct 10M Accounts (0% contention, 10k in-flight) <tspan class="row-sub">· p50: 73.19 ms vs 39.19 ms</tspan></text>
+<rect class="badge-tb-bg" x="577.0" y="382" width="159.0" height="18" rx="9" />
+<text class="badge-tb-fg" x="656.5" y="394.5" text-anchor="middle">TigerBeetle 1.3× lower</text>
+<text class="sys-dime" x="24" y="417">dimeDB</text>
+<rect class="track" x="114" y="405" width="526" height="16" rx="4" />
+<rect class="fill-dime" x="114" y="405" width="492.0" height="16" rx="4" />
+<text class="val mono" x="736" y="417" text-anchor="end">91.69 ms</text>
+<text class="sys" x="24" y="438">TigerBeetle</text>
+<rect class="track" x="114" y="426" width="526" height="16" rx="4" />
+<rect class="fill-tb" x="114" y="426" width="375.9" height="16" rx="4" />
+<text class="val-win mono" x="736" y="438" text-anchor="end">70.05 ms</text>
+<text class="row-title" x="24" y="469">Direct 10M Accounts (10% contention, 10k in-flight) <tspan class="row-sub">· p50: 70.36 ms vs 40.28 ms</tspan></text>
+<rect class="badge-tb-bg" x="577.0" y="456" width="159.0" height="18" rx="9" />
+<text class="badge-tb-fg" x="656.5" y="468.5" text-anchor="middle">TigerBeetle 1.3× lower</text>
+<text class="sys-dime" x="24" y="491">dimeDB</text>
+<rect class="track" x="114" y="479" width="526" height="16" rx="4" />
+<rect class="fill-dime" x="114" y="479" width="526.0" height="16" rx="4" />
+<text class="val mono" x="736" y="491" text-anchor="end">98.02 ms</text>
+<text class="sys" x="24" y="512">TigerBeetle</text>
+<rect class="track" x="114" y="500" width="526" height="16" rx="4" />
+<rect class="fill-tb" x="114" y="500" width="405.3" height="16" rx="4" />
+<text class="val-win mono" x="736" y="512" text-anchor="end">75.53 ms</text>
+<line class="divider" x1="24" y1="538" x2="736" y2="538" />
+<text class="footer" x="24" y="560">Lower tail latency means fewer slow requests under load</text>
+<text class="footer" x="736" y="560" text-anchor="end">bench/README.md (2026-11-30)</text>
+</svg>
