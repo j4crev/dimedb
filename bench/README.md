@@ -9,14 +9,6 @@ All figures below were collected on **2026-11-30** on a 4-vCPU AMD EPYC 9354P ho
 
 ---
 
-## Highlights: dimeDB vs. TigerBeetle
-
-![dimeDB vs. TigerBeetle — Throughput](charts/throughput.svg)
-
-![dimeDB vs. TigerBeetle — p99 Tail Latency](charts/latency-p99.svg)
-
----
-
 ## 1. Direct Scale: dimeDB vs. TigerBeetle (1M & 10M accounts)
 
 Medians of 3 runs (5 s each) running `bench/compare-scale.sh` with 0%, 10%, 50%, and 90% hot-account contention: contended transfers debit a random account (`1..N`) and credit a single hot destination account (`0`), while uncontended transfers move between two distinct random accounts. dimeDB ran with 0 housekeeper stalls across every run (1M accounts: reopen **1.45 s**, peak RSS **463 MiB**; 10M accounts: reopen **2.79 s**, peak RSS **1.77 GiB**).
