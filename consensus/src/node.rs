@@ -3,32 +3,38 @@
 //! role transitions, background housekeeping on every node, linearizable
 //! `ReadIndex` reads, `InstallSnapshot`, and cluster-wide Wasm rule hot-swap.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::future::Future;
-use std::io;
+use std::io::{self, Write as _};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use dimedb::ShipBatch;
 use dimedb::core::{Checker, Faults, Outcome, Publisher, Writer, key_time};
-use dimedb::disk::FileDir;
+use dimedb::disk::{Dir, FileDir};
 use dimedb::engine::{Lookup, LookupError, Options};
 use dimedb::log::{self, OpenError};
 use dimedb::program::Program;
 use dimedb::store::{self, IdFileCache, Ids, Recorded, Slicer, Store, Times};
 use dimedb::wire::Reader;
-use dimedb::ShipBatch;
 
 use crate::raft::{Message, RaftConfig, RaftCore, Ready, Role};
 use crate::raft_log::{NodeId, RaftPayload};
 use crate::snapshot;
 use crate::transport::{TcpTransport, TransportConfig};
+
+const MAX_INBOUND_QUEUE: usize = 512;
+const MAX_CLIENT_QUEUE: usize = 4096;
 
 /// Read consistency mode for [`ConsensusNode::read_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,8 +73,7 @@ impl fmt::Display for CallError {
 impl std::error::Error for CallError {}
 
 /// Callback that compiles a replicated Wasm rules bundle into a [`Checker<P>`].
-pub type RuleCompiler<P> =
-    Arc<dyn Fn(&[u8]) -> Result<Checker<P>, String> + Send + Sync>;
+pub type RuleCompiler<P> = Arc<dyn Fn(&[u8]) -> Result<Checker<P>, String> + Send + Sync>;
 
 /// Configuration for [`ConsensusNode::open`].
 #[derive(Clone)]
@@ -96,6 +101,9 @@ pub struct ClusterConfig<P: Program> {
     /// Optional initial checker (e.g. initial Wasm rules) to install on startup
     /// if no persisted `raft/rules.wasm` exists yet.
     pub initial_rules_wasm: Option<Vec<u8>>,
+    /// Optional per-thread schema scope for dynamic engines (`DynamicClusterNode`).
+    #[doc(hidden)]
+    pub scope: Option<store::ScopeEnter>,
 }
 
 impl<P: Program> ClusterConfig<P> {
@@ -116,6 +124,7 @@ impl<P: Program> ClusterConfig<P> {
             options: Options::default(),
             rule_compiler: None,
             initial_rules_wasm: None,
+            scope: None,
         }
     }
 }
@@ -172,8 +181,7 @@ impl<T> ReplyTarget<T> {
     }
 }
 
-enum RaftEvent<P: Program> {
-    Inbound(Message),
+enum ClientReq<P: Program> {
     Propose {
         request_id: u128,
         command: P::Command,
@@ -190,17 +198,217 @@ enum RaftEvent<P: Program> {
         wasm_bytes: Vec<u8>,
         reply: ReplyTarget<Result<(), CallError>>,
     },
+}
+
+enum ControlEvent {
     TransferLeadership {
         target: Option<NodeId>,
     },
+    SnapshotBuilt {
+        last_included_index: u64,
+        last_included_term: u64,
+        last_included_seq: u64,
+        result: io::Result<Vec<u8>>,
+    },
+    Wake,
     Shutdown,
+}
+
+enum NextEvent<P: Program> {
+    Control(ControlEvent),
+    Inbound(Message),
+    Client(ClientReq<P>),
+}
+
+struct Queues<P: Program> {
+    closed: bool,
+    control: VecDeque<ControlEvent>,
+    inbound: VecDeque<Message>,
+    client: VecDeque<ClientReq<P>>,
+}
+
+struct EventQueue<P: Program> {
+    inner: Mutex<Queues<P>>,
+    wake_cv: Condvar,
+    space_cv: Condvar,
+}
+
+impl<P: Program> EventQueue<P> {
+    fn new() -> Arc<Self> {
+        Arc::new(EventQueue {
+            inner: Mutex::new(Queues {
+                closed: false,
+                control: VecDeque::new(),
+                inbound: VecDeque::new(),
+                client: VecDeque::new(),
+            }),
+            wake_cv: Condvar::new(),
+            space_cv: Condvar::new(),
+        })
+    }
+
+    fn push_inbound(&self, msg: Message) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.closed || g.inbound.len() >= MAX_INBOUND_QUEUE {
+            // Bounded: Raft safely retries dropped RPCs on the next tick/heartbeat.
+            return;
+        }
+        g.inbound.push_back(msg);
+        drop(g);
+        self.wake_cv.notify_one();
+    }
+
+    fn push_control(&self, ev: ControlEvent) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(ev, ControlEvent::Shutdown) {
+            g.closed = true;
+            g.control.push_front(ev);
+            drop(g);
+            self.wake_cv.notify_all();
+            self.space_cv.notify_all();
+            return;
+        }
+        if g.closed {
+            return;
+        }
+        g.control.push_back(ev);
+        drop(g);
+        self.wake_cv.notify_one();
+    }
+
+    fn push_client_blocking(&self, req: ClientReq<P>) -> Result<(), ClientReq<P>> {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        while !g.closed && g.client.len() >= MAX_CLIENT_QUEUE {
+            g = self.space_cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+        if g.closed {
+            return Err(req);
+        }
+        g.client.push_back(req);
+        drop(g);
+        self.wake_cv.notify_one();
+        Ok(())
+    }
+
+    fn try_push_client(&self, req: ClientReq<P>) -> Result<(), ClientReq<P>> {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.closed || g.client.len() >= MAX_CLIENT_QUEUE {
+            return Err(req);
+        }
+        g.client.push_back(req);
+        drop(g);
+        self.wake_cv.notify_one();
+        Ok(())
+    }
+
+    fn pop_next(&self, wait: Duration, poll_only: bool) -> Option<NextEvent<P>> {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(c) = g.control.pop_front() {
+                return Some(NextEvent::Control(c));
+            }
+            // Prioritize inbound Raft RPCs over client requests so heartbeats and
+            // elections are never starved by heavy client traffic.
+            if let Some(m) = g.inbound.pop_front() {
+                return Some(NextEvent::Inbound(m));
+            }
+            if let Some(req) = g.client.pop_front() {
+                self.space_cv.notify_one();
+                return Some(NextEvent::Client(req));
+            }
+            if g.closed || poll_only || wait.is_zero() {
+                return None;
+            }
+            let (next_g, res) = self
+                .wake_cv
+                .wait_timeout(g, wait)
+                .unwrap_or_else(PoisonError::into_inner);
+            g = next_g;
+            if res.timed_out() {
+                return None;
+            }
+        }
+    }
+
+    /// Drains up to `limit` additional `Propose` requests currently at the front
+    /// of the client queue for group-commit without overtaking `ReadIndex`,
+    /// `Lookup`, or `SwapRules` barriers.
+    fn drain_batch_proposes(
+        &self,
+        out: &mut Vec<(
+            u128,
+            P::Command,
+            ReplyTarget<Result<Outcome<P::Reply>, CallError>>,
+        )>,
+        limit: usize,
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut popped = 0usize;
+        while out.len() < limit {
+            let is_propose = matches!(g.client.front(), Some(ClientReq::Propose { .. }));
+            if !is_propose {
+                break;
+            }
+            if let Some(ClientReq::Propose {
+                request_id,
+                command,
+                reply,
+            }) = g.client.pop_front()
+            {
+                out.push((request_id, command, reply));
+                popped += 1;
+            }
+        }
+        drop(g);
+        if popped > 0 {
+            self.space_cv.notify_all();
+        }
+    }
+
+    fn close_and_fail_all(&self, leader: Option<NodeId>) {
+        let (clients, _) = {
+            let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            g.closed = true;
+            let clients: Vec<_> = g.client.drain(..).collect();
+            let inbound: Vec<_> = g.inbound.drain(..).collect();
+            (clients, inbound)
+        };
+        self.wake_cv.notify_all();
+        self.space_cv.notify_all();
+        for req in clients {
+            match req {
+                ClientReq::Propose { reply, .. } => reply.send(Err(CallError::Stopped)),
+                ClientReq::Lookup { reply, .. } => reply.send(Err(LookupError::Stopped)),
+                ClientReq::ReadIndex { reply } => {
+                    let _ = leader;
+                    reply.send(Err(CallError::Stopped));
+                }
+                ClientReq::SwapRules { reply, .. } => reply.send(Err(CallError::Stopped)),
+            }
+        }
+    }
 }
 
 struct HouseState {
     generation: u64,
-    handled: u64,
+    handled: Option<u64>,
+    building: bool,
     paused: bool,
     shutdown: bool,
+}
+
+struct LookupJob<P: Program> {
+    request_id: u128,
+    reply: ReplyTarget<Result<Lookup<P::Reply>, LookupError>>,
+}
+
+struct LookupPool<P: Program> {
+    max_workers: usize,
+    max_queue: usize,
+    workers: usize,
+    idle_workers: usize,
+    closed: bool,
+    queue: VecDeque<LookupJob<P>>,
 }
 
 struct SharedState<P: Program> {
@@ -209,15 +417,21 @@ struct SharedState<P: Program> {
     file_dir: FileDir,
     published: RwLock<Publisher<P>>,
     applied_seq: AtomicU64,
-    role: AtomicU64, // 0 = Follower, 1 = Candidate, 2 = Leader
+    role: AtomicU64,      // 0 = Follower, 1 = Candidate, 2 = Leader
     leader_id: AtomicU64, // 0 = None
     stopped: AtomicBool,
+    full: AtomicBool,
+    slice_bytes: AtomicU64,
     kept_from: AtomicU64,
     now_ms: AtomicU64,
     horizon: AtomicU64,
     house: Mutex<HouseState>,
     house_cv: Condvar,
     house_idle_cv: Condvar,
+    lookup_pool: Mutex<LookupPool<P>>,
+    lookup_cv: Condvar,
+    events: Arc<EventQueue<P>>,
+    scope: Option<store::ScopeEnter>,
 }
 
 impl<P: Program> SharedState<P> {
@@ -243,12 +457,61 @@ impl<P: Program> SharedState<P> {
         let id = self.leader_id.load(Ordering::Acquire);
         if id == 0 { None } else { Some(id) }
     }
+
+    fn handled_generation(&self) -> u64 {
+        self.house
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .handled
+            .unwrap_or(0)
+    }
+}
+
+fn create_dir_private(path: &Path) -> io::Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+    let mut b = DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    b.mode(0o700);
+    b.create(path)
+}
+
+fn write_rules_wasm_durable(raft_dir_path: &Path, wasm_bytes: &[u8]) -> io::Result<()> {
+    let tmp = raft_dir_path.join("rules.wasm.tmp");
+    let dest = raft_dir_path.join("rules.wasm");
+    if tmp.exists() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts.open(&tmp)?;
+    if !wasm_bytes.is_empty() {
+        f.write_all(wasm_bytes)?;
+    }
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, &dest)?;
+    File::open(raft_dir_path)?.sync_all()
+}
+
+fn compute_disk_full<D: Dir>(dir: &D, options: &Options, last_slice_bytes: u64) -> io::Result<bool> {
+    let Some(limit) = options.disk_limit else {
+        return Ok(false);
+    };
+    let used = store::disk_use(dir)?;
+    let headroom = options
+        .log_size
+        .saturating_add(last_slice_bytes.saturating_mul(2));
+    Ok(used.saturating_add(headroom) > limit)
 }
 
 /// Live consensus-replicated dimeDB node with automatic RPO=0 failover.
 pub struct ConsensusNode<P: Program> {
     shared: Arc<SharedState<P>>,
-    tx: Sender<RaftEvent<P>>,
     transport: Option<TcpTransport>,
     raft_thread: Option<JoinHandle<()>>,
     house_thread: Option<JoinHandle<()>>,
@@ -257,9 +520,10 @@ pub struct ConsensusNode<P: Program> {
 impl<P: Program> ConsensusNode<P> {
     /// Opens or creates a consensus-replicated dimeDB node in `dir`.
     pub fn open(dir: &Path, cfg: ClusterConfig<P>) -> Result<Self, OpenError> {
-        std::fs::create_dir_all(dir)?;
+        let _open_scope = cfg.scope.as_ref().map(|f| f());
+        create_dir_private(dir)?;
         let raft_dir_path = dir.join("raft");
-        std::fs::create_dir_all(&raft_dir_path)?;
+        create_dir_private(&raft_dir_path)?;
 
         let file_dir = FileDir::open(dir)?;
         let cs = store::open_for_consensus::<P, FileDir>(
@@ -270,6 +534,7 @@ impl<P: Program> ConsensusNode<P> {
         let initial_gen = cs.store.generation();
         let initial_kept = cs.store.kept_from();
         let initial_horizon = cs.ids.horizon();
+        let initial_full = compute_disk_full(&file_dir, &cfg.options, 0)?;
         let publisher = Publisher::from_state(cs.state, cs.seq);
 
         let raft_dir = FileDir::open(&raft_dir_path)?;
@@ -278,12 +543,11 @@ impl<P: Program> ConsensusNode<P> {
         let mut raft_cfg = RaftConfig::new(cfg.node_id, peer_ids);
         raft_cfg.election_timeout_ticks = cfg.election_timeout_ticks;
         raft_cfg.heartbeat_interval_ticks = cfg.heartbeat_interval_ticks;
-        let seed = cfg
-            .node_id
-            .wrapping_mul(0x517c_c1b7_2722_0a95)
-            ^ now_ms();
+        let seed = cfg.node_id.wrapping_mul(0x517c_c1b7_2722_0a95) ^ now_ms();
         let raft = RaftCore::open(raft_dir, raft_cfg, seed)?;
 
+        let events = EventQueue::new();
+        let max_lookup_queue = cfg.options.limits.max_waiters.max(64);
         let shared = Arc::new(SharedState {
             node_id: cfg.node_id,
             dir_path: dir.to_path_buf(),
@@ -293,36 +557,48 @@ impl<P: Program> ConsensusNode<P> {
             role: AtomicU64::new(0),
             leader_id: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
+            full: AtomicBool::new(initial_full),
+            slice_bytes: AtomicU64::new(0),
             kept_from: AtomicU64::new(initial_kept),
             now_ms: AtomicU64::new(cs.now_ms),
             horizon: AtomicU64::new(initial_horizon),
             house: Mutex::new(HouseState {
                 generation: initial_gen,
-                handled: initial_gen,
+                handled: None,
+                building: false,
                 paused: false,
                 shutdown: false,
             }),
             house_cv: Condvar::new(),
             house_idle_cv: Condvar::new(),
+            lookup_pool: Mutex::new(LookupPool {
+                max_workers: cfg.options.max_concurrent_lookups.max(1),
+                max_queue: max_lookup_queue,
+                workers: 0,
+                idle_workers: 0,
+                closed: false,
+                queue: VecDeque::new(),
+            }),
+            lookup_cv: Condvar::new(),
+            events: events.clone(),
+            scope: cfg.scope.clone(),
         });
 
-        let (tx, rx) = mpsc::channel::<RaftEvent<P>>();
-
-        // Start TCP transport delivering inbound Raft RPCs into the Raft loop.
+        // Start TCP transport delivering inbound Raft RPCs into the bounded inbound queue.
         let mut tcfg = TransportConfig::new(&cfg.listen_addr, cfg.peers.clone());
         tcfg.auth_token = cfg.auth_token.clone();
-        let tx_in = tx.clone();
+        let events_in = events.clone();
         let transport = TcpTransport::start(
             tcfg,
             Arc::new(move |msg| {
-                let _ = tx_in.send(RaftEvent::Inbound(msg));
+                events_in.push_inbound(msg);
             }),
         )?;
 
         // Load persisted Wasm rules if present, otherwise initial_rules_wasm.
         let rules_file = raft_dir_path.join("rules.wasm");
         let active_wasm = if rules_file.exists() {
-            std::fs::read(&rules_file).ok()
+            Some(std::fs::read(&rules_file)?)
         } else {
             cfg.initial_rules_wasm.clone()
         };
@@ -361,7 +637,6 @@ impl<P: Program> ConsensusNode<P> {
                         tick_interval,
                         compact_threshold,
                         shared,
-                        rx,
                         outbound,
                     );
                 })?
@@ -369,7 +644,6 @@ impl<P: Program> ConsensusNode<P> {
 
         Ok(ConsensusNode {
             shared,
-            tx,
             transport: Some(transport),
             raft_thread: Some(raft_thread),
             house_thread: Some(house_thread),
@@ -428,8 +702,9 @@ impl<P: Program> ConsensusNode<P> {
             return Err(CallError::Stopped);
         }
         let (tx, rx) = mpsc::channel();
-        self.tx
-            .send(RaftEvent::Propose {
+        self.shared
+            .events
+            .push_client_blocking(ClientReq::Propose {
                 request_id,
                 command,
                 reply: ReplyTarget::Sync(tx),
@@ -448,15 +723,21 @@ impl<P: Program> ConsensusNode<P> {
         if self.is_stopped() {
             slot.resolve(Err(CallError::Stopped));
         } else if self
-            .tx
-            .send(RaftEvent::Propose {
+            .shared
+            .events
+            .try_push_client(ClientReq::Propose {
                 request_id,
                 command,
                 reply: ReplyTarget::Async(slot.clone()),
             })
             .is_err()
         {
-            slot.resolve(Err(CallError::Stopped));
+            // Fall back to blocking bounded enqueue only if not stopped; if stopped, resolve Err.
+            if self.is_stopped() {
+                slot.resolve(Err(CallError::Stopped));
+            } else {
+                slot.resolve(Ok(Outcome::Unknown));
+            }
         }
         ConsensusPending(slot)
     }
@@ -473,8 +754,9 @@ impl<P: Program> ConsensusNode<P> {
             return Err(CallError::Stopped);
         }
         let (tx, rx) = mpsc::channel();
-        self.tx
-            .send(RaftEvent::ReadIndex {
+        self.shared
+            .events
+            .push_client_blocking(ClientReq::ReadIndex {
                 reply: ReplyTarget::Sync(tx),
             })
             .map_err(|_| CallError::Stopped)?;
@@ -489,8 +771,9 @@ impl<P: Program> ConsensusNode<P> {
         if self.is_stopped() {
             slot.resolve(Err(CallError::Stopped));
         } else if self
-            .tx
-            .send(RaftEvent::ReadIndex {
+            .shared
+            .events
+            .try_push_client(ClientReq::ReadIndex {
                 reply: ReplyTarget::Async(slot.clone()),
             })
             .is_err()
@@ -518,8 +801,9 @@ impl<P: Program> ConsensusNode<P> {
             return Err(LookupError::Stopped);
         }
         let (tx, rx) = mpsc::channel();
-        self.tx
-            .send(RaftEvent::Lookup {
+        self.shared
+            .events
+            .push_client_blocking(ClientReq::Lookup {
                 request_id,
                 reply: ReplyTarget::Sync(tx),
             })
@@ -536,8 +820,9 @@ impl<P: Program> ConsensusNode<P> {
         if self.is_stopped() {
             slot.resolve(Err(LookupError::Stopped));
         } else if self
-            .tx
-            .send(RaftEvent::Lookup {
+            .shared
+            .events
+            .try_push_client(ClientReq::Lookup {
                 request_id,
                 reply: ReplyTarget::Async(slot.clone()),
             })
@@ -554,8 +839,9 @@ impl<P: Program> ConsensusNode<P> {
             return Err(CallError::Stopped);
         }
         let (tx, rx) = mpsc::channel();
-        self.tx
-            .send(RaftEvent::SwapRules {
+        self.shared
+            .events
+            .push_client_blocking(ClientReq::SwapRules {
                 wasm_bytes,
                 reply: ReplyTarget::Sync(tx),
             })
@@ -572,8 +858,9 @@ impl<P: Program> ConsensusNode<P> {
         if self.is_stopped() {
             slot.resolve(Err(CallError::Stopped));
         } else if self
-            .tx
-            .send(RaftEvent::SwapRules {
+            .shared
+            .events
+            .try_push_client(ClientReq::SwapRules {
                 wasm_bytes,
                 reply: ReplyTarget::Async(slot.clone()),
             })
@@ -587,7 +874,9 @@ impl<P: Program> ConsensusNode<P> {
     /// Initiates a graceful leadership transfer to a caught-up follower (e.g.
     /// before shutdown or rolling deploy).
     pub fn transfer_leadership(&self, target: Option<NodeId>) {
-        let _ = self.tx.send(RaftEvent::TransferLeadership { target });
+        self.shared
+            .events
+            .push_control(ControlEvent::TransferLeadership { target });
     }
 
     /// Gracefully transfers leadership (if leader), stops the node, and joins
@@ -602,7 +891,7 @@ impl<P: Program> ConsensusNode<P> {
             thread::sleep(Duration::from_millis(50));
         }
         self.shared.stopped.store(true, Ordering::Release);
-        let _ = self.tx.send(RaftEvent::Shutdown);
+        self.shared.events.push_control(ControlEvent::Shutdown);
         if let Some(t) = self.raft_thread.take() {
             let _ = t.join();
         }
@@ -622,6 +911,7 @@ impl<P: Program> ConsensusNode<P> {
         if let Some(t) = self.house_thread.take() {
             let _ = t.join();
         }
+        close_lookup_pool(&self.shared);
     }
 }
 
@@ -645,8 +935,6 @@ impl Outbound {
 }
 
 fn transport_handle(t: &TcpTransport) -> Outbound {
-    // We expose a small helper on TcpTransport via a closure? Even simpler:
-    // TcpTransport holds senders; let's use a helper method on TcpTransport.
     Outbound {
         senders: t.clone_senders(),
     }
@@ -679,6 +967,163 @@ fn latest_pending_batch<P: Program>(
     pending.get_mut(&max_idx)
 }
 
+struct HousePauseGuard<'a, P: Program>(&'a SharedState<P>);
+
+impl<P: Program> Drop for HousePauseGuard<'_, P> {
+    fn drop(&mut self) {
+        pause_housekeeper(self.0, false);
+    }
+}
+
+fn dispatch_expired_lookup<P: Program>(
+    shared: &Arc<SharedState<P>>,
+    request_id: u128,
+    outcome: Outcome<P::Reply>,
+    reply: ReplyTarget<Result<Lookup<P::Reply>, LookupError>>,
+) {
+    match outcome {
+        Outcome::Done(r) => {
+            reply.send(Ok(Lookup::Done(r)));
+            return;
+        }
+        Outcome::KeyExpired => {}
+        _ => {
+            reply.send(Err(LookupError::Stopped));
+            return;
+        }
+    }
+
+    let mut pool = shared
+        .lookup_pool
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if pool.closed || pool.queue.len() >= pool.max_queue {
+        drop(pool);
+        reply.send(Err(LookupError::Stopped));
+        return;
+    }
+    pool.queue.push_back(LookupJob { request_id, reply });
+    if pool.idle_workers == 0 && pool.workers < pool.max_workers {
+        pool.workers += 1;
+        let shared_w = shared.clone();
+        if thread::Builder::new()
+            .name(format!("dimedb-clookup-{}", shared.node_id))
+            .spawn(move || lookup_worker_loop(shared_w))
+            .is_err()
+        {
+            pool.workers -= 1;
+            if pool.workers == 0 {
+                if let Some(job) = pool.queue.pop_back() {
+                    drop(pool);
+                    job.reply.send(Err(LookupError::Stopped));
+                    return;
+                }
+            }
+        }
+    }
+    drop(pool);
+    shared.lookup_cv.notify_one();
+}
+
+struct LookupWorkerGuard<P: Program>(Arc<SharedState<P>>);
+
+impl<P: Program> Drop for LookupWorkerGuard<P> {
+    fn drop(&mut self) {
+        let mut pool = self
+            .0
+            .lookup_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pool.workers = pool.workers.saturating_sub(1);
+    }
+}
+
+fn lookup_worker_loop<P: Program>(shared: Arc<SharedState<P>>) {
+    let _scope = shared.scope.as_ref().map(|f| f());
+    let _guard = LookupWorkerGuard(shared.clone());
+    loop {
+        let job = {
+            let mut pool = shared
+                .lookup_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some(job) = pool.queue.pop_front() {
+                    break job;
+                }
+                if pool.closed {
+                    return;
+                }
+                pool.idle_workers += 1;
+                let (next_pool, wait) = shared
+                    .lookup_cv
+                    .wait_timeout(pool, Duration::from_secs(5))
+                    .unwrap_or_else(PoisonError::into_inner);
+                pool = next_pool;
+                pool.idle_workers = pool.idle_workers.saturating_sub(1);
+                if wait.timed_out() && pool.queue.is_empty() {
+                    return;
+                }
+            }
+        };
+        let ans = conclude_expired_lookup::<P>(&shared, job.request_id);
+        job.reply.send(ans);
+    }
+}
+
+fn close_lookup_pool<P: Program>(shared: &SharedState<P>) {
+    let drained: Vec<_> = {
+        let mut pool = shared
+            .lookup_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pool.closed = true;
+        pool.queue.drain(..).collect()
+    };
+    shared.lookup_cv.notify_all();
+    for job in drained {
+        job.reply.send(Err(LookupError::Stopped));
+    }
+}
+
+struct RaftLoopExitGuard<'a, P: Program> {
+    shared: &'a SharedState<P>,
+    leader_id: Option<NodeId>,
+    pending_proposals: &'a mut HashMap<u64, PendingProposal<P>>,
+    pending_reads: &'a mut HashMap<u64, ReplyTarget<Result<(), CallError>>>,
+    deferred_proposes: &'a mut Vec<(
+        u128,
+        P::Command,
+        ReplyTarget<Result<Outcome<P::Reply>, CallError>>,
+    )>,
+}
+
+impl<P: Program> Drop for RaftLoopExitGuard<'_, P> {
+    fn drop(&mut self) {
+        self.shared.stopped.store(true, Ordering::Release);
+        self.shared.events.close_and_fail_all(self.leader_id);
+        for (_, pending) in self.pending_proposals.drain() {
+            match pending {
+                PendingProposal::Batch { waiters, lookups } => {
+                    for (target, _) in waiters {
+                        target.send(Ok(Outcome::Unknown));
+                    }
+                    for (_, target, _) in lookups {
+                        target.send(Err(LookupError::Stopped));
+                    }
+                }
+                PendingProposal::RuleSwap { reply } => reply.send(Err(CallError::Stopped)),
+            }
+        }
+        for (_, reply) in self.pending_reads.drain() {
+            reply.send(Err(CallError::Stopped));
+        }
+        for (_, _, reply) in self.deferred_proposes.drain(..) {
+            reply.send(Err(CallError::Stopped));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn raft_loop<P: Program>(
     mut raft: RaftCore<FileDir>,
@@ -693,11 +1138,10 @@ fn raft_loop<P: Program>(
     tick_interval: Duration,
     compact_threshold: u64,
     shared: Arc<SharedState<P>>,
-    rx: Receiver<RaftEvent<P>>,
     outbound: Outbound,
 ) {
+    let _scope = shared.scope.as_ref().map(|f| f());
     let mut writer: Option<Writer<P, usize>> = None;
-    let mut pending_event: Option<RaftEvent<P>> = None;
     let mut deferred_proposes: Vec<(
         u128,
         P::Command,
@@ -709,21 +1153,35 @@ fn raft_loop<P: Program>(
     let mut last_applied_index = raft.snapshot_index();
     let mut last_applied_term = raft.snapshot_term();
     let mut last_compacted_index = raft.snapshot_index();
+    let mut snapshot_building = false;
+    let mut pending_snap_peers: Vec<NodeId> = Vec::new();
     let mut last_tick = std::time::Instant::now();
 
+    let house_overloaded = |store: &Store<FileDir>| -> bool {
+        options.max_pending_logs.is_some_and(|limit| {
+            store
+                .generation()
+                .saturating_sub(shared.handled_generation())
+                > limit
+        })
+    };
+
+    #[allow(clippy::too_many_arguments)]
     let process_ready = |ready: Ready,
-                             raft: &mut RaftCore<FileDir>,
-                             store: &mut Store<FileDir>,
-                             ids: &mut Ids<P::Reply>,
-                             writer: &mut Option<Writer<P, usize>>,
-                             applied_seq: &mut u64,
-                             now_ms_floor: &mut u64,
-                             last_applied_index: &mut u64,
-                             last_applied_term: &mut u64,
-                             last_compacted_index: &mut u64,
-                             active_wasm: &mut Option<Vec<u8>>,
-                             pending_proposals: &mut HashMap<u64, PendingProposal<P>>,
-                             pending_reads: &mut HashMap<u64, ReplyTarget<Result<(), CallError>>>|
+                         raft: &mut RaftCore<FileDir>,
+                         store: &mut Store<FileDir>,
+                         ids: &mut Ids<P::Reply>,
+                         writer: &mut Option<Writer<P, usize>>,
+                         applied_seq: &mut u64,
+                         now_ms_floor: &mut u64,
+                         last_applied_index: &mut u64,
+                         last_applied_term: &mut u64,
+                         last_compacted_index: &mut u64,
+                         active_wasm: &mut Option<Vec<u8>>,
+                         snapshot_building: &mut bool,
+                         pending_snap_peers: &mut Vec<NodeId>,
+                         pending_proposals: &mut HashMap<u64, PendingProposal<P>>,
+                         pending_reads: &mut HashMap<u64, ReplyTarget<Result<(), CallError>>>|
      -> bool {
         // 1. Send outbound RPCs first.
         for (peer, msg) in ready.messages {
@@ -732,55 +1190,93 @@ fn raft_loop<P: Program>(
 
         // 2. Handle snapshot installation (follower caught up via InstallSnapshot).
         if let Some(snap) = ready.install_snapshot {
-            // Drop writer, pause housekeeper, drop store, unpack snapshot, reopen store.
-            *writer = None;
-            pause_housekeeper(&shared, true);
-            // Temporarily replace store by unpacking into dir_path after closing lock.
-            // We reopen via FileDir::open after unpacking.
-            // Note: we can unpack safely because `unpack_into_dir` preserves `LOCK` and `raft/`.
-            if let Err(e) = snapshot::unpack_into_dir(&snap.data, &shared.dir_path) {
-                eprintln!("dimedb-consensus: failed to unpack snapshot: {e}");
-                shared.stopped.store(true, Ordering::Release);
-                pause_housekeeper(&shared, false);
-                return false;
-            }
-            match store::open_for_consensus::<P, FileDir>(
-                shared.file_dir.clone(),
-                options.log_size,
-                options.limits.retry_window_ms,
-            ) {
-                Ok(cs) => {
-                    *store = cs.store;
-                    *ids = cs.ids;
-                    *applied_seq = cs.seq;
-                    *now_ms_floor = cs.now_ms;
-                    *last_applied_index = snap.last_included_index;
-                    *last_applied_term = snap.last_included_term;
-                    *last_compacted_index = snap.last_included_index;
-                    {
-                        let mut pub_g = shared.published.write().expect("published poisoned");
-                        *pub_g = Publisher::from_state(cs.state, cs.seq);
-                    }
-                    shared.applied_seq.store(cs.seq, Ordering::Release);
-                    shared.now_ms.store(cs.now_ms, Ordering::Release);
-                    shared.horizon.store(ids.horizon(), Ordering::Release);
-                    shared
-                        .kept_from
-                        .store(store.kept_from(), Ordering::Release);
-                    {
-                        let mut h = shared.house.lock().unwrap_or_else(PoisonError::into_inner);
-                        h.generation = store.generation();
-                        h.handled = store.generation();
+            // Never overwrite a local store that already applied further committed state!
+            if snap.last_included_seq < *applied_seq {
+                if let Ok(fin) = raft.finish_install_snapshot(&snap, false) {
+                    for (dst, msg) in fin.messages {
+                        outbound.send(dst, msg);
                     }
                 }
-                Err(e) => {
-                    eprintln!("dimedb-consensus: failed to reopen after snapshot: {e}");
-                    shared.stopped.store(true, Ordering::Release);
-                    pause_housekeeper(&shared, false);
-                    return false;
+            } else {
+                *writer = None;
+                pause_housekeeper(&shared, true);
+                let _pause_guard = HousePauseGuard(&shared);
+
+                let unpacked = snapshot::unpack_into_dir_with_rules(&snap.data, &shared.dir_path);
+                let unpacked_wasm = match unpacked {
+                    Ok(w) => w,
+                    Err(e) => {
+                        eprintln!("dimedb-consensus: failed to unpack snapshot: {e}");
+                        if let Ok(fin) = raft.finish_install_snapshot(&snap, false) {
+                            for (dst, msg) in fin.messages {
+                                outbound.send(dst, msg);
+                            }
+                        }
+                        shared.stopped.store(true, Ordering::Release);
+                        return false;
+                    }
+                };
+                match store::open_for_consensus::<P, FileDir>(
+                    shared.file_dir.clone(),
+                    options.log_size,
+                    options.limits.retry_window_ms,
+                ) {
+                    Ok(cs) => {
+                        *store = cs.store;
+                        *ids = cs.ids;
+                        *applied_seq = cs.seq;
+                        *now_ms_floor = cs.now_ms;
+                        *active_wasm = unpacked_wasm;
+                        *last_applied_index = snap.last_included_index;
+                        *last_applied_term = snap.last_included_term;
+                        *last_compacted_index = snap.last_included_index;
+                        {
+                            let mut pub_g = shared.published.write().expect("published poisoned");
+                            *pub_g = Publisher::from_state(cs.state, cs.seq);
+                        }
+                        shared.applied_seq.store(cs.seq, Ordering::Release);
+                        shared.now_ms.store(cs.now_ms, Ordering::Release);
+                        shared.horizon.store(ids.horizon(), Ordering::Release);
+                        shared
+                            .kept_from
+                            .store(store.kept_from(), Ordering::Release);
+                        if let Ok(full) = compute_disk_full(
+                            &shared.file_dir,
+                            &options,
+                            shared.slice_bytes.load(Ordering::Relaxed),
+                        ) {
+                            shared.full.store(full, Ordering::Release);
+                        }
+                        {
+                            let mut h =
+                                shared.house.lock().unwrap_or_else(PoisonError::into_inner);
+                            h.generation = store.generation();
+                            h.handled = Some(store.generation());
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("dimedb-consensus: failed to reopen after snapshot: {e}");
+                        shared.stopped.store(true, Ordering::Release);
+                        return false;
+                    }
+                }
+                drop(_pause_guard);
+
+                // Only persist `reset_to_snapshot` in RaftStorage and ack leader
+                // AFTER `dimedb` snapshot is durably installed and reopened!
+                match raft.finish_install_snapshot(&snap, true) {
+                    Ok(fin) => {
+                        for (dst, msg) in fin.messages {
+                            outbound.send(dst, msg);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("dimedb-consensus: failed to finalize snapshot state: {e}");
+                        shared.stopped.store(true, Ordering::Release);
+                        return false;
+                    }
                 }
             }
-            pause_housekeeper(&shared, false);
         }
 
         // 3. Apply newly committed Raft log entries in strict index order.
@@ -803,13 +1299,16 @@ fn raft_loop<P: Program>(
                         shared.stopped.store(true, Ordering::Release);
                         return false;
                     }
+                    if let Some(w) = writer.as_mut() {
+                        w.set_stored_ms(store.stored_ms());
+                    }
                 }
                 RaftPayload::RuleSwap(wasm_bytes) => {
-                    // Persist rules.wasm atomically so restarts keep committed rules.
-                    let tmp = raft_dir_path.join("rules.wasm.tmp");
-                    let dest = raft_dir_path.join("rules.wasm");
-                    let _ = std::fs::write(&tmp, &wasm_bytes)
-                        .and_then(|_| std::fs::rename(&tmp, &dest));
+                    if let Err(e) = write_rules_wasm_durable(&raft_dir_path, &wasm_bytes) {
+                        eprintln!("dimedb-consensus: failed to persist rules.wasm: {e}");
+                        shared.stopped.store(true, Ordering::Release);
+                        return false;
+                    }
                     *active_wasm = Some(wasm_bytes.clone());
                     if let (Some(w), Some(compiler)) = (writer.as_mut(), rule_compiler.as_ref())
                         && let Ok(checker) = compiler(&wasm_bytes)
@@ -826,8 +1325,7 @@ fn raft_loop<P: Program>(
                             target.send(Ok(outcome));
                         }
                         for (req_id, target, outcome) in lookups {
-                            let ans = conclude_lookup::<P>(&shared, req_id, outcome);
-                            target.send(ans);
+                            dispatch_expired_lookup(&shared, req_id, outcome, target);
                         }
                     }
                     PendingProposal::RuleSwap { reply } => {
@@ -839,9 +1337,12 @@ fn raft_loop<P: Program>(
 
         // 4. Compact Raft log once enough committed entries are safely in dimedb.
         if *last_applied_index >= last_compacted_index.saturating_add(compact_threshold) {
-            if raft.compact_log(*last_applied_index, *applied_seq).is_ok() {
-                *last_compacted_index = *last_applied_index;
+            if let Err(e) = raft.compact_log(*last_applied_index, *applied_seq) {
+                eprintln!("dimedb-consensus: failed to compact raft log: {e}");
+                shared.stopped.store(true, Ordering::Release);
+                return false;
             }
+            *last_compacted_index = *last_applied_index;
         }
 
         // 5. Handle ReadIndex completions & failures.
@@ -860,8 +1361,8 @@ fn raft_loop<P: Program>(
         if let Some((new_role, new_leader)) = ready.role_changed {
             shared.set_role(new_role, new_leader);
             if new_role != Role::Leader {
-                // Step-down: drop speculative Writer and fail in-flight proposals.
                 *writer = None;
+                pending_snap_peers.clear();
                 for (_, pending) in pending_proposals.drain() {
                     match pending {
                         PendingProposal::Batch { waiters, lookups } => {
@@ -900,6 +1401,8 @@ fn raft_loop<P: Program>(
                 store.max_batch(),
                 options.limits,
             );
+            w.set_stored_ms(store.stored_ms());
+            w.set_full(shared.full.load(Ordering::Acquire));
             if let (Some(wasm), Some(compiler)) = (active_wasm.as_ref(), rule_compiler.as_ref())
                 && let Ok(checker) = compiler(wasm)
             {
@@ -908,20 +1411,52 @@ fn raft_loop<P: Program>(
             *writer = Some(w);
         }
 
-        // 7. Handle InstallSnapshot requests for lagging followers.
+        // 7. Offload InstallSnapshot bundle creation onto a background thread
+        //    with housekeeper paused during `store::backup` so `raft_loop` never
+        //    stalls heartbeats and `prune()` never races with `backup()`.
         for peer in ready.need_snapshot_for {
-            if let Ok(bundle) =
-                create_snapshot_bundle(&shared.dir_path, &shared.file_dir, store, *applied_seq)
-            {
-                let snap_ready = raft.send_snapshot(
-                    peer,
-                    *last_applied_index,
-                    *last_applied_term,
-                    *applied_seq,
-                    bundle,
-                );
-                for (dst, msg) in snap_ready.messages {
-                    outbound.send(dst, msg);
+            if !pending_snap_peers.contains(&peer) {
+                pending_snap_peers.push(peer);
+            }
+        }
+        if !*snapshot_building && !pending_snap_peers.is_empty() && raft.role() == Role::Leader {
+            pause_housekeeper(&shared, true);
+            match store.rotate(*applied_seq + 1) {
+                Ok(()) => {
+                    let up_to_gen = store.generation();
+                    let snap_idx = *last_applied_index;
+                    let snap_term = *last_applied_term;
+                    let snap_seq = *applied_seq;
+                    let wasm_copy = active_wasm.clone();
+                    let shared_bg = shared.clone();
+                    if thread::Builder::new()
+                        .name(format!("dimedb-raft-snap-{}", shared.node_id))
+                        .spawn(move || {
+                            let res = build_snapshot_bundle_bg(
+                                &shared_bg,
+                                up_to_gen,
+                                wasm_copy.as_deref(),
+                            );
+                            shared_bg.events.push_control(ControlEvent::SnapshotBuilt {
+                                last_included_index: snap_idx,
+                                last_included_term: snap_term,
+                                last_included_seq: snap_seq,
+                                result: res,
+                            });
+                        })
+                        .is_ok()
+                    {
+                        *snapshot_building = true;
+                    } else {
+                        notify_housekeeper(&shared, up_to_gen);
+                        pause_housekeeper(&shared, false);
+                    }
+                }
+                Err(e) => {
+                    pause_housekeeper(&shared, false);
+                    eprintln!("dimedb-consensus: failed to rotate log for snapshot: {e}");
+                    shared.stopped.store(true, Ordering::Release);
+                    return false;
                 }
             }
         }
@@ -930,14 +1465,29 @@ fn raft_loop<P: Program>(
     };
 
     loop {
-        // Drain any proposals buffered while waiting for the new leader's Noop to commit
-        // or spilled from a full batch.
-        if !deferred_proposes.is_empty() {
-            if raft.role() != Role::Leader {
+        if shared.stopped.load(Ordering::Acquire) {
+            break;
+        }
+
+        // Drain any proposals buffered while waiting for the new leader's Noop,
+        // full batch, or housekeeper backpressure.
+        let can_drain_deferred = !deferred_proposes.is_empty()
+            && (raft.role() != Role::Leader
+                || raft.is_transferring()
+                || (writer.is_some() && !house_overloaded(&store)));
+        if can_drain_deferred {
+            if raft.role() != Role::Leader || raft.is_transferring() {
+                let lid = if raft.is_transferring() {
+                    None
+                } else {
+                    raft.leader_id()
+                };
                 for (_, _, reply) in deferred_proposes.drain(..) {
-                    reply.send(Err(CallError::NotLeader(raft.leader_id())));
+                    reply.send(Err(CallError::NotLeader(lid)));
                 }
             } else if let Some(w) = writer.as_mut() {
+                w.set_stored_ms(store.stored_ms());
+            w.set_full(shared.full.load(Ordering::Acquire));
                 let now = now_ms();
                 let mut batch_replies: Vec<
                     Option<ReplyTarget<Result<Outcome<P::Reply>, CallError>>>,
@@ -1008,209 +1558,252 @@ fn raft_loop<P: Program>(
                                     &mut last_applied_term,
                                     &mut last_compacted_index,
                                     &mut active_wasm,
+                                    &mut snapshot_building,
+                                    &mut pending_snap_peers,
                                     &mut pending_proposals,
                                     &mut pending_reads,
                                 ) {
-                                    return;
+                                    break;
                                 }
                             }
-                            _ => {
+                            Ok((None, _)) => {
+                                // Reset speculative writer so rejected batch never leaves a seq gap!
+                                writer = None;
                                 for (target, _) in waiters {
                                     target.send(Err(CallError::NotLeader(raft.leader_id())));
                                 }
+                            }
+                            Err(e) => {
+                                eprintln!("dimedb-consensus: propose error: {e}");
+                                for (target, _) in waiters {
+                                    target.send(Ok(Outcome::Unknown));
+                                }
+                                shared.stopped.store(true, Ordering::Release);
+                                break;
                             }
                         }
                     }
                 }
             }
         }
-        let ev = if let Some(ev) = pending_event.take() {
-            Some(ev)
-        } else if !deferred_proposes.is_empty() && writer.is_some() {
-            match rx.try_recv() {
-                Ok(ev) => Some(ev),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => return,
-            }
-        } else {
-            let elapsed = last_tick.elapsed();
-            let wait = tick_interval.saturating_sub(elapsed);
-            match rx.recv_timeout(wait) {
-                Ok(ev) => Some(ev),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            }
-        };
+
+        let poll_only =
+            !deferred_proposes.is_empty() && writer.is_some() && !house_overloaded(&store);
+        let elapsed = last_tick.elapsed();
+        let wait = tick_interval.saturating_sub(elapsed);
+        let ev = shared.events.pop_next(wait, poll_only);
 
         if let Some(ev) = ev {
             match ev {
-                RaftEvent::Shutdown => return,
-                RaftEvent::Inbound(msg) => {
-                    match raft.step(msg) {
-                        Ok(ready) => {
-                            if !process_ready(
-                                ready,
-                                &mut raft,
-                                &mut store,
-                                &mut ids,
-                                &mut writer,
-                                &mut applied_seq,
-                                &mut now_ms_floor,
-                                &mut last_applied_index,
-                                &mut last_applied_term,
-                                &mut last_compacted_index,
-                                &mut active_wasm,
-                                &mut pending_proposals,
-                                &mut pending_reads,
-                            ) {
-                                return;
+                NextEvent::Control(ControlEvent::Shutdown) => break,
+                NextEvent::Control(ControlEvent::Wake) => {}
+                NextEvent::Control(ControlEvent::TransferLeadership { target }) => {
+                    let ready = raft.transfer_leadership(target);
+                    if !process_ready(
+                        ready,
+                        &mut raft,
+                        &mut store,
+                        &mut ids,
+                        &mut writer,
+                        &mut applied_seq,
+                        &mut now_ms_floor,
+                        &mut last_applied_index,
+                        &mut last_applied_term,
+                        &mut last_compacted_index,
+                        &mut active_wasm,
+                        &mut snapshot_building,
+                        &mut pending_snap_peers,
+                        &mut pending_proposals,
+                        &mut pending_reads,
+                    ) {
+                        break;
+                    }
+                }
+                NextEvent::Control(ControlEvent::SnapshotBuilt {
+                    last_included_index: snap_idx,
+                    last_included_term: snap_term,
+                    last_included_seq: snap_seq,
+                    result,
+                }) => {
+                    snapshot_building = false;
+                    let peers: Vec<NodeId> = pending_snap_peers.drain(..).collect();
+                    match result {
+                        Ok(bundle) if raft.role() == Role::Leader => {
+                            for peer in peers {
+                                let snap_ready = raft.send_snapshot(
+                                    peer,
+                                    snap_idx,
+                                    snap_term,
+                                    snap_seq,
+                                    bundle.clone(),
+                                );
+                                for (dst, msg) in snap_ready.messages {
+                                    outbound.send(dst, msg);
+                                }
                             }
                         }
+                        Ok(_) => {}
                         Err(e) => {
-                            eprintln!("dimedb-consensus: raft step error: {e}");
-                            shared.stopped.store(true, Ordering::Release);
-                            return;
+                            eprintln!("dimedb-consensus: snapshot build failed: {e}");
                         }
                     }
                 }
-                RaftEvent::Propose {
+                NextEvent::Inbound(msg) => match raft.step(msg) {
+                    Ok(ready) => {
+                        if !process_ready(
+                            ready,
+                            &mut raft,
+                            &mut store,
+                            &mut ids,
+                            &mut writer,
+                            &mut applied_seq,
+                            &mut now_ms_floor,
+                            &mut last_applied_index,
+                            &mut last_applied_term,
+                            &mut last_compacted_index,
+                            &mut active_wasm,
+                            &mut snapshot_building,
+                            &mut pending_snap_peers,
+                            &mut pending_proposals,
+                            &mut pending_reads,
+                        ) {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("dimedb-consensus: raft step error: {e}");
+                        shared.stopped.store(true, Ordering::Release);
+                        break;
+                    }
+                },
+                NextEvent::Client(ClientReq::Propose {
                     request_id,
                     command,
                     reply,
-                } => {
+                }) => {
                     if raft.role() != Role::Leader || raft.is_transferring() {
-                        reply.send(Err(CallError::NotLeader(raft.leader_id())));
-                        continue;
-                    }
-                    if writer.is_none() {
-                        // Leader's Noop is still committing (~1 RTT); buffer briefly.
-                        deferred_proposes.push((request_id, command, reply));
-                        continue;
-                    }
-                    let Some(w) = writer.as_mut() else {
-                        reply.send(Err(CallError::NotLeader(raft.leader_id())));
-                        continue;
-                    };
-                    // Group-commit: collect this proposal + any queued proposals!
-                    let mut batch_replies: Vec<Option<ReplyTarget<Result<Outcome<P::Reply>, CallError>>>> =
-                        Vec::new();
-                    let mut queued = vec![(request_id, command, reply)];
-                    while queued.len() < 1024 {
-                        match rx.try_recv() {
-                            Ok(RaftEvent::Propose {
-                                request_id,
-                                command,
-                                reply,
-                            }) => queued.push((request_id, command, reply)),
-                            Ok(RaftEvent::Shutdown) => {
-                                for (_, _, r) in queued {
-                                    r.send(Err(CallError::Stopped));
-                                }
-                                return;
-                            }
-                            Ok(other) => {
-                                // Preserve non-propose events for the next loop iteration so
-                                // Inbound Raft RPCs run full `process_ready` and reads/lookups/
-                                // rule-swaps are never dropped.
-                                pending_event = Some(other);
-                                break;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-
-                    let now = now_ms();
-                    for (req_id, cmd, rep) in queued {
-                        let idx = batch_replies.len();
-                        batch_replies.push(Some(rep));
-                        match w.submit_with_flushed(idx, req_id, &cmd, now, applied_seq) {
-                            Ok(None) => {}
-                            Ok(Some((i, outcome))) => {
-                                if let Some(target) = batch_replies[i].take() {
-                                    target.send(Ok(outcome));
-                                }
-                            }
-                            Err(i) => {
-                                if let Some(target) = batch_replies[i].take() {
-                                    deferred_proposes.push((req_id, cmd, target));
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(batch) = w.take_batch() {
-                        let parts = batch.into_parts();
-                        let need_clock_barrier = parts.refused_ms > store.stored_ms();
-                        let mut waiters = Vec::with_capacity(parts.waiters.len());
-                        for (i, outcome) in parts.waiters {
-                            if let Some(target) = batch_replies[i].take() {
-                                waiters.push((target, outcome));
-                            }
-                        }
-                        if parts.count == 0 && !need_clock_barrier {
-                            if let Some(PendingProposal::Batch {
-                                waiters: in_flight, ..
-                            }) = latest_pending_batch(&mut pending_proposals)
-                            {
-                                in_flight.extend(waiters);
-                            } else {
-                                for (target, outcome) in waiters {
-                                    target.send(Ok(outcome));
-                                }
-                            }
+                        let lid = if raft.is_transferring() {
+                            None
                         } else {
-                            let ship = ShipBatch {
-                                first_seq: parts.first_seq,
-                                count: parts.count,
-                                time_ms: parts.time_ms.max(parts.refused_ms),
-                                payload: parts.payload,
-                            };
-                            match raft.propose(RaftPayload::Batch(ship)) {
-                                Ok((Some(raft_idx), ready)) => {
-                                    pending_proposals.insert(
-                                        raft_idx,
-                                        PendingProposal::Batch {
-                                            waiters,
-                                            lookups: Vec::new(),
-                                        },
-                                    );
-                                    if !process_ready(
-                                        ready,
-                                        &mut raft,
-                                        &mut store,
-                                        &mut ids,
-                                        &mut writer,
-                                        &mut applied_seq,
-                                        &mut now_ms_floor,
-                                        &mut last_applied_index,
-                                        &mut last_applied_term,
-                                        &mut last_compacted_index,
-                                        &mut active_wasm,
-                                        &mut pending_proposals,
-                                        &mut pending_reads,
-                                    ) {
-                                        return;
+                            raft.leader_id()
+                        };
+                        reply.send(Err(CallError::NotLeader(lid)));
+                    } else if writer.is_none() || house_overloaded(&store) {
+                        deferred_proposes.push((request_id, command, reply));
+                        if house_overloaded(&store) {
+                            notify_housekeeper(&shared, store.generation());
+                        }
+                    } else if let Some(w) = writer.as_mut() {
+                        w.set_stored_ms(store.stored_ms());
+            w.set_full(shared.full.load(Ordering::Acquire));
+                        let mut batch_replies: Vec<
+                            Option<ReplyTarget<Result<Outcome<P::Reply>, CallError>>>,
+                        > = Vec::new();
+                        let mut queued = vec![(request_id, command, reply)];
+                        shared.events.drain_batch_proposes(&mut queued, 1024);
+
+                        let now = now_ms();
+                        for (req_id, cmd, rep) in queued {
+                            let idx = batch_replies.len();
+                            batch_replies.push(Some(rep));
+                            match w.submit_with_flushed(idx, req_id, &cmd, now, applied_seq) {
+                                Ok(None) => {}
+                                Ok(Some((i, outcome))) => {
+                                    if let Some(target) = batch_replies[i].take() {
+                                        target.send(Ok(outcome));
                                     }
                                 }
-                                Ok((None, _)) => {
-                                    for (target, _) in waiters {
-                                        target.send(Err(CallError::NotLeader(raft.leader_id())));
+                                Err(i) => {
+                                    if let Some(target) = batch_replies[i].take() {
+                                        deferred_proposes.push((req_id, cmd, target));
                                     }
                                 }
-                                Err(e) => {
-                                    eprintln!("dimedb-consensus: propose error: {e}");
-                                    for (target, _) in waiters {
-                                        target.send(Ok(Outcome::Unknown));
+                            }
+                        }
+
+                        if let Some(batch) = w.take_batch() {
+                            let parts = batch.into_parts();
+                            let need_clock_barrier = parts.refused_ms > store.stored_ms();
+                            let mut waiters = Vec::with_capacity(parts.waiters.len());
+                            for (i, outcome) in parts.waiters {
+                                if let Some(target) = batch_replies[i].take() {
+                                    waiters.push((target, outcome));
+                                }
+                            }
+                            if parts.count == 0 && !need_clock_barrier {
+                                if let Some(PendingProposal::Batch {
+                                    waiters: in_flight, ..
+                                }) = latest_pending_batch(&mut pending_proposals)
+                                {
+                                    in_flight.extend(waiters);
+                                } else {
+                                    for (target, outcome) in waiters {
+                                        target.send(Ok(outcome));
                                     }
-                                    shared.stopped.store(true, Ordering::Release);
-                                    return;
+                                }
+                            } else {
+                                let ship = ShipBatch {
+                                    first_seq: parts.first_seq,
+                                    count: parts.count,
+                                    time_ms: parts.time_ms.max(parts.refused_ms),
+                                    payload: parts.payload,
+                                };
+                                match raft.propose(RaftPayload::Batch(ship)) {
+                                    Ok((Some(raft_idx), ready)) => {
+                                        pending_proposals.insert(
+                                            raft_idx,
+                                            PendingProposal::Batch {
+                                                waiters,
+                                                lookups: Vec::new(),
+                                            },
+                                        );
+                                        if !process_ready(
+                                            ready,
+                                            &mut raft,
+                                            &mut store,
+                                            &mut ids,
+                                            &mut writer,
+                                            &mut applied_seq,
+                                            &mut now_ms_floor,
+                                            &mut last_applied_index,
+                                            &mut last_applied_term,
+                                            &mut last_compacted_index,
+                                            &mut active_wasm,
+                                            &mut snapshot_building,
+                                            &mut pending_snap_peers,
+                                            &mut pending_proposals,
+                                            &mut pending_reads,
+                                        ) {
+                                            break;
+                                        }
+                                    }
+                                    Ok((None, _)) => {
+                                        writer = None;
+                                        for (target, _) in waiters {
+                                            target
+                                                .send(Err(CallError::NotLeader(raft.leader_id())));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!("dimedb-consensus: propose error: {e}");
+                                        for (target, _) in waiters {
+                                            target.send(Ok(Outcome::Unknown));
+                                        }
+                                        shared.stopped.store(true, Ordering::Release);
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                RaftEvent::Lookup { request_id, reply } => {
-                    if let Some(w) = writer.as_mut() {
+                NextEvent::Client(ClientReq::Lookup { request_id, reply }) => {
+                    if raft.role() == Role::Leader
+                        && !raft.is_transferring()
+                        && let Some(w) = writer.as_mut()
+                    {
+                        w.set_stored_ms(store.stored_ms());
+            w.set_full(shared.full.load(Ordering::Acquire));
                         let now = now_ms();
                         match w.find_with_flushed(0, request_id, now, applied_seq) {
                             Ok(dimedb::core::FindResult::Flushed(_, r)) => {
@@ -1235,9 +1828,12 @@ fn raft_loop<P: Program>(
                                         {
                                             in_flight.push((request_id, reply, outcome));
                                         } else {
-                                            let ans =
-                                                conclude_lookup::<P>(&shared, request_id, outcome);
-                                            reply.send(ans);
+                                            dispatch_expired_lookup(
+                                                &shared,
+                                                request_id,
+                                                outcome,
+                                                reply,
+                                            );
                                         }
                                     } else {
                                         let ship = ShipBatch {
@@ -1267,13 +1863,18 @@ fn raft_loop<P: Program>(
                                                     &mut last_applied_term,
                                                     &mut last_compacted_index,
                                                     &mut active_wasm,
+                                                    &mut snapshot_building,
+                                                    &mut pending_snap_peers,
                                                     &mut pending_proposals,
                                                     &mut pending_reads,
                                                 ) {
-                                                    return;
+                                                    break;
                                                 }
                                             }
-                                            _ => reply.send(Err(LookupError::Stopped)),
+                                            _ => {
+                                                writer = None;
+                                                reply.send(Err(LookupError::Stopped));
+                                            }
                                         }
                                     }
                                 }
@@ -1281,28 +1882,32 @@ fn raft_loop<P: Program>(
                             Err(_) => reply.send(Err(LookupError::Stopped)),
                         }
                     } else {
-                        // Follower local lookup against committed warm Ids + disk.
+                        // Follower (or transferring leader) local lookup against committed warm Ids + disk pool.
                         if let Some(seen) = ids.get(request_id) {
                             reply.send(Ok(Lookup::Done(seen.reply.clone())));
                         } else {
                             let now = now_ms().max(now_ms_floor);
                             let expired = options.limits.retry_window_ms.is_some_and(|w| {
-                                key_time(request_id) < now.saturating_sub(w).max(ids.horizon())
+                                // Only report definitive `Never` on a follower when `stored_ms`
+                                // already guarantees expiry across restarts; otherwise `NotYet`.
+                                let durable_oldest = store.stored_ms().saturating_sub(w).max(ids.horizon());
+                                let _ = now;
+                                key_time(request_id) < durable_oldest
                             });
                             if expired {
-                                let ans = conclude_lookup::<P>(
+                                dispatch_expired_lookup(
                                     &shared,
                                     request_id,
                                     Outcome::KeyExpired,
+                                    reply,
                                 );
-                                reply.send(ans);
                             } else {
                                 reply.send(Ok(Lookup::NotYet));
                             }
                         }
                     }
                 }
-                RaftEvent::ReadIndex { reply } => {
+                NextEvent::Client(ClientReq::ReadIndex { reply }) => {
                     let rid = next_read_id;
                     next_read_id += 1;
                     let (ok, ready) = raft.read_index(rid);
@@ -1322,68 +1927,61 @@ fn raft_loop<P: Program>(
                             &mut last_applied_term,
                             &mut last_compacted_index,
                             &mut active_wasm,
+                            &mut snapshot_building,
+                            &mut pending_snap_peers,
                             &mut pending_proposals,
                             &mut pending_reads,
                         ) {
-                            return;
+                            break;
                         }
                     }
                 }
-                RaftEvent::SwapRules { wasm_bytes, reply } => {
+                NextEvent::Client(ClientReq::SwapRules { wasm_bytes, reply }) => {
                     if raft.role() != Role::Leader || raft.is_transferring() {
-                        reply.send(Err(CallError::NotLeader(raft.leader_id())));
-                        continue;
-                    }
-                    // Validate compilation before proposing to Raft!
-                    if let Some(compiler) = rule_compiler.as_ref()
+                        let lid = if raft.is_transferring() {
+                            None
+                        } else {
+                            raft.leader_id()
+                        };
+                        reply.send(Err(CallError::NotLeader(lid)));
+                    } else if let Some(compiler) = rule_compiler.as_ref()
                         && let Err(e) = compiler(&wasm_bytes)
                     {
                         reply.send(Err(CallError::InvalidRules(e)));
-                        continue;
-                    }
-                    match raft.propose(RaftPayload::RuleSwap(wasm_bytes)) {
-                        Ok((Some(raft_idx), ready)) => {
-                            pending_proposals.insert(raft_idx, PendingProposal::RuleSwap { reply });
-                            if !process_ready(
-                                ready,
-                                &mut raft,
-                                &mut store,
-                                &mut ids,
-                                &mut writer,
-                                &mut applied_seq,
-                                &mut now_ms_floor,
-                                &mut last_applied_index,
-                                &mut last_applied_term,
-                                &mut last_compacted_index,
-                                &mut active_wasm,
-                                &mut pending_proposals,
-                                &mut pending_reads,
-                            ) {
-                                return;
+                    } else {
+                        match raft.propose(RaftPayload::RuleSwap(wasm_bytes)) {
+                            Ok((Some(raft_idx), ready)) => {
+                                pending_proposals
+                                    .insert(raft_idx, PendingProposal::RuleSwap { reply });
+                                if !process_ready(
+                                    ready,
+                                    &mut raft,
+                                    &mut store,
+                                    &mut ids,
+                                    &mut writer,
+                                    &mut applied_seq,
+                                    &mut now_ms_floor,
+                                    &mut last_applied_index,
+                                    &mut last_applied_term,
+                                    &mut last_compacted_index,
+                                    &mut active_wasm,
+                                    &mut snapshot_building,
+                                    &mut pending_snap_peers,
+                                    &mut pending_proposals,
+                                    &mut pending_reads,
+                                ) {
+                                    break;
+                                }
+                            }
+                            Ok((None, _)) => {
+                                reply.send(Err(CallError::NotLeader(raft.leader_id())))
+                            }
+                            Err(_) => {
+                                shared.stopped.store(true, Ordering::Release);
+                                reply.send(Err(CallError::Stopped));
+                                break;
                             }
                         }
-                        Ok((None, _)) => reply.send(Err(CallError::NotLeader(raft.leader_id()))),
-                        Err(_) => reply.send(Err(CallError::Stopped)),
-                    }
-                }
-                RaftEvent::TransferLeadership { target } => {
-                    let ready = raft.transfer_leadership(target);
-                    if !process_ready(
-                        ready,
-                        &mut raft,
-                        &mut store,
-                        &mut ids,
-                        &mut writer,
-                        &mut applied_seq,
-                        &mut now_ms_floor,
-                        &mut last_applied_index,
-                        &mut last_applied_term,
-                        &mut last_compacted_index,
-                        &mut active_wasm,
-                        &mut pending_proposals,
-                        &mut pending_reads,
-                    ) {
-                        return;
                     }
                 }
             }
@@ -1405,20 +2003,30 @@ fn raft_loop<P: Program>(
                         &mut last_applied_term,
                         &mut last_compacted_index,
                         &mut active_wasm,
+                        &mut snapshot_building,
+                        &mut pending_snap_peers,
                         &mut pending_proposals,
                         &mut pending_reads,
                     ) {
-                        return;
+                        break;
                     }
                 }
                 Err(e) => {
                     eprintln!("dimedb-consensus: raft tick error: {e}");
                     shared.stopped.store(true, Ordering::Release);
-                    return;
+                    break;
                 }
             }
         }
     }
+
+    let _cleanup = RaftLoopExitGuard {
+        shared: &shared,
+        leader_id: raft.leader_id(),
+        pending_proposals: &mut pending_proposals,
+        pending_reads: &mut pending_reads,
+        deferred_proposes: &mut deferred_proposes,
+    };
 }
 
 fn apply_committed_batch<P: Program>(
@@ -1431,8 +2039,6 @@ fn apply_committed_batch<P: Program>(
     batch: &ShipBatch,
 ) -> Result<(), OpenError> {
     if batch.count == 0 {
-        // Clock barrier (`refused_ms`) frame: persist time_ms so restarts/failovers
-        // never move the clock floor backward.
         if batch.time_ms > store.stored_ms() {
             store.append(*applied_seq + 1, 0, &[], batch.time_ms)?;
         }
@@ -1462,9 +2068,7 @@ fn apply_committed_batch<P: Program>(
     let mut decoded_ids = Vec::with_capacity(batch.count as usize);
     for expected_seq in (batch.first_seq..).take(batch.count as usize) {
         let entry = log::decode_entry::<P>(&mut r).ok_or_else(|| {
-            OpenError::Corrupt(format!(
-                "unreadable committed entry at seq {expected_seq}"
-            ))
+            OpenError::Corrupt(format!("unreadable committed entry at seq {expected_seq}"))
         })?;
         if entry.seq != expected_seq {
             return Err(OpenError::Corrupt(format!(
@@ -1508,48 +2112,43 @@ fn apply_committed_batch<P: Program>(
     Ok(())
 }
 
-fn conclude_lookup<P: Program>(
+fn conclude_expired_lookup<P: Program>(
     shared: &SharedState<P>,
     request_id: u128,
-    outcome: Outcome<P::Reply>,
 ) -> Result<Lookup<P::Reply>, LookupError> {
-    match outcome {
-        Outcome::Done(r) => Ok(Lookup::Done(r)),
-        Outcome::KeyExpired => {
-            if let Some((_, reply)) =
-                store::find::<P, FileDir>(&shared.file_dir, request_id, Faults::default())
-                    .map_err(LookupError::Files)?
-            {
-                return Ok(Lookup::Done(reply));
-            }
-            let kept_from = shared.kept_from.load(Ordering::SeqCst);
-            Ok(if key_time(request_id) >= kept_from {
-                Lookup::Never
-            } else {
-                Lookup::Forgotten
-            })
-        }
-        _ => Err(LookupError::Stopped),
+    if let Some((_, reply)) =
+        store::find::<P, FileDir>(&shared.file_dir, request_id, Faults::default())
+            .map_err(LookupError::Files)?
+    {
+        return Ok(Lookup::Done(reply));
     }
+    let kept_from = shared.kept_from.load(Ordering::SeqCst);
+    Ok(if key_time(request_id) >= kept_from {
+        Lookup::Never
+    } else {
+        Lookup::Forgotten
+    })
 }
 
-fn create_snapshot_bundle(
-    dir_path: &Path,
-    src: &FileDir,
-    store: &mut Store<FileDir>,
-    applied_seq: u64,
+fn build_snapshot_bundle_bg<P: Program>(
+    shared: &SharedState<P>,
+    up_to_gen: u64,
+    active_wasm: Option<&[u8]>,
 ) -> io::Result<Vec<u8>> {
-    // Rotate so all committed batches in the active log are closed and copied by backup().
-    store.rotate(applied_seq + 1)?;
-    let tmp_dir = dir_path.join("raft").join("snap_export.tmp");
-    if tmp_dir.exists() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
-    let dst = FileDir::open(&tmp_dir)?;
-    let res = store::backup(src, &dst, store.generation(), Faults::default());
-    drop(dst);
-    let packed = match res {
-        Ok(_) => snapshot::pack_dir(&tmp_dir),
+    let tmp_dir = shared.dir_path.join("raft").join("snap_export.tmp");
+    let copy_res = {
+        let _pause_guard = HousePauseGuard(shared);
+        if tmp_dir.exists() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        let dst = FileDir::open(&tmp_dir)?;
+        let res = store::backup(&shared.file_dir, &dst, up_to_gen, Faults::default());
+        drop(dst);
+        notify_housekeeper(shared, up_to_gen);
+        res
+    };
+    let packed = match copy_res {
+        Ok(_) => snapshot::pack_dir_with_rules(&tmp_dir, active_wasm),
         Err(e) => Err(io::Error::other(e.to_string())),
     };
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1568,7 +2167,7 @@ fn pause_housekeeper<P: Program>(shared: &SharedState<P>, paused: bool) {
     let mut h = shared.house.lock().unwrap_or_else(PoisonError::into_inner);
     h.paused = paused;
     shared.house_cv.notify_all();
-    while paused && h.handled != h.generation && !h.shutdown {
+    while paused && h.building && !h.shutdown {
         h = shared
             .house_idle_cv
             .wait(h)
@@ -1576,10 +2175,56 @@ fn pause_housekeeper<P: Program>(shared: &SharedState<P>, paused: bool) {
     }
 }
 
+fn house_chores<P: Program>(
+    dir: &FileDir,
+    shared: &SharedState<P>,
+    options: &Options,
+    generation: u64,
+    refresh: bool,
+    id_cache: &mut IdFileCache,
+) -> Result<(), OpenError> {
+    store::ensure_spare(dir, options.log_size)?;
+    if let Some(mut slicer) =
+        Slicer::<P>::start(dir, generation, options.snapshots, refresh, Faults::default())?
+    {
+        loop {
+            let pub_g = shared.published.read().expect("published poisoned");
+            let done = slicer.step(pub_g.state(), pub_g.seq());
+            drop(pub_g);
+            if done {
+                break;
+            }
+        }
+        let now_live = now_ms().max(shared.now_ms.load(Ordering::Acquire));
+        let horizon = match options.limits.retry_window_ms {
+            Some(w) => shared
+                .horizon
+                .load(Ordering::Acquire)
+                .max(now_live.saturating_sub(w)),
+            None => shared.horizon.load(Ordering::Acquire),
+        };
+        let times = Times {
+            now_ms: now_live,
+            horizon,
+        };
+        let built = slicer.finish_with_cache(dir, &options.limits, times, Some(id_cache))?;
+        shared.slice_bytes.store(built.bytes, Ordering::Relaxed);
+    }
+    store::prune(dir, Faults::default(), &mut |kept_from| {
+        shared.kept_from.fetch_max(kept_from, Ordering::SeqCst);
+    })?;
+
+    let slice_bytes = shared.slice_bytes.load(Ordering::Relaxed);
+    let full = compute_disk_full(dir, options, slice_bytes)?;
+    shared.full.store(full, Ordering::Release);
+    Ok(())
+}
+
 fn house_loop<P: Program>(dir: FileDir, shared: Arc<SharedState<P>>, options: Options) {
+    let _scope = shared.scope.as_ref().map(|f| f());
     let mut id_cache = IdFileCache::default();
     loop {
-        let generation = {
+        let (generation, refresh) = {
             let mut h = shared.house.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 if h.shutdown {
@@ -1593,46 +2238,49 @@ fn house_loop<P: Program>(dir: FileDir, shared: Arc<SharedState<P>>, options: Op
                         .unwrap_or_else(PoisonError::into_inner);
                     continue;
                 }
-                if h.handled < h.generation {
-                    break h.generation;
+                if h.handled != Some(h.generation) {
+                    h.building = true;
+                    break (h.generation, false);
                 }
                 shared.house_idle_cv.notify_all();
-                h = shared
+                if !shared.full.load(Ordering::Acquire) {
+                    h = shared
+                        .house_cv
+                        .wait(h)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                }
+                let (again, wait) = shared
                     .house_cv
-                    .wait(h)
+                    .wait_timeout(h, Duration::from_secs(1))
                     .unwrap_or_else(PoisonError::into_inner);
+                h = again;
+                if wait.timed_out() && !h.shutdown && !h.paused && h.handled == Some(h.generation) {
+                    h.building = true;
+                    break (h.generation, true);
+                }
             }
         };
 
-        let _ = store::ensure_spare(&dir, options.log_size);
-        if let Ok(Some(mut slicer)) = Slicer::<P>::start(
-            &dir,
-            generation,
-            options.snapshots,
-            false,
-            Faults::default(),
-        ) {
-            loop {
-                let pub_g = shared.published.read().expect("published poisoned");
-                let done = slicer.step(pub_g.state(), pub_g.seq());
-                drop(pub_g);
-                if done {
-                    break;
-                }
-            }
-            let times = Times {
-                now_ms: shared.now_ms.load(Ordering::Acquire),
-                horizon: shared.horizon.load(Ordering::Acquire),
-            };
-            let _ = slicer.finish_with_cache(&dir, &options.limits, times, Some(&mut id_cache));
-        }
-        let _ = store::prune(&dir, Faults::default(), &mut |kept_from| {
-            shared.kept_from.fetch_max(kept_from, Ordering::SeqCst);
-        });
-
+        let res = house_chores::<P>(&dir, &shared, &options, generation, refresh, &mut id_cache);
         let mut h = shared.house.lock().unwrap_or_else(PoisonError::into_inner);
-        h.handled = h.handled.max(generation);
-        shared.house_idle_cv.notify_all();
+        h.building = false;
+        match res {
+            Ok(()) => {
+                h.handled = Some(h.handled.map_or(generation, |prev| prev.max(generation)));
+                drop(h);
+                shared.house_idle_cv.notify_all();
+                shared.events.push_control(ControlEvent::Wake);
+            }
+            Err(e) => {
+                drop(h);
+                eprintln!("dimedb-consensus: housekeeper error: {e}");
+                shared.stopped.store(true, Ordering::Release);
+                shared.house_idle_cv.notify_all();
+                shared.events.push_control(ControlEvent::Shutdown);
+                return;
+            }
+        }
     }
 }
 

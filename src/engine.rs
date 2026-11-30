@@ -362,7 +362,7 @@ struct Shared<P: Program> {
     /// Live change-feed subscribers, guarded by `has_subscribers` for zero
     /// overhead when unused.
     has_subscribers: AtomicBool,
-    subscribers: Mutex<Vec<Sender<ChangeEvent<P>>>>,
+    subscribers: Mutex<Vec<SyncSender<ChangeEvent<P>>>>,
     /// Live replication shippers, guarded by `has_shippers` for zero overhead
     /// when unused.
     has_shippers: AtomicBool,
@@ -381,6 +381,7 @@ struct LookupJob<P: Program> {
 
 struct LookupPool<P: Program> {
     max_workers: usize,
+    max_queue: usize,
     workers: usize,
     idle_workers: usize,
     closed: bool,
@@ -457,7 +458,18 @@ pub struct Engine<P: Program> {
 impl<P: Program> Engine<P> {
     /// Opens the database in `dir`, creating it if needed.
     pub fn open(dir: &Path, options: Options) -> Result<Engine<P>, OpenError> {
-        Engine::start(FileDir::open(dir)?, options)
+        Engine::start_with_scope(FileDir::open(dir)?, options, None)
+    }
+
+    /// Opens the database in `dir` with an active per-thread schema scope
+    /// (used by `DynamicEngine`).
+    #[doc(hidden)]
+    pub fn open_with_scope(
+        dir: &Path,
+        options: Options,
+        scope: Option<store::ScopeEnter>,
+    ) -> Result<Engine<P>, OpenError> {
+        Engine::start_with_scope(FileDir::open(dir)?, options, scope)
     }
 
     pub fn start<D>(dir: D, options: Options) -> Result<Engine<P>, OpenError>
@@ -465,8 +477,22 @@ impl<P: Program> Engine<P> {
         D: Dir + Clone + Send + Sync + 'static,
         D::File: Send,
     {
+        Engine::start_with_scope(dir, options, None)
+    }
+
+    #[doc(hidden)]
+    pub fn start_with_scope<D>(
+        dir: D,
+        options: Options,
+        scope: Option<store::ScopeEnter>,
+    ) -> Result<Engine<P>, OpenError>
+    where
+        D: Dir + Clone + Send + Sync + 'static,
+        D::File: Send,
+    {
+        let _open_scope = scope.as_ref().map(|f| f());
         let core::Opened {
-            writer,
+            mut writer,
             publisher,
             store,
         } = core::open(
@@ -475,6 +501,11 @@ impl<P: Program> Engine<P> {
             options.limits,
             Faults::default(),
         )?;
+        let initial_used = store::disk_use(&dir)?;
+        let initial_full = options
+            .disk_limit
+            .is_some_and(|limit| initial_used.saturating_add(options.log_size) > limit);
+        writer.set_full(initial_full);
         let initial_seq = publisher.seq();
         let shared = Arc::new(Shared {
             front: Mutex::new(Front {
@@ -512,16 +543,21 @@ impl<P: Program> Engine<P> {
             passes: AtomicU64::new(0),
             max_chunk_us: AtomicU64::new(0),
             replay_logs: AtomicU64::new(0),
-            disk_bytes: AtomicU64::new(0),
-            full: AtomicBool::new(false),
+            disk_bytes: AtomicU64::new(initial_used),
+            full: AtomicBool::new(initial_full),
             kept_from: AtomicU64::new(store.kept_from()),
             open: store.open_times(),
             find: {
                 let dir = dir.clone();
-                Box::new(move |id| store::find::<P, D>(&dir, id, Faults::default()))
+                let scope = scope.clone();
+                Box::new(move |id| {
+                    let _g = scope.as_ref().map(|f| f());
+                    store::find::<P, D>(&dir, id, Faults::default())
+                })
             },
             lookup_pool: Mutex::new(LookupPool {
                 max_workers: options.max_concurrent_lookups.max(1),
+                max_queue: options.limits.max_waiters.clamp(256, 4096),
                 workers: 0,
                 idle_workers: 0,
                 closed: false,
@@ -534,7 +570,11 @@ impl<P: Program> Engine<P> {
             shippers: Mutex::new(Vec::new()),
             read_feed_from: {
                 let dir = dir.clone();
-                Box::new(move |from_seq| feed::read_feed::<P, D>(&dir, from_seq))
+                let scope = scope.clone();
+                Box::new(move |from_seq| {
+                    let _g = scope.as_ref().map(|f| f());
+                    feed::read_feed::<P, D>(&dir, from_seq)
+                })
             },
             read_raw_batches: {
                 let dir = dir.clone();
@@ -543,15 +583,23 @@ impl<P: Program> Engine<P> {
         });
         let housekeeper = {
             let shared = shared.clone();
+            let scope = scope.clone();
             thread::Builder::new()
                 .name("dimedb-house".into())
-                .spawn(move || house_loop(dir, shared, options))?
+                .spawn(move || {
+                    let _g = scope.as_ref().map(|f| f());
+                    house_loop(dir, shared, options);
+                })?
         };
         let flusher = {
             let shared = shared.clone();
+            let scope = scope.clone();
             thread::Builder::new()
                 .name("dimedb-flush".into())
-                .spawn(move || flush_loop(store, shared, options.max_pending_logs))?
+                .spawn(move || {
+                    let _g = scope.as_ref().map(|f| f());
+                    flush_loop(store, shared, options.max_pending_logs);
+                })?
         };
         Ok(Engine {
             shared,
@@ -572,12 +620,22 @@ impl<P: Program> Engine<P> {
         tag: u64,
         to: Arc<dyn Sink<P::Reply>>,
     ) -> Result<(), Stopped> {
-        self.submit_all(&mut vec![Submission {
-            request_id,
-            command,
-            tag,
-            to,
-        }])
+        let shared = &*self.shared;
+        if shared.stopped.load(Ordering::Acquire) {
+            return Err(Stopped);
+        }
+        let now = now_ms();
+        let front = shared.front.lock().map_err(|_| Stopped)?;
+        self.submit_locked(
+            front,
+            now,
+            std::iter::once(Submission {
+                request_id,
+                command,
+                tag,
+                to,
+            }),
+        )
     }
 
     /// Submits commands in order, for less than submitting each by itself. On
@@ -589,9 +647,18 @@ impl<P: Program> Engine<P> {
             return Err(Stopped);
         }
         let now = now_ms();
+        let front = shared.front.lock().map_err(|_| Stopped)?;
+        self.submit_locked(front, now, submissions.drain(..))
+    }
+
+    fn submit_locked(
+        &self,
+        mut front: std::sync::MutexGuard<'_, Front<P>>,
+        now: u64,
+        mut rest: impl Iterator<Item = Submission<P>>,
+    ) -> Result<(), Stopped> {
+        let shared = &*self.shared;
         let mut immediate = Vec::new();
-        let mut front = shared.front.lock().map_err(|_| Stopped)?;
-        let mut rest = submissions.drain(..);
         while let Some(s) = rest.next() {
             let mut ticket = Ticket {
                 tag: s.tag,
@@ -1014,6 +1081,12 @@ async fn lookup_async<P: Program>(
         if pool.closed {
             return Err(LookupError::Stopped);
         }
+        if pool.queue.len() >= pool.max_queue {
+            return Err(LookupError::Files(OpenError::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "too many concurrent expired-key file lookups",
+            ))));
+        }
         pool.queue.push_back(LookupJob {
             request_id,
             outcome,
@@ -1312,6 +1385,11 @@ fn chores<P: Program, D: Dir>(
         }
         let times = times(shared)?;
         let built = slicer.finish_with_cache(dir, &options.limits, times, Some(id_cache))?;
+        if let Some(window) = options.limits.retry_window_ms {
+            let durable_horizon = times.now_ms.saturating_sub(window).max(times.horizon);
+            let mut front = shared.front.lock().map_err(|_| judging())?;
+            front.writer.set_durable_horizon(durable_horizon);
+        }
         let ms = begin.elapsed().as_millis() as u64;
         shared.slice_ms.store(ms, Ordering::Relaxed);
         shared.slice_bytes.store(built.bytes, Ordering::Relaxed);
@@ -1456,6 +1534,7 @@ fn flush_loop<P: Program, D: Dir>(
                     return;
                 }
             };
+            front.writer.set_stored_ms(store.stored_ms());
             let batch = front.writer.take_batch();
             // After the batch just taken, which ends at the last change.
             let new_log = (front.new_logs_asked > front.new_logs_done)
@@ -1580,7 +1659,7 @@ fn commit<P: Program, D: Dir>(
                         .subscribers
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    subs.retain(|tx| events.iter().all(|ev| tx.send(ev.clone()).is_ok()));
+                    subs.retain(|tx| events.iter().all(|ev| tx.try_send(ev.clone()).is_ok()));
                     if subs.is_empty() {
                         shared.has_subscribers.store(false, Ordering::Release);
                     }

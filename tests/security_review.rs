@@ -15,7 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dimedb::app::{App, Command, SEATS_PER_BUYER, State};
-use dimedb::{Engine, Lookup, Options, Outcome, Program, Tables, Verdict};
+use dimedb::wire::Reader;
+use dimedb::{Decode, Encode, Engine, Lookup, Options, Outcome, Program, Table, Tables, Verdict};
 
 fn dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -34,17 +35,6 @@ fn now_ms() -> u64 {
 /// A UUIDv7 made at `time`, with `n` (below 2^62) telling it apart.
 fn uuid7(time: u64, n: u128) -> u128 {
     u128::from(time) << 80 | 7 << 76 | 0b10 << 62 | n
-}
-
-fn wait_until(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(seconds);
-    while !done() {
-        if Instant::now() > end {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    true
 }
 
 fn files_named(dir: &Path, prefix: &str) -> usize {
@@ -66,15 +56,15 @@ const DEBIT: Command = Command::Debit {
     amount: 1,
 };
 
-/// Requests that are refused, and lookups, which only read, still write to the
-/// disk and start new logs, whatever the capacity limits say.
+/// Refused expired requests and read-only lookups must not bypass `disk_limit`
+/// or write repeated WAL frames / rotate logs.
 #[test]
-#[ignore = "security review PoC"]
-fn refused_expired_keys_still_write_and_rotate_logs() {
-    let dir = dir("expired");
+fn refused_expired_keys_do_not_bypass_disk_limit_or_rotate_logs() {
+    // 1. With `disk_limit` already exceeded (`full == true` on open), neither
+    //    fixed nor sliding expired keys write any WAL batches or rotate logs.
+    let dir = self::dir("expired-full");
     let mut options = Options {
         log_size: 64 << 10,
-        // Already passed, so every new change is refused.
         disk_limit: Some(1),
         ..Options::default()
     };
@@ -82,7 +72,7 @@ fn refused_expired_keys_still_write_and_rotate_logs() {
     options.limits.max_rows = Some(1);
     options.limits.max_request_ids = Some(1);
     let db: Engine<App> = Engine::open(&dir, options).unwrap();
-    assert!(wait_until(10, || db.stats().full), "the disk limit applies");
+    assert!(db.stats().full, "the disk limit applies immediately on open");
 
     let old = now_ms() - 3_600_000;
     let credit = Command::Credit {
@@ -90,30 +80,56 @@ fn refused_expired_keys_still_write_and_rotate_logs() {
         amount: 1,
     };
     for n in 0..200 {
+        let id = if n % 2 == 0 {
+            uuid7(old, n)
+        } else {
+            uuid7(now_ms() - 600_001, n)
+        };
+        assert_eq!(db.call(id, credit), Ok(Outcome::DiskFull));
+    }
+    for n in 0..200 {
+        let id = if n % 2 == 0 {
+            uuid7(old, 10_000 + n)
+        } else {
+            uuid7(now_ms() - 600_001, 10_000 + n)
+        };
+        assert_eq!(db.lookup(id).unwrap(), Lookup::NotYet);
+    }
+    let full_stats = db.stats();
+    assert_eq!(full_stats.changes, 0);
+    assert_eq!(full_stats.batches, 0);
+    assert_eq!(full_stats.rotations, 0);
+    assert_eq!(full_stats.slices, 0);
+    assert_eq!(files_named(&dir, "log-"), 1);
+    assert_eq!(files_named(&dir, "ids-"), 0);
+    drop(db);
+    fs::remove_dir_all(&dir).unwrap();
+
+    // 2. When not full, repeated expired keys older than `stored_ms - window`
+    //    write at most one initial clock-barrier frame and zero log rotations.
+    let dir = self::dir("expired-not-full");
+    options.disk_limit = None;
+    let db: Engine<App> = Engine::open(&dir, options).unwrap();
+    for n in 0..200 {
         assert_eq!(db.call(uuid7(old, n), credit), Ok(Outcome::KeyExpired));
-        thread::sleep(Duration::from_millis(2));
+        thread::sleep(Duration::from_millis(1));
     }
     let after_calls = db.stats();
     assert_eq!(after_calls.changes, 0);
-    assert!(after_calls.rotations > 0);
+    assert_eq!(after_calls.rotations, 0);
+    assert_eq!(after_calls.slices, 0);
 
     for n in 0..200 {
         let found = db.lookup(uuid7(old, 10_000 + n)).unwrap();
         assert!(matches!(found, Lookup::Never | Lookup::Forgotten));
-        thread::sleep(Duration::from_millis(2));
+        thread::sleep(Duration::from_millis(1));
     }
     let after_lookups = db.stats();
     assert_eq!(after_lookups.changes, 0);
-    assert!(after_lookups.rotations > after_calls.rotations);
-    println!(
-        "200 refused requests: {} new logs; then 200 lookups: {} more; \
-         {} state saves; no change made; {} log and {} ID files on disk",
-        after_calls.rotations,
-        after_lookups.rotations - after_calls.rotations,
-        after_lookups.slices,
-        files_named(&dir, "log-"),
-        files_named(&dir, "ids-"),
-    );
+    assert_eq!(after_lookups.rotations, 0);
+    assert_eq!(after_lookups.slices, 0);
+    assert_eq!(files_named(&dir, "log-"), 1);
+    assert_eq!(files_named(&dir, "ids-"), 0);
     drop(db);
     fs::remove_dir_all(&dir).unwrap();
 }
@@ -161,11 +177,10 @@ fn files_and_backups_are_owner_only() {
     fs::remove_dir_all(&backup).unwrap();
 }
 
-/// Expired holds stay, and every reservation a buyer makes reads all of theirs,
-/// under the lock that all writes wait for.
+/// Expired holds for a buyer are lazily cleaned up during `Reserve`, keeping
+/// per-buyer index scans bounded at `O(SEATS_PER_BUYER)`.
 #[test]
-#[ignore = "security review PoC"]
-fn one_buyer_piles_up_expired_holds_that_every_reservation_scans() {
+fn expired_holds_are_cleaned_up_so_reservations_stay_fast() {
     const SEATS: u64 = 8_000;
     let mut state = State::default();
     let mut now = 1_000;
@@ -188,8 +203,11 @@ fn one_buyer_piles_up_expired_holds_that_every_reservation_scans() {
         make(&mut state, reserve(seat, 1), now);
     }
     now += 2;
-    assert_eq!(state.seats.find(&1).count(), SEATS as usize);
-    assert!(SEATS as usize > SEATS_PER_BUYER);
+    assert!(
+        state.seats.find(&1).count() <= SEATS_PER_BUYER,
+        "expired holds accumulated: {}",
+        state.seats.find(&1).count()
+    );
     assert_eq!(state.live_seats(1, now), 0);
 
     let time = |buyer| {
@@ -201,8 +219,10 @@ fn one_buyer_piles_up_expired_holds_that_every_reservation_scans() {
         begin.elapsed() / 200
     };
     let (heavy, light) = (time(1), time(2));
-    println!("one reservation: {heavy:?} for the buyer with {SEATS} rows, {light:?} for another");
-    assert!(heavy > light * 20);
+    assert!(
+        heavy <= light * 8 + Duration::from_micros(5),
+        "buyer 1 took {heavy:?} vs buyer 2 {light:?}"
+    );
 }
 
 /// A body length near the largest number must be reported as `Corrupt`, not panic.
@@ -272,4 +292,33 @@ fn a_checksummed_manifest_with_a_bad_cursor_returns_corrupt() {
     let opened = Engine::<App>::open(&dir, options);
     assert!(matches!(opened, Err(dimedb::log::OpenError::Corrupt(_))));
     fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Zero-sized `Vec<()>` and `Table<(), Empty>` round-trip cleanly without
+/// corrupting `close()` / `open()`, while unbounded ZST counts are rejected (M6).
+#[test]
+fn zero_sized_vec_and_unit_table_roundtrip_m6() {
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode)]
+    struct Empty;
+
+    let v = vec![(); 5];
+    let mut buf = Vec::new();
+    v.encode(&mut buf);
+    let mut r = Reader::new(&buf);
+    assert_eq!(Vec::<()>::decode(&mut r), Some(vec![(); 5]));
+    assert!(r.is_empty());
+
+    // Huge ZST count must not allocate gigabytes or hang.
+    let mut bad = Vec::new();
+    (u64::MAX / 2).encode(&mut bad);
+    let mut r_bad = Reader::new(&bad);
+    assert_eq!(Vec::<()>::decode(&mut r_bad), None);
+
+    let mut tbl = Table::<(), Empty>::new();
+    tbl.put((), Empty);
+    let mut tbuf = Vec::new();
+    tbl.encode(&mut tbuf);
+    let mut tr = Reader::new(&tbuf);
+    let decoded = Table::<(), Empty>::decode(&mut tr).expect("Table<(), Empty> must decode");
+    assert_eq!(decoded.get(&()), Some(&Empty));
 }

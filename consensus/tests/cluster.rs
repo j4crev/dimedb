@@ -436,3 +436,213 @@ fn concurrent_writes_and_reads_on_three_node_cluster() {
         });
     }
 }
+
+#[test]
+fn rule_swap_survives_compaction_and_install_snapshot_c3() {
+    use std::sync::Arc;
+    use dimedb::{Program, Verdict};
+
+    let compiler: dimedb_consensus::RuleCompiler<App> = Arc::new(|bytes: &[u8]| match bytes {
+        [1] => Ok(Box::new(|state, cmd, now| App::check(state, cmd, now))),
+        [2] => Ok(Box::new(|state, cmd, now| match cmd {
+            Command::Debit { .. } => Verdict::Reject(Reply::Invalid),
+            _ => App::check(state, cmd, now),
+        })),
+        _ => Err("unknown rule bundle".into()),
+    });
+
+    let mut dirs = HashMap::new();
+    let mut addrs = HashMap::new();
+    for id in 1u64..=3 {
+        dirs.insert(id, temp_dir(&format!("ruleswap-snap-n{id}")));
+        addrs.insert(id, format!("127.0.0.1:{}", free_port()));
+    }
+    let make_cfg = |id: NodeId, addrs: &HashMap<NodeId, String>| {
+        let peers: HashMap<NodeId, String> = addrs
+            .iter()
+            .filter(|&(&k, _)| k != id)
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        let mut cfg = ClusterConfig::<App>::new(id, addrs[&id].clone(), peers);
+        cfg.options.log_size = 64 * 1024;
+        cfg.compact_threshold = 5;
+        cfg.tick_interval = Duration::from_millis(15);
+        cfg.election_timeout_ticks = 12;
+        cfg.heartbeat_interval_ticks = 3;
+        cfg.rule_compiler = Some(compiler.clone());
+        cfg.initial_rules_wasm = Some(vec![1]);
+        cfg
+    };
+
+    let mut nodes = HashMap::new();
+    for id in 1u64..=3 {
+        nodes.insert(
+            id,
+            ConsensusNode::open(&dirs[&id], make_cfg(id, &addrs)).unwrap(),
+        );
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let leader_id = loop {
+        if let Some(&id) = nodes.iter().find(|(_, n)| n.is_leader()).map(|(id, _)| id) {
+            break id;
+        }
+        assert!(std::time::Instant::now() < deadline, "no leader elected");
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    let lagging_id = (1u64..=3).find(|&id| id != leader_id).unwrap();
+
+    // Stop `lagging_id` BEFORE swapping rules to v2 and compacting the Raft log!
+    nodes.remove(&lagging_id);
+
+    nodes[&leader_id].swap_rules(vec![2]).unwrap();
+    for i in 1u128..=15 {
+        assert_eq!(
+            nodes[&leader_id]
+                .call(
+                    i,
+                    Command::CreateAccount {
+                        account: i as u64,
+                        balance: 100
+                    }
+                )
+                .unwrap(),
+            Outcome::Done(Reply::Ok)
+        );
+    }
+
+    // Restart `lagging_id`: it catches up via `InstallSnapshot`, which MUST bundle `@rules.wasm`!
+    nodes.insert(
+        lagging_id,
+        ConsensusNode::open(&dirs[&lagging_id], make_cfg(lagging_id, &addrs)).unwrap(),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while nodes[&lagging_id].applied_seq() < 15 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "lagging follower did not catch up via InstallSnapshot"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Transfer leadership to `lagging_id` and verify it enforces rule v2 (`Debit` rejected)!
+    nodes[&leader_id].transfer_leadership(Some(lagging_id));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !nodes[&lagging_id].is_leader() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "lagging_id did not become leader after transfer"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        nodes[&lagging_id]
+            .call(999, Command::Debit { account: 1, amount: 10 })
+            .unwrap(),
+        Outcome::Rejected(Reply::Invalid)
+    );
+
+    nodes.clear();
+    for dir in dirs.values() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn slowloris_unauthenticated_connections_do_not_starve_peers_h1() {
+    use std::net::TcpStream;
+
+    let mut dirs = HashMap::new();
+    let mut addrs = HashMap::new();
+    for id in 1u64..=3 {
+        dirs.insert(id, temp_dir(&format!("slowloris-n{id}")));
+        addrs.insert(id, format!("127.0.0.1:{}", free_port()));
+    }
+
+    let make_cfg = |id: NodeId, addrs: &HashMap<NodeId, String>| {
+        let peers: HashMap<NodeId, String> = addrs
+            .iter()
+            .filter(|&(&k, _)| k != id)
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        let mut cfg = ClusterConfig::<App>::new(id, addrs[&id].clone(), peers);
+        cfg.options.log_size = 64 * 1024;
+        cfg.auth_token = Some("top-secret-raft-token".to_string());
+        cfg.tick_interval = Duration::from_millis(15);
+        cfg.election_timeout_ticks = 12;
+        cfg.heartbeat_interval_ticks = 3;
+        cfg
+    };
+
+    // Start node 1 first and flood its listener with 70 (> max_conns=64)
+    // unauthenticated idle sockets!
+    let node1 = ConsensusNode::open(&dirs[&1], make_cfg(1, &addrs)).unwrap();
+    let mut attackers = Vec::new();
+    for _ in 0..70 {
+        if let Ok(s) = TcpStream::connect(&addrs[&1]) {
+            attackers.push(s);
+        }
+    }
+
+    // Now start nodes 2 and 3: legitimate authenticated peers must NOT be starved!
+    let node2 = ConsensusNode::open(&dirs[&2], make_cfg(2, &addrs)).unwrap();
+    let node3 = ConsensusNode::open(&dirs[&3], make_cfg(3, &addrs)).unwrap();
+    let nodes = HashMap::from([(1, node1), (2, node2), (3, node3)]);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let leader_id = loop {
+        if let Some(&id) = nodes.iter().find(|(_, n)| n.is_leader()).map(|(id, _)| id) {
+            break id;
+        }
+        assert!(std::time::Instant::now() < deadline, "no leader elected");
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    assert_eq!(
+        nodes[&leader_id]
+            .call(1, Command::CreateAccount { account: 5, balance: 250 })
+            .unwrap(),
+        Outcome::Done(Reply::Ok)
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while nodes[&1].applied_seq() < 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node 1 did not replicate entry while under Slowloris connection flood"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    drop(attackers);
+    drop(nodes);
+    for dir in dirs.values() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn consensus_enforces_disk_limit_h5() {
+    let dir = temp_dir("disk-limit");
+    let addr = format!("127.0.0.1:{}", free_port());
+    let mut cfg = ClusterConfig::<App>::new(1, addr, HashMap::new());
+    cfg.options.log_size = 64 * 1024;
+    cfg.options.disk_limit = Some(1); // 1 byte -> immediately exceeded by preallocated logs & manifest
+    cfg.tick_interval = Duration::from_millis(10);
+    cfg.election_timeout_ticks = 4;
+
+    let node = ConsensusNode::open(&dir, cfg).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !node.is_leader() {
+        assert!(std::time::Instant::now() < deadline, "single node leader");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        node.call(1, Command::CreateAccount { account: 1, balance: 100 })
+            .unwrap(),
+        Outcome::DiskFull
+    );
+
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}

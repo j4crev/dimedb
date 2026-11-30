@@ -79,7 +79,6 @@ index = { name = "ByOwner", field = "owner", type = "String" }
 fields = [
   { name = "owner", type = "String" },
   { name = "balance", type = "u64", default = "0" },
-  { name = "note", type = "String", default = "\"\"" },
 ]
 
 [[tables]]
@@ -175,9 +174,20 @@ fn schema_diff_classifies_additive_and_breaking_changes() {
     let d_add = diff::diff(&v1, &v1_add);
     assert!(!d_add.has_breaking(), "additive diff was breaking: {d_add:?}");
     assert!(d_add.changes.iter().any(|c| c.target == "table.audit" && c.severity == Severity::Additive));
-    assert!(d_add.changes.iter().any(|c| c.target == "table.accounts.note" && c.severity == Severity::Additive));
+    assert!(d_add.changes.iter().any(|c| c.target == "table.accounts.index" && c.severity == Severity::Additive));
     let plan_add = d_add.render_plan();
     assert!(plan_add.contains("SAFE (additive changes only)"));
+
+    // Adding a trailing field (even with `default = ...`) changes wire layout and MUST be BREAKING (`C6.4`).
+    let mut v1_trailing_field = v1.clone();
+    v1_trailing_field.tables[0].fields.push(dimedb_cli::schema::FieldDef {
+        name: "note".into(),
+        ty: "String".into(),
+        default: Some("\"\"".into()),
+    });
+    let d_field = diff::diff(&v1, &v1_trailing_field);
+    assert!(d_field.has_breaking());
+    assert!(d_field.changes.iter().any(|c| c.target == "table.accounts.note" && c.severity == Severity::Breaking));
 
     let d_brk = diff::diff(&v1, &v1_brk);
     assert!(d_brk.has_breaking());
@@ -476,4 +486,168 @@ fn check(db: &mut Db, cmd: Command, _now_ms: u64) -> Verdict<Reply> {
         .expect("invoke rustc for wasm32-unknown-unknown");
     assert!(status.success(), "generated wasm-rust SDK must compile cleanly to wasm32");
     assert!(fs::metadata(&wasm_path).unwrap().len() > 0);
+}
+
+#[test]
+fn preset_expansion_unindexed_quota_codegen_and_live_export_work() {
+    // 1. CLI Schema expands `preset = "ledger"` (`C6.4`).
+    let preset_toml = r#"
+[app]
+name = "PresetWallet"
+version = 1
+preset = "ledger"
+"#;
+    let preset_schema = Schema::from_toml(preset_toml).unwrap();
+    assert_eq!(preset_schema.tables.len(), 1);
+    assert_eq!(preset_schema.tables[0].name, "accounts");
+    assert_eq!(preset_schema.commands.len(), 4);
+    assert_eq!(preset_schema.replies.len(), 6);
+
+    // 2. `codegen::generate_rust` wires `indexes = [...]` AND emits real `check_quota`
+    //    for unindexed `Quota` invariants (`C6.4`).
+    let quota_toml = r#"
+[app]
+name = "Seats"
+version = 1
+
+[[tables]]
+name = "holds"
+tag = 1
+key = "u64"
+fields = [
+  { name = "owner", type = "u64" },
+  { name = "tier", type = "String" },
+  { name = "until_ms", type = "u64" },
+]
+indexes = ["owner"]
+
+[[invariants]]
+kind = "quota"
+table = "holds"
+group_field = "owner"
+max = 4
+active_until_field = "until_ms"
+
+[[invariants]]
+kind = "quota"
+table = "holds"
+group_field = "tier"
+max = 10
+"#;
+    let qs = Schema::from_toml(quota_toml).unwrap();
+    let rs = codegen::generate_rust(&qs, quota_toml);
+    assert!(rs.contains("pub holds: Table<u64, Hold, ByOwner>,"));
+    assert!(rs.contains("dimedb::invariants::check_quota_indexed(\"holds\""));
+    assert!(rs.contains("dimedb::invariants::check_quota(\"holds\""));
+
+    // 3. Read-only CLI export & schema read succeed WHILE `Engine` holds `LOCK`,
+    //    and sort exported rows by numeric u64 key (`2` before `10` before `256`) (`M8`).
+    let dir = tmp_dir("live-export");
+    let db_dir = dir.join("db");
+    let jsonl_path = dir.join("live.jsonl");
+    let live_db = Engine::<LedgerProg>::open(
+        &db_dir,
+        Options {
+            log_size: 1 << 16,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    for (req, id) in [(1u128, 256u64), (2, 10), (3, 2)] {
+        assert_eq!(
+            live_db.call(
+                req,
+                LedgerCmd::Create {
+                    id,
+                    owner: format!("u-{id}"),
+                    balance: id * 10,
+                }
+            ),
+            Ok(Outcome::Done(LedgerReply::Balance { amount: id * 10 }))
+        );
+    }
+
+    // `live_db` is STILL open (holding `LOCK`)! ReadOnlyDir + export must succeed!
+    let ro = dimedb::disk::ReadOnlyDir::open(&db_dir).unwrap();
+    assert!(dimedb::store::read_schema(&ro).unwrap().is_some());
+
+    let schema = Schema::from_toml(SCHEMA_V1).unwrap();
+    let stats = export::export_to_jsonl(&schema, &db_dir, &jsonl_path).unwrap();
+    assert_eq!(stats.rows, 3);
+    let lines: Vec<serde_json::Value> = fs::read_to_string(&jsonl_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["key"], 2);
+    assert_eq!(lines[1]["key"], 10);
+    assert_eq!(lines[2]["key"], 256);
+
+    drop(live_db);
+}
+
+#[test]
+fn dynamic_engine_database_exports_via_cli_and_supports_diff_db_c6() {
+    use dimedb_wasm::WasmConfig;
+    use dimedb_wasm::dynamic::{DynamicEngine, DynamicSchema};
+    use serde_json::json;
+
+    let toml_src = r#"
+[app]
+name = "DynamicWallet"
+version = 1
+preset = "ledger"
+"#;
+    let dir = tmp_dir("dynamic-cli-roundtrip");
+    let db_dir = dir.join("db");
+    let sqlite_path = dir.join("dyn.sqlite");
+    let jsonl_path = dir.join("dyn.jsonl");
+
+    let dyn_schema = DynamicSchema::from_toml(toml_src).unwrap();
+    let eng = DynamicEngine::open_with_rules(
+        &db_dir,
+        dyn_schema,
+        None,
+        Options {
+            log_size: 1 << 16,
+            ..Options::default()
+        },
+        WasmConfig::default(),
+    )
+    .unwrap();
+
+    eng.call_json("CreateAccount", 1, &json!({ "account": 256, "balance": 100 }))
+        .unwrap();
+    eng.call_json("CreateAccount", 2, &json!({ "account": 10, "balance": 40 }))
+        .unwrap();
+    eng.call_json("Transfer", 3, &json!({ "from": 256, "to": 10, "amount": 25 }))
+        .unwrap();
+
+    // Inspect stored schema (`diff --db` / `plan --db` path) while `DynamicEngine` is live!
+    let ro = dimedb::disk::ReadOnlyDir::open(&db_dir).unwrap();
+    let stored = dimedb::store::read_schema(&ro).unwrap().unwrap();
+    let stored_cli_schema = Schema::from_toml(stored.schema_toml.as_ref().unwrap()).unwrap();
+    let cli_schema = Schema::from_toml(toml_src).unwrap();
+    assert!(diff::diff(&stored_cli_schema, &cli_schema).is_empty());
+
+    // Export both before AND after `DynamicEngine::close()` (testing both WAL frames and `whole-*` state!).
+    let stats_live = export::export_to_jsonl(&cli_schema, &db_dir, &jsonl_path).unwrap();
+    assert_eq!(stats_live.rows, 2);
+    let mut feed_buf = Vec::new();
+    let evs = export::export_feed_jsonl(&cli_schema, &db_dir, 1, &mut feed_buf).unwrap();
+    assert_eq!(evs, 3);
+
+    eng.close().unwrap();
+
+    let stats_closed = export::export_to_sqlite(&cli_schema, &db_dir, &sqlite_path).unwrap();
+    assert_eq!(stats_closed.rows, 2);
+    let conn = Connection::open(&sqlite_path).unwrap();
+    let bal_10: i64 = conn
+        .query_row("SELECT balance FROM accounts WHERE _key = 10", [], |r| r.get(0))
+        .unwrap();
+    let bal_256: i64 = conn
+        .query_row("SELECT balance FROM accounts WHERE _key = 256", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bal_10, 65);
+    assert_eq!(bal_256, 75);
 }

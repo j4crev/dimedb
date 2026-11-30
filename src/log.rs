@@ -38,6 +38,7 @@
 
 use std::fmt;
 use std::io;
+use std::ops::ControlFlow;
 
 use crate::core::Faults;
 use crate::disk::Disk;
@@ -153,6 +154,11 @@ pub fn version(disk: &mut impl Disk) -> Result<u32, OpenError> {
     read_header(disk).map(|h| h.version)
 }
 
+/// Both `(first_seq, version)` from a single header read.
+pub fn header_info(disk: &mut impl Disk) -> Result<(u64, u32), OpenError> {
+    read_header(disk).map(|h| (h.first_seq, h.version))
+}
+
 /// One intact batch frame read from a log, without decoding program-specific
 /// types. Used by the change feed, log shipping, and schema-driven export.
 #[derive(Debug, Clone)]
@@ -190,6 +196,7 @@ struct LogReader<'a, D> {
     id: u64,
     max_batch: usize,
     ignore_crc: bool,
+    repair: bool,
     buf: Vec<u8>,
     buf_start: u64,
     buf_len: usize,
@@ -197,13 +204,21 @@ struct LogReader<'a, D> {
 }
 
 impl<'a, D: Disk> LogReader<'a, D> {
-    fn new(disk: &'a mut D, len: u64, id: u64, max_batch: usize, ignore_crc: bool) -> Self {
+    fn new(
+        disk: &'a mut D,
+        len: u64,
+        id: u64,
+        max_batch: usize,
+        ignore_crc: bool,
+        repair: bool,
+    ) -> Self {
         LogReader {
             disk,
             len,
             id,
             max_batch,
             ignore_crc,
+            repair,
             buf: Vec::new(),
             buf_start: 0,
             buf_len: 0,
@@ -290,6 +305,8 @@ impl<'a, D: Disk> LogReader<'a, D> {
             return Ok(Some((from, meta)));
         }
         let mut at = from;
+        let mut zero_bytes = 0usize;
+        let max_zero_gap = self.max_batch.saturating_mul(4).max(BLOCK);
         while at + BLOCK as u64 <= self.len {
             let blocks = ((self.len - at) / BLOCK as u64).min((READ_CHUNK / BLOCK) as u64) as usize;
             let n = blocks * BLOCK;
@@ -298,8 +315,13 @@ impl<'a, D: Disk> LogReader<'a, D> {
             for i in 0..blocks {
                 let start = off_base + i * BLOCK;
                 if is_zero_block(&self.buf[start..start + BLOCK]) {
+                    zero_bytes = zero_bytes.saturating_add(BLOCK);
+                    if !self.repair && zero_bytes >= max_zero_gap {
+                        return Ok(None);
+                    }
                     continue;
                 }
+                zero_bytes = 0;
                 let offset = at + (i * BLOCK) as u64;
                 if let Some(meta) = self.frame_at(offset)? {
                     return Ok(Some((offset, meta)));
@@ -335,7 +357,7 @@ pub fn read_raw_frames<D: Disk>(mut disk: D) -> Result<(u64, u32, Vec<RawFrame>)
         return Err(OpenError::Corrupt("a log shrank".into()));
     }
     let max_batch = head.max_batch.min(MAX_BATCH as u64) as usize;
-    let mut reader = LogReader::new(&mut disk, len, head.id, max_batch, false);
+    let mut reader = LogReader::new(&mut disk, len, head.id, max_batch, false, false);
     let mut frames = Vec::new();
     let mut next_seq = head.first_seq;
     let mut next_batch = 1u64;
@@ -465,6 +487,8 @@ pub struct Log<D> {
     /// Set by the first failed write or flush, and never cleared.
     poisoned: bool,
     faults: Faults,
+    /// Reusable frame buffer so `append` does not heap-allocate per flush.
+    frame_buf: Vec<u8>,
 }
 
 impl<D: Disk> Log<D> {
@@ -488,7 +512,92 @@ impl<D: Disk> Log<D> {
             time_ms: 0,
             poisoned: false,
             faults,
+            frame_buf: Vec::new(),
         }
+    }
+
+    /// Scans a log without modifying it, stopping immediately when `each`
+    /// returns [`ControlFlow::Break`].
+    pub fn scan_until<P: Program, B>(
+        mut disk: D,
+        faults: Faults,
+        generation: u64,
+        mut each: impl FnMut(Entry<P>) -> ControlFlow<B>,
+    ) -> Result<Option<B>, OpenError> {
+        let head = read_header(&mut disk)?;
+        if head.generation != generation {
+            return Err(OpenError::Corrupt(format!(
+                "log {generation} has generation {} in its header",
+                head.generation
+            )));
+        }
+        let prog_ver = P::runtime_version();
+        if head.version > prog_ver {
+            return Err(OpenError::Version(format!(
+                "log {generation} was written by version {} of the program, later than this one, {}",
+                head.version, prog_ver
+            )));
+        }
+        if head.version < prog_ver {
+            return Ok(None);
+        }
+        let len = disk.len()?;
+        if len < head.capacity {
+            return Err(OpenError::Corrupt("a log shrank".into()));
+        }
+        let max_batch = head.max_batch.min(MAX_BATCH as u64) as usize;
+        let mut reader = LogReader::new(&mut disk, len, head.id, max_batch, faults.ignore_crc, false);
+        let mut next_seq = head.first_seq;
+        let mut next_batch = 1u64;
+        let mut end = BLOCK as u64;
+        let mut last_bytes: Vec<u8> = Vec::new();
+        let mut last_payload_len: usize = 0;
+        let mut has_last = false;
+        while let Some((at, meta)) = reader.next_frame(end)? {
+            let raw = reader.frame_bytes(at, meta.size);
+            let stored = &raw[..FRAME_HEADER + meta.payload_len];
+            let copy = has_last && last_bytes[..FRAME_HEADER + last_payload_len] == *stored;
+            if !copy {
+                if meta.batch != next_batch || meta.first_seq != next_seq {
+                    return Err(OpenError::Corrupt(format!(
+                        "batch {} cannot be read, but batch {} follows at byte {at}",
+                        next_batch, meta.batch
+                    )));
+                }
+                let payload = &stored[FRAME_HEADER..];
+                let mut input = Reader::new(payload);
+                for _ in 0..meta.count {
+                    match decode_entry::<P>(&mut input) {
+                        Some(entry) if entry.seq == next_seq => {
+                            if let ControlFlow::Break(found) = each(entry) {
+                                return Ok(Some(found));
+                            }
+                        }
+                        _ => {
+                            return Err(OpenError::Corrupt(format!(
+                                "batch {} holds an unreadable entry",
+                                meta.batch
+                            )));
+                        }
+                    }
+                    next_seq += 1;
+                }
+                if !input.is_empty() {
+                    return Err(OpenError::Corrupt(format!(
+                        "batch {} has bytes left over",
+                        meta.batch
+                    )));
+                }
+                next_batch += 1;
+            }
+            last_bytes.clear();
+            last_bytes.extend_from_slice(stored);
+            last_bytes.resize(meta.size, 0);
+            last_payload_len = meta.payload_len;
+            has_last = true;
+            end = at + meta.size as u64;
+        }
+        Ok(None)
     }
 
     /// Reads a log that should be of `generation` and start at `first_seq`,
@@ -514,11 +623,12 @@ impl<D: Disk> Log<D> {
                 head.generation, head.first_seq
             )));
         }
-        if head.version > P::VERSION {
+        let prog_ver = P::runtime_version();
+        if head.version > prog_ver {
             return Err(OpenError::Version(format!(
                 "log {generation} was written by version {} of the program, later than this one, {}",
                 head.version,
-                P::VERSION
+                prog_ver
             )));
         }
         let len = disk.len()?;
@@ -547,6 +657,7 @@ impl<D: Disk> Log<D> {
                 log.id,
                 log.max_batch,
                 log.faults.ignore_crc,
+                repair,
             );
             while let Some((at, meta)) = reader.next_frame(log.end)? {
                 let raw = reader.frame_bytes(at, meta.size);
@@ -565,7 +676,7 @@ impl<D: Disk> Log<D> {
                     }
                     // Another version's changes are never read. Its time is the
                     // same for every version.
-                    if log.version != P::VERSION && meta.count > 0 {
+                    if log.version != prog_ver && meta.count > 0 {
                         return Err(OpenError::Version(format!(
                             "log {generation} holds changes made by version {0} of the program: \
                              open it with version {0} and close it with `Engine::close` first",
@@ -605,7 +716,7 @@ impl<D: Disk> Log<D> {
             reader.dirty_until
         };
 
-        if !repair || log.version != P::VERSION {
+        if !repair || log.version != prog_ver {
             return Ok((log, next_seq));
         }
         // The copy goes straight after the last good batch, and any non-zero
@@ -676,20 +787,21 @@ impl<D: Disk> Log<D> {
         if !self.fits(payload.len()) {
             return Err(io::Error::other("the batch does not fit in the log"));
         }
-        let mut bytes = Vec::with_capacity(size);
-        put_u32(&mut bytes, FRAME_MAGIC);
-        put_u64(&mut bytes, self.id);
-        put_u64(&mut bytes, self.next_batch);
-        put_u64(&mut bytes, first_seq);
-        put_u64(&mut bytes, time_ms);
-        put_u32(&mut bytes, count);
-        put_u32(&mut bytes, payload.len() as u32);
-        let crc = crc32c::crc32c_append(crc32c::crc32c(&bytes), payload);
-        put_u32(&mut bytes, crc);
-        bytes.extend_from_slice(payload);
-        bytes.resize(size, 0);
+        self.frame_buf.clear();
+        self.frame_buf.reserve(size);
+        put_u32(&mut self.frame_buf, FRAME_MAGIC);
+        put_u64(&mut self.frame_buf, self.id);
+        put_u64(&mut self.frame_buf, self.next_batch);
+        put_u64(&mut self.frame_buf, first_seq);
+        put_u64(&mut self.frame_buf, time_ms);
+        put_u32(&mut self.frame_buf, count);
+        put_u32(&mut self.frame_buf, payload.len() as u32);
+        let crc = crc32c::crc32c_append(crc32c::crc32c(&self.frame_buf), payload);
+        put_u32(&mut self.frame_buf, crc);
+        self.frame_buf.extend_from_slice(payload);
+        self.frame_buf.resize(size, 0);
 
-        let mut result = self.disk.write_at(self.end, &bytes);
+        let mut result = self.disk.write_at(self.end, &self.frame_buf);
         if result.is_ok() && !self.faults.skip_flush {
             result = self.disk.flush();
         }

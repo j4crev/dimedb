@@ -198,7 +198,7 @@ fn diff_table(old: &TableDef, new: &TableDef, changes: &mut Vec<SchemaChange>) {
             description: format!("key type changed from `{}` to `{}`", old.key, new.key),
         });
     }
-    if old.index != new.index {
+    if old.resolved_indexes() != new.resolved_indexes() {
         changes.push(SchemaChange {
             severity: Severity::Additive,
             target: format!("{target}.index"),
@@ -232,25 +232,21 @@ fn diff_table(old: &TableDef, new: &TableDef, changes: &mut Vec<SchemaChange>) {
         }
     } else if new.fields.len() > old.fields.len() {
         for nf in &new.fields[old.fields.len()..] {
-            if let Some(default) = &nf.default {
-                changes.push(SchemaChange {
-                    severity: Severity::Additive,
-                    target: format!("{target}.{}", nf.name),
-                    description: format!(
-                        "added trailing field `{}: {}` with default `{default}`",
-                        nf.name, nf.ty
-                    ),
-                });
-            } else {
-                changes.push(SchemaChange {
-                    severity: Severity::Breaking,
-                    target: format!("{target}.{}", nf.name),
-                    description: format!(
-                        "added field `{}: {}` without a default value",
-                        nf.name, nf.ty
-                    ),
-                });
-            }
+            let desc = match &nf.default {
+                Some(default) => format!(
+                    "added field `{}: {}` (default `{default}` requires bumping `app.version` and `upgrade_state`)",
+                    nf.name, nf.ty
+                ),
+                None => format!(
+                    "added field `{}: {}` without a default value",
+                    nf.name, nf.ty
+                ),
+            };
+            changes.push(SchemaChange {
+                severity: Severity::Breaking,
+                target: format!("{target}.{}", nf.name),
+                description: desc,
+            });
         }
     }
 }

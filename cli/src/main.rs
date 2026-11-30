@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use dimedb::disk::FileDir;
+use dimedb::disk::ReadOnlyDir;
 use dimedb::store;
 use dimedb_cli::codegen;
 use dimedb_cli::diff;
@@ -89,7 +89,7 @@ fn load_old_schema(old: Option<PathBuf>, db: Option<PathBuf>) -> Result<Schema, 
     match (old, db) {
         (Some(p), None) => Ok(Schema::from_file(&p, false)?.0),
         (None, Some(dir_path)) => {
-            let dir = FileDir::open(&dir_path)?;
+            let dir = ReadOnlyDir::open(&dir_path)?;
             let stored = store::read_schema(&dir)?
                 .ok_or("database has no stored schema file")?;
             let toml = stored

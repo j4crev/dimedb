@@ -383,6 +383,76 @@ where
     Ok(())
 }
 
+/// Verifies that after applying `writes`, no group extracted by `extract` has
+/// more than `max` rows matching `is_active` (full-scan fallback when the group
+/// field is not the primary `Table` index).
+pub fn check_quota<K, V, I, G, E, F>(
+    table_name: &'static str,
+    table: &Table<K, V, I>,
+    writes: &[&Row<K, V>],
+    max: usize,
+    extract: E,
+    is_active: F,
+) -> Result<(), InvariantError>
+where
+    K: Ord + Clone,
+    I: IndexBy<V>,
+    G: Ord + std::fmt::Debug,
+    E: Fn(&V) -> Option<G>,
+    F: Fn(&V) -> bool,
+{
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let mut final_writes: BTreeMap<&K, Option<&V>> = BTreeMap::new();
+    for row in writes {
+        match row {
+            Row::Put(k, v) => {
+                final_writes.insert(k, Some(v));
+            }
+            Row::Delete(k) => {
+                final_writes.insert(k, None);
+            }
+        }
+    }
+
+    let mut groups: BTreeMap<G, usize> = BTreeMap::new();
+    for &maybe_val in final_writes.values() {
+        if let Some(val) = maybe_val
+            && is_active(val)
+            && let Some(g) = extract(val)
+        {
+            *groups.entry(g).or_insert(0) += 1;
+        }
+    }
+    if groups.is_empty() {
+        return Ok(());
+    }
+
+    for (pk, val) in table.iter() {
+        if final_writes.contains_key(pk) || !is_active(val) {
+            continue;
+        }
+        if let Some(g) = extract(val)
+            && let Some(cnt) = groups.get_mut(&g)
+        {
+            *cnt += 1;
+        }
+    }
+
+    for (group, count) in groups {
+        if count > max {
+            return Err(InvariantError::QuotaExceeded {
+                table: table_name,
+                group: format!("{group:?}"),
+                count,
+                max,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// A reusable reserve-then-confirm hold state with an expiration timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub enum Hold<H> {

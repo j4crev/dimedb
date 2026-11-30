@@ -90,13 +90,12 @@ pub fn generate_rust(schema: &Schema, raw_toml: &str) -> String {
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
 
-        if let Some(idx) = &t.index {
+        for idx in t.resolved_indexes() {
             let _ = writeln!(out, "pub struct {};", idx.name);
             let _ = writeln!(out);
             let _ = writeln!(out, "impl IndexBy<{row_name}> for {} {{", idx.name);
             let _ = writeln!(out, "    type Key = {};", idx.ty);
             let _ = writeln!(out, "    fn key(row: &{row_name}) -> Option<Self::Key> {{");
-            // If field type is Option<T>, clone it directly; otherwise wrap in Some(...)
             let field_ty = t
                 .fields
                 .iter()
@@ -124,7 +123,7 @@ pub fn generate_rust(schema: &Schema, raw_toml: &str) -> String {
     for t in &schema.tables {
         let row_name = singular_pascal(&t.name);
         let _ = writeln!(out, "    #[dimedb(table = {})]", t.tag);
-        if let Some(idx) = &t.index {
+        if let Some(idx) = t.resolved_indexes().first() {
             let _ = writeln!(
                 out,
                 "    pub {}: Table<{}, {row_name}, {}>,",
@@ -217,7 +216,10 @@ fn emit_rust_invariant(out: &mut String, schema: &Schema, inv: &InvariantDef) {
                 out,
                 "        let rows: Vec<_> = writes.iter().filter_map(|w| match w {{ Write::{variant}(r) => Some(r), _ => None }}).collect();"
             );
-            let uses_index = t.index.as_ref().is_some_and(|i| i.field == *field);
+            let uses_index = t
+                .resolved_indexes()
+                .first()
+                .is_some_and(|i| i.field == *field);
             if uses_index {
                 let _ = writeln!(
                     out,
@@ -273,15 +275,30 @@ fn emit_rust_invariant(out: &mut String, schema: &Schema, inv: &InvariantDef) {
                 }
                 None => "|_| true".into(),
             };
-            if t.index.as_ref().is_some_and(|i| i.field == *group_field) {
+            let uses_index = t
+                .resolved_indexes()
+                .first()
+                .is_some_and(|i| i.field == *group_field);
+            if uses_index {
                 let _ = writeln!(
                     out,
                     "        dimedb::invariants::check_quota_indexed(\"{table}\", &state.{table}, &rows, {max}, {is_active})?;"
                 );
             } else {
+                let group_ty = t
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *group_field)
+                    .map(|f| f.ty.as_str())
+                    .unwrap_or("");
+                let extract = if group_ty.starts_with("Option<") {
+                    format!("|r| r.{group_field}.clone()")
+                } else {
+                    format!("|r| Some(r.{group_field}.clone())")
+                };
                 let _ = writeln!(
                     out,
-                    "        // Quota on unindexed field `{group_field}` checked via scan."
+                    "        dimedb::invariants::check_quota(\"{table}\", &state.{table}, &rows, {max}, {extract}, {is_active})?;"
                 );
             }
             let _ = writeln!(out, "    }}");
@@ -469,8 +486,10 @@ pub fn generate_wasm_rust(schema: &Schema) -> String {
         let _ = writeln!(out, "        unsafe {{");
         let _ = writeln!(
             out,
-            "            host_emit_put(Self::TAG, kb.as_ptr() as u32, kb.len() as u32, vb.as_ptr() as u32, vb.len() as u32);"
+            "            if host_emit_put(Self::TAG, kb.as_ptr() as u32, kb.len() as u32, vb.as_ptr() as u32, vb.len() as u32) < 0 {{"
         );
+        let _ = writeln!(out, "                core::arch::wasm32::unreachable();");
+        let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "        }}");
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out);
@@ -480,8 +499,10 @@ pub fn generate_wasm_rust(schema: &Schema) -> String {
         let _ = writeln!(out, "        unsafe {{");
         let _ = writeln!(
             out,
-            "            host_emit_delete(Self::TAG, kb.as_ptr() as u32, kb.len() as u32);"
+            "            if host_emit_delete(Self::TAG, kb.as_ptr() as u32, kb.len() as u32) < 0 {{"
         );
+        let _ = writeln!(out, "                core::arch::wasm32::unreachable();");
+        let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "        }}");
         let _ = writeln!(out, "    }}");
 
@@ -837,11 +858,11 @@ fn host_find_bytes(table: u32, idx_key: &[u8]) -> Option<Vec<u8>> {
             buf.truncate(n as usize);
             return Some(buf);
         }
-        if n == -2 && cap < 1024 * 1024 {
+        if n == -2 && cap < 4 * 1024 * 1024 {
             cap *= 2;
             continue;
         }
-        return None;
+        core::arch::wasm32::unreachable();
     }
 }
 

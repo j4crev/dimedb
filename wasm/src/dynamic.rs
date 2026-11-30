@@ -3,16 +3,20 @@
 //! Allows a host such as Unsworn to embed dimeDB as a sealed router—without
 //! compiling custom Rust row/command types—translating JSON ↔ dimeDB wire
 //! bytes dynamically from `dimedb.toml` while running `check` in-process in
-//! [`WasmRuntime`].
+//! [`crate::WasmRuntime`].
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use dimedb::log::OpenError;
+use dimedb::store::{ScopeEnter, StoredSchema};
 use dimedb::table::{Chunk, Tables};
-use dimedb::wire::{Decode, Encode, Reader, put_u32, put_u64};
+use dimedb::wire::{
+    Decode, Encode, Reader, layout_hash_bytes, layout_hash_init, layout_hash_u64, put_u32, put_u64,
+};
 use dimedb::{Engine, Lookup, LookupError, Options, Outcome, Program, Stopped, Verdict};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue, json};
@@ -101,9 +105,9 @@ pub struct DynamicSchema {
 pub struct AppMeta {
     pub name: String,
     pub version: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub presets: Vec<String>,
 }
 
@@ -114,9 +118,9 @@ pub struct TableSchema {
     pub key: String,
     #[serde(default)]
     pub fields: Vec<FieldSchema>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<IndexSchema>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub indexes: Vec<String>,
 }
 
@@ -125,7 +129,7 @@ impl TableSchema {
     /// and legacy `index = { ... }`), deduplicated by field name.
     pub fn resolved_indexes(&self) -> Vec<ResolvedIndex> {
         let mut out = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         if let Some(idx) = &self.index
             && seen.insert(idx.field.clone())
         {
@@ -156,6 +160,7 @@ pub struct FieldSchema {
     pub name: String,
     #[serde(rename = "type")]
     pub ty: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
 }
 
@@ -165,7 +170,7 @@ pub struct VariantSchema {
     pub tag: u8,
     #[serde(default)]
     pub fields: Vec<FieldSchema>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<CommandRule>,
 }
 
@@ -212,8 +217,8 @@ fn resolve_tag_group(
     require_nonzero: bool,
 ) -> Result<(Vec<u8>, BTreeMap<String, u8>), String> {
     let mut next_lock = locked.clone();
-    let mut used_tags: std::collections::BTreeSet<u8> = locked.values().copied().collect();
-    let mut claimed_in_schema = std::collections::BTreeSet::new();
+    let mut used_tags: BTreeSet<u8> = locked.values().copied().collect();
+    let mut claimed_in_schema = BTreeSet::new();
 
     // First pass: validate explicit tags and lock compatibility.
     for (name, explicit) in items {
@@ -418,7 +423,13 @@ impl DynamicSchema {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        let mut seen_tags = std::collections::BTreeSet::new();
+        if self.app.name.trim().is_empty() {
+            return Err("app.name must not be empty".into());
+        }
+        if self.app.version == 0 {
+            return Err("app.version must be >= 1".into());
+        }
+        let mut seen_tags = BTreeSet::new();
         for t in &self.tables {
             if !DYNAMIC_TAGS.contains(&t.tag) {
                 return Err(format!(
@@ -429,13 +440,21 @@ impl DynamicSchema {
             if !seen_tags.insert(t.tag) {
                 return Err(format!("duplicate table tag {} for `{}`", t.tag, t.name));
             }
-            if let Some(idx) = &t.index
-                && !t.fields.iter().any(|f| f.name == idx.field)
-            {
-                return Err(format!(
-                    "table `{}` index `{}` references unknown field `{}`",
-                    t.name, idx.name, idx.field
-                ));
+            DynWireType::parse(&t.key)
+                .map_err(|e| format!("table `{}` key: {e}", t.name))?;
+            for f in &t.fields {
+                DynWireType::parse(&f.ty)
+                    .map_err(|e| format!("table `{}` field `{}`: {e}", t.name, f.name))?;
+            }
+            if let Some(idx) = &t.index {
+                if !t.fields.iter().any(|f| f.name == idx.field) {
+                    return Err(format!(
+                        "table `{}` index `{}` references unknown field `{}`",
+                        t.name, idx.name, idx.field
+                    ));
+                }
+                DynWireType::parse(&idx.ty)
+                    .map_err(|e| format!("table `{}` index `{}`: {e}", t.name, idx.name))?;
             }
             for field_name in &t.indexes {
                 if !t.fields.iter().any(|f| f.name == *field_name) {
@@ -446,17 +465,542 @@ impl DynamicSchema {
                 }
             }
         }
+        let mut seen_cmd_tags = BTreeSet::new();
+        for c in &self.commands {
+            if !seen_cmd_tags.insert(c.tag) {
+                return Err(format!("duplicate command tag {} for `{}`", c.tag, c.name));
+            }
+            for f in &c.fields {
+                DynWireType::parse(&f.ty)
+                    .map_err(|e| format!("command `{}` field `{}`: {e}", c.name, f.name))?;
+            }
+        }
+        let mut seen_reply_tags = BTreeSet::new();
+        for r in &self.replies {
+            if !seen_reply_tags.insert(r.tag) {
+                return Err(format!("duplicate reply tag {} for `{}`", r.tag, r.name));
+            }
+            for f in &r.fields {
+                DynWireType::parse(&f.ty)
+                    .map_err(|e| format!("reply `{}` field `{}`: {e}", r.name, f.name))?;
+            }
+        }
+        let _ = resolve_fallback_error_tag(self)?;
         // Validate any declarative `[commands.rule]` blocks upfront.
         compile_rules(self)?;
         Ok(())
     }
 }
 
+/// Resolves a deterministic 0-field fallback error reply tag for `schema`.
+/// Prefers an explicit fieldless `Invalid` / `Error` / `Rejected` variant if
+/// declared; otherwise picks an unused tag in `0..=255` so fallback rejections
+/// never collide with field-bearing reply variants.
+pub(crate) fn resolve_fallback_error_tag(schema: &DynamicSchema) -> Result<u8, String> {
+    for preferred in ["Invalid", "Error", "Rejected"] {
+        if let Some(r) = schema
+            .replies
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(preferred) && r.fields.is_empty())
+        {
+            return Ok(r.tag);
+        }
+    }
+    let used: BTreeSet<u8> = schema.replies.iter().map(|r| r.tag).collect();
+    if let Some(tag) = (0u8..=255).find(|t| !used.contains(t)) {
+        return Ok(tag);
+    }
+    if let Some(r) = schema.replies.iter().find(|r| r.fields.is_empty()) {
+        return Ok(r.tag);
+    }
+    Err(
+        "schema occupies all 256 reply tags with field-bearing variants; declare at least one unit error reply (e.g. `Invalid`)"
+            .into(),
+    )
+}
+
 // ---------------------------------------------------------------------------
-// Dynamic `Tables` + `Program` storing raw wire-encoded keys and values
+// Parsed wire types, order-preserving keys, and per-thread `DynamicCodec`
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DynWireType {
+    Unit,
+    Bool,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+    String,
+    Option(Box<DynWireType>),
+    Vec(Box<DynWireType>),
+}
+
+impl DynWireType {
+    pub(crate) fn parse(s: &str) -> Result<Self, String> {
+        let s = s.trim();
+        match s {
+            "()" => Ok(Self::Unit),
+            "bool" => Ok(Self::Bool),
+            "u8" => Ok(Self::U8),
+            "u16" => Ok(Self::U16),
+            "u32" => Ok(Self::U32),
+            "u64" => Ok(Self::U64),
+            "u128" => Ok(Self::U128),
+            "i8" => Ok(Self::I8),
+            "i16" => Ok(Self::I16),
+            "i32" => Ok(Self::I32),
+            "i64" => Ok(Self::I64),
+            "i128" => Ok(Self::I128),
+            "String" => Ok(Self::String),
+            _ => {
+                if let Some(inner) = s.strip_prefix("Option<").and_then(|r| r.strip_suffix('>')) {
+                    Ok(Self::Option(Box::new(Self::parse(inner)?)))
+                } else if let Some(inner) = s.strip_prefix("Vec<").and_then(|r| r.strip_suffix('>'))
+                {
+                    Ok(Self::Vec(Box::new(Self::parse(inner)?)))
+                } else {
+                    Err(format!("unsupported wire type `{s}`"))
+                }
+            }
+        }
+    }
+
+    fn is_zero_sized(&self) -> bool {
+        match self {
+            Self::Unit => true,
+            _ => false,
+        }
+    }
+
+    fn skip(&self, r: &mut Reader<'_>) -> Option<()> {
+        match self {
+            Self::Unit => Some(()),
+            Self::Bool => bool::decode(r).map(|_| ()),
+            Self::U8 | Self::I8 => r.u8().map(|_| ()),
+            Self::U16 | Self::I16 => r.take(2).map(|_| ()),
+            Self::U32 | Self::I32 => r.take(4).map(|_| ()),
+            Self::U64 | Self::I64 => r.take(8).map(|_| ()),
+            Self::U128 | Self::I128 => r.take(16).map(|_| ()),
+            Self::String => String::decode(r).map(|_| ()),
+            Self::Option(inner) => match r.u8()? {
+                0 => Some(()),
+                1 => inner.skip(r),
+                _ => None,
+            },
+            Self::Vec(inner) => {
+                let len = usize::try_from(r.u64()?).ok()?;
+                if inner.is_zero_sized() {
+                    if len > 1_000_000 {
+                        return None;
+                    }
+                    return Some(());
+                }
+                if len > r.remaining() {
+                    return None;
+                }
+                for _ in 0..len {
+                    inner.skip(r)?;
+                }
+                Some(())
+            }
+        }
+    }
+
+    /// Appends an order-preserving byte representation of one encoded value
+    /// from `r` into `out` whose lexicographic byte order matches Rust `Ord`.
+    fn encode_sort_key(&self, r: &mut Reader<'_>, out: &mut Vec<u8>) -> Option<()> {
+        match self {
+            Self::Unit => Some(()),
+            Self::Bool => {
+                out.push(u8::from(bool::decode(r)?));
+                Some(())
+            }
+            Self::U8 => {
+                out.push(r.u8()?);
+                Some(())
+            }
+            Self::U16 => {
+                out.extend_from_slice(&u16::decode(r)?.to_be_bytes());
+                Some(())
+            }
+            Self::U32 => {
+                out.extend_from_slice(&u32::decode(r)?.to_be_bytes());
+                Some(())
+            }
+            Self::U64 => {
+                out.extend_from_slice(&u64::decode(r)?.to_be_bytes());
+                Some(())
+            }
+            Self::U128 => {
+                out.extend_from_slice(&u128::decode(r)?.to_be_bytes());
+                Some(())
+            }
+            Self::I8 => {
+                out.push((i8::decode(r)? as u8) ^ 0x80);
+                Some(())
+            }
+            Self::I16 => {
+                out.extend_from_slice(&((i16::decode(r)? as u16) ^ 0x8000).to_be_bytes());
+                Some(())
+            }
+            Self::I32 => {
+                out.extend_from_slice(&((i32::decode(r)? as u32) ^ 0x8000_0000).to_be_bytes());
+                Some(())
+            }
+            Self::I64 => {
+                out.extend_from_slice(
+                    &((i64::decode(r)? as u64) ^ 0x8000_0000_0000_0000).to_be_bytes(),
+                );
+                Some(())
+            }
+            Self::I128 => {
+                out.extend_from_slice(&((i128::decode(r)? as u128) ^ (1u128 << 127)).to_be_bytes());
+                Some(())
+            }
+            Self::String => {
+                let s = String::decode(r)?;
+                for &b in s.as_bytes() {
+                    if b == 0 {
+                        out.extend_from_slice(&[0x00, 0xFF]);
+                    } else {
+                        out.push(b);
+                    }
+                }
+                out.extend_from_slice(&[0x00, 0x00]);
+                Some(())
+            }
+            Self::Option(inner) => match r.u8()? {
+                0 => {
+                    out.push(0);
+                    Some(())
+                }
+                1 => {
+                    out.push(1);
+                    inner.encode_sort_key(r, out)
+                }
+                _ => None,
+            },
+            Self::Vec(inner) => {
+                let len = usize::try_from(r.u64()?).ok()?;
+                if inner.is_zero_sized() {
+                    if len > 1_000_000 {
+                        return None;
+                    }
+                    for _ in 0..len {
+                        out.push(1);
+                    }
+                    out.push(0);
+                    return Some(());
+                }
+                if len > r.remaining() {
+                    return None;
+                }
+                for _ in 0..len {
+                    out.push(1);
+                    inner.encode_sort_key(r, out)?;
+                }
+                out.push(0);
+                Some(())
+            }
+        }
+    }
+
+    fn layout_hash(&self) -> u64 {
+        match self {
+            Self::Unit => layout_hash_init("()"),
+            Self::Bool => layout_hash_init("bool"),
+            Self::U8 => layout_hash_init("u8"),
+            Self::U16 => layout_hash_init("u16"),
+            Self::U32 => layout_hash_init("u32"),
+            Self::U64 => layout_hash_init("u64"),
+            Self::U128 => layout_hash_init("u128"),
+            Self::I8 => layout_hash_init("i8"),
+            Self::I16 => layout_hash_init("i16"),
+            Self::I32 => layout_hash_init("i32"),
+            Self::I64 => layout_hash_init("i64"),
+            Self::I128 => layout_hash_init("i128"),
+            Self::String => layout_hash_init("String"),
+            Self::Option(inner) => layout_hash_u64(layout_hash_init("Option"), inner.layout_hash()),
+            Self::Vec(inner) => layout_hash_u64(layout_hash_init("Vec"), inner.layout_hash()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TableCodec {
+    pub(crate) key_ty: DynWireType,
+    pub(crate) field_tys: Vec<DynWireType>,
+    /// Field positions in `field_tys` that have declared secondary indexes.
+    pub(crate) indexed_fields: Vec<usize>,
+}
+
+impl TableCodec {
+    fn make_ordered_key(&self, raw_key: &[u8]) -> Option<OrderedKey> {
+        let mut r = Reader::new(raw_key);
+        let mut sort = Vec::with_capacity(raw_key.len().max(8));
+        self.key_ty.encode_sort_key(&mut r, &mut sort)?;
+        if !r.is_empty() {
+            return None;
+        }
+        Some(OrderedKey {
+            sort,
+            raw: raw_key.to_vec(),
+        })
+    }
+
+    fn validate_row(&self, raw_val: &[u8]) -> bool {
+        let mut r = Reader::new(raw_val);
+        for fty in &self.field_tys {
+            if fty.skip(&mut r).is_none() {
+                return false;
+            }
+        }
+        r.is_empty()
+    }
+
+    fn take_key<'a>(&self, r: &mut Reader<'a>) -> Option<&'a [u8]> {
+        take_typed_slice(&self.key_ty, r)
+    }
+
+    fn take_row<'a>(&self, r: &mut Reader<'a>) -> Option<&'a [u8]> {
+        take_fields_slice(&self.field_tys, r)
+    }
+
+    fn extract_field<'a>(&self, raw_val: &'a [u8], field_pos: usize) -> Option<&'a [u8]> {
+        let mut r = Reader::new(raw_val);
+        for (i, fty) in self.field_tys.iter().enumerate() {
+            let s = take_typed_slice(fty, &mut r)?;
+            if i == field_pos {
+                return Some(s);
+            }
+        }
+        None
+    }
+}
+
+fn take_typed_slice<'a>(ty: &DynWireType, r: &mut Reader<'a>) -> Option<&'a [u8]> {
+    let mut probe = *r;
+    ty.skip(&mut probe)?;
+    let consumed = r.remaining() - probe.remaining();
+    r.take(consumed)
+}
+
+fn take_fields_slice<'a>(tys: &[DynWireType], r: &mut Reader<'a>) -> Option<&'a [u8]> {
+    let mut probe = *r;
+    for ty in tys {
+        ty.skip(&mut probe)?;
+    }
+    let consumed = r.remaining() - probe.remaining();
+    r.take(consumed)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DynamicCodec {
+    pub(crate) version: u32,
+    pub(crate) tables: BTreeMap<u8, TableCodec>,
+    pub(crate) replies: BTreeMap<u8, Vec<DynWireType>>,
+    pub(crate) fallback_error_tag: u8,
+    pub(crate) stored_schema: StoredSchema,
+}
+
+impl PartialEq for DynamicCodec {
+    fn eq(&self, other: &Self) -> bool {
+        self.stored_schema == other.stored_schema
+    }
+}
+
+impl Eq for DynamicCodec {}
+
+impl DynamicCodec {
+    pub(crate) fn from_schema(schema: &DynamicSchema) -> Result<Arc<Self>, String> {
+        let mut tables = BTreeMap::new();
+        let mut table_layouts = Vec::with_capacity(schema.tables.len());
+
+        let mut sorted_tables: Vec<&TableSchema> = schema.tables.iter().collect();
+        sorted_tables.sort_by_key(|t| t.tag);
+
+        for t in sorted_tables {
+            let key_ty = DynWireType::parse(&t.key)?;
+            let mut field_tys = Vec::with_capacity(t.fields.len());
+            for f in &t.fields {
+                field_tys.push(DynWireType::parse(&f.ty)?);
+            }
+            let mut indexed_fields = Vec::new();
+            for idx in t.resolved_indexes() {
+                if let Some(pos) = t.fields.iter().position(|f| f.name == idx.field)
+                    && !indexed_fields.contains(&pos)
+                {
+                    indexed_fields.push(pos);
+                }
+            }
+
+            let mut th = layout_hash_init("DynamicTable");
+            th = layout_hash_u64(th, key_ty.layout_hash());
+            for (f, fty) in t.fields.iter().zip(field_tys.iter()) {
+                th = layout_hash_bytes(th, f.name.as_bytes());
+                th = layout_hash_u64(th, fty.layout_hash());
+            }
+            table_layouts.push((t.tag, th));
+
+            tables.insert(
+                t.tag,
+                TableCodec {
+                    key_ty,
+                    field_tys,
+                    indexed_fields,
+                },
+            );
+        }
+
+        let mut replies = BTreeMap::new();
+        let mut sorted_replies: Vec<&VariantSchema> = schema.replies.iter().collect();
+        sorted_replies.sort_by_key(|r| r.tag);
+
+        let mut rh = layout_hash_init("DynamicReply");
+        for r in sorted_replies {
+            rh = layout_hash_u64(rh, u64::from(r.tag));
+            rh = layout_hash_bytes(rh, r.name.as_bytes());
+            let mut field_tys = Vec::with_capacity(r.fields.len());
+            for f in &r.fields {
+                let fty = DynWireType::parse(&f.ty)?;
+                rh = layout_hash_bytes(rh, f.name.as_bytes());
+                rh = layout_hash_u64(rh, fty.layout_hash());
+                field_tys.push(fty);
+            }
+            replies.insert(r.tag, field_tys);
+        }
+
+        let fallback_error_tag = resolve_fallback_error_tag(schema)?;
+
+        // Canonical schema TOML with presets already materialized and tags resolved,
+        // so `dimedb diff --db` / `dimedb plan --db` can inspect any DynamicEngine DB.
+        let canonical = DynamicSchema {
+            app: AppMeta {
+                name: schema.app.name.clone(),
+                version: schema.app.version,
+                preset: None,
+                presets: Vec::new(),
+            },
+            tables: schema.tables.clone(),
+            commands: schema.commands.clone(),
+            replies: schema.replies.clone(),
+        };
+        let schema_toml = toml::to_string_pretty(&canonical)
+            .map_err(|e| format!("failed to serialize canonical schema: {e}"))?;
+
+        let stored_schema = StoredSchema {
+            version: schema.app.version,
+            reply_layout: rh,
+            tables: table_layouts,
+            schema_toml: Some(schema_toml),
+        };
+
+        Ok(Arc::new(DynamicCodec {
+            version: schema.app.version,
+            tables,
+            replies,
+            fallback_error_tag,
+            stored_schema,
+        }))
+    }
+
+    pub(crate) fn validate_reply_bytes(&self, bytes: &[u8]) -> bool {
+        let mut r = Reader::new(bytes);
+        let Some(tag) = r.u8() else {
+            return false;
+        };
+        if let Some(fields) = self.replies.get(&tag) {
+            for fty in fields {
+                if fty.skip(&mut r).is_none() {
+                    return false;
+                }
+            }
+            r.is_empty()
+        } else if tag == self.fallback_error_tag {
+            r.is_empty()
+        } else {
+            false
+        }
+    }
+
+    fn decode_reply_bytes(&self, r: &mut Reader<'_>) -> Option<Vec<u8>> {
+        let mut probe = *r;
+        let tag = probe.u8()?;
+        if let Some(fields) = self.replies.get(&tag) {
+            for fty in fields {
+                fty.skip(&mut probe)?;
+            }
+        } else if tag != self.fallback_error_tag {
+            return None;
+        }
+        let consumed = r.remaining() - probe.remaining();
+        Some(r.take(consumed)?.to_vec())
+    }
+}
+
+thread_local! {
+    static ACTIVE_CODEC: RefCell<Vec<Arc<DynamicCodec>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) struct CodecScopeGuard;
+
+impl Drop for CodecScopeGuard {
+    fn drop(&mut self) {
+        ACTIVE_CODEC.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+pub(crate) fn enter_dynamic_codec(codec: Arc<DynamicCodec>) -> CodecScopeGuard {
+    ACTIVE_CODEC.with(|stack| {
+        stack.borrow_mut().push(codec);
+    });
+    CodecScopeGuard
+}
+
+pub(crate) fn active_dynamic_codec() -> Option<Arc<DynamicCodec>> {
+    ACTIVE_CODEC.with(|stack| stack.borrow().last().cloned())
+}
+
+pub(crate) fn make_scope_enter(codec: Arc<DynamicCodec>) -> ScopeEnter {
+    Arc::new(move || Box::new(enter_dynamic_codec(codec.clone())))
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic `Tables` + `Program` using standard wire format + secondary indexes
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OrderedKey {
+    sort: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+impl Ord for OrderedKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.sort
+            .cmp(&other.sort)
+            .then_with(|| self.raw.cmp(&other.raw))
+    }
+}
+
+impl PartialOrd for OrderedKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// A single row write to a dynamic table (tag + encoded key + optional value).
+/// Encodes on disk as `[table_tag: u8, op: u8 (1=Put, 2=Delete), raw_key..., raw_val...]`,
+/// matching `#[derive(Tables)]` and `dimedb-cli` byte-for-byte.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DynamicWrite {
     Put {
@@ -474,15 +1018,15 @@ impl Encode for DynamicWrite {
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
             DynamicWrite::Put { table, key, val } => {
-                out.push(1);
                 out.push(*table);
-                key.encode(out);
-                val.encode(out);
+                out.push(1);
+                out.extend_from_slice(key);
+                out.extend_from_slice(val);
             }
             DynamicWrite::Delete { table, key } => {
-                out.push(2);
                 out.push(*table);
-                key.encode(out);
+                out.push(2);
+                out.extend_from_slice(key);
             }
         }
     }
@@ -490,32 +1034,139 @@ impl Encode for DynamicWrite {
 
 impl Decode for DynamicWrite {
     fn decode(input: &mut Reader<'_>) -> Option<Self> {
-        match input.u8()? {
-            1 => Some(DynamicWrite::Put {
-                table: input.u8()?,
-                key: Vec::<u8>::decode(input)?,
-                val: Vec::<u8>::decode(input)?,
-            }),
-            2 => Some(DynamicWrite::Delete {
-                table: input.u8()?,
-                key: Vec::<u8>::decode(input)?,
-            }),
+        let codec = active_dynamic_codec()?;
+        let table = input.u8()?;
+        let op = input.u8()?;
+        let tc = codec.tables.get(&table)?;
+        match op {
+            1 => {
+                let key = tc.take_key(input)?.to_vec();
+                let val = tc.take_row(input)?.to_vec();
+                Some(DynamicWrite::Put { table, key, val })
+            }
+            2 => {
+                let key = tc.take_key(input)?.to_vec();
+                Some(DynamicWrite::Delete { table, key })
+            }
             _ => None,
         }
     }
 }
 
-/// Dynamic table state: `table_tag -> (encoded_key -> encoded_val)`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Dynamic table state: `table_tag -> (OrderedKey -> encoded_val)` plus
+/// incremental in-memory secondary indexes `(table_tag, field_pos) -> (field_bytes -> BTreeSet<OrderedKey>)`.
+#[derive(Debug, Clone)]
 pub struct DynamicState {
-    tables: BTreeMap<u8, BTreeMap<Vec<u8>, Vec<u8>>>,
+    codec: Option<Arc<DynamicCodec>>,
+    tables: BTreeMap<u8, BTreeMap<OrderedKey, Vec<u8>>>,
+    indexes: BTreeMap<(u8, usize), BTreeMap<Vec<u8>, BTreeSet<OrderedKey>>>,
 }
 
+impl Default for DynamicState {
+    fn default() -> Self {
+        DynamicState {
+            codec: active_dynamic_codec(),
+            tables: BTreeMap::new(),
+            indexes: BTreeMap::new(),
+        }
+    }
+}
+
+impl PartialEq for DynamicState {
+    fn eq(&self, other: &Self) -> bool {
+        self.tables == other.tables
+    }
+}
+
+impl Eq for DynamicState {}
+
 impl DynamicState {
+    fn make_key(&self, table: u8, raw_key: &[u8]) -> Option<OrderedKey> {
+        let codec = self.codec.as_deref().or_else(|| {
+            // Fallback to thread-local if state was constructed before scope.
+            None
+        });
+        if let Some(c) = codec {
+            c.tables.get(&table)?.make_ordered_key(raw_key)
+        } else if let Some(c) = active_dynamic_codec() {
+            c.tables.get(&table)?.make_ordered_key(raw_key)
+        } else {
+            Some(OrderedKey {
+                sort: raw_key.to_vec(),
+                raw: raw_key.to_vec(),
+            })
+        }
+    }
+
+    fn resolved_codec(&self) -> Option<Arc<DynamicCodec>> {
+        self.codec.clone().or_else(active_dynamic_codec)
+    }
+
+    fn unindex_row(&mut self, table: u8, ok: &OrderedKey, old_val: &[u8]) {
+        let Some(codec) = self.resolved_codec() else {
+            return;
+        };
+        let Some(tc) = codec.tables.get(&table) else {
+            return;
+        };
+        for &field_pos in &tc.indexed_fields {
+            if let Some(fbytes) = tc.extract_field(old_val, field_pos)
+                && let Some(idx_map) = self.indexes.get_mut(&(table, field_pos))
+                && let Some(set) = idx_map.get_mut(fbytes)
+            {
+                set.remove(ok);
+                if set.is_empty() {
+                    idx_map.remove(fbytes);
+                }
+            }
+        }
+    }
+
+    fn index_row(&mut self, table: u8, ok: &OrderedKey, new_val: &[u8]) {
+        let Some(codec) = self.resolved_codec() else {
+            return;
+        };
+        let Some(tc) = codec.tables.get(&table) else {
+            return;
+        };
+        for &field_pos in &tc.indexed_fields {
+            if let Some(fbytes) = tc.extract_field(new_val, field_pos) {
+                self.indexes
+                    .entry((table, field_pos))
+                    .or_default()
+                    .entry(fbytes.to_vec())
+                    .or_default()
+                    .insert(ok.clone());
+            }
+        }
+    }
+
+    fn put_raw(&mut self, table: u8, raw_key: &[u8], raw_val: Vec<u8>) -> Option<()> {
+        if self.codec.is_none() {
+            self.codec = active_dynamic_codec();
+        }
+        let ok = self.make_key(table, raw_key)?;
+        if let Some(old_val) = self.tables.entry(table).or_default().insert(ok.clone(), raw_val.clone()) {
+            self.unindex_row(table, &ok, &old_val);
+        }
+        self.index_row(table, &ok, &raw_val);
+        Some(())
+    }
+
+    fn delete_raw(&mut self, table: u8, raw_key: &[u8]) {
+        let Some(ok) = self.make_key(table, raw_key) else {
+            return;
+        };
+        if let Some(old_val) = self.tables.get_mut(&table).and_then(|t| t.remove(&ok)) {
+            self.unindex_row(table, &ok, &old_val);
+        }
+    }
+
     pub fn get(&self, table: u8, key: &[u8]) -> Option<&[u8]> {
+        let ok = self.make_key(table, key)?;
         self.tables
             .get(&table)
-            .and_then(|t| t.get(key))
+            .and_then(|t| t.get(&ok))
             .map(Vec::as_slice)
     }
 
@@ -523,7 +1174,58 @@ impl DynamicState {
         self.tables
             .get(&table)
             .into_iter()
-            .flat_map(|t| t.iter().map(|(k, v)| (k.as_slice(), v.as_slice())))
+            .flat_map(|t| t.iter().map(|(k, v)| (k.raw.as_slice(), v.as_slice())))
+    }
+
+    /// O(log N) count of rows matching `target_bytes` on indexed `field_pos`.
+    pub(crate) fn count_indexed(&self, table: u8, field_pos: usize, target_bytes: &[u8]) -> usize {
+        self.indexes
+            .get(&(table, field_pos))
+            .and_then(|m| m.get(target_bytes))
+            .map_or(0, BTreeSet::len)
+    }
+
+    /// O(log N + K) iterator over `(raw_key, raw_val)` matching `target_bytes` on indexed `field_pos`.
+    pub(crate) fn iter_indexed<'a>(
+        &'a self,
+        table: u8,
+        field_pos: usize,
+        target_bytes: &[u8],
+    ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+        let rows = self.tables.get(&table);
+        self.indexes
+            .get(&(table, field_pos))
+            .and_then(|m| m.get(target_bytes))
+            .into_iter()
+            .flatten()
+            .filter_map(move |ok| {
+                let v = rows?.get(ok)?;
+                Some((ok.raw.as_slice(), v.as_slice()))
+            })
+    }
+
+    fn list_after(
+        &self,
+        table: u8,
+        after_raw: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        let Some(t) = self.tables.get(&table) else {
+            return Ok(Vec::new());
+        };
+        let from = match after_raw {
+            Some(k) => {
+                let ok = self
+                    .make_key(table, k)
+                    .ok_or_else(|| "invalid cursor key".to_string())?;
+                std::ops::Bound::Excluded(ok)
+            }
+            None => std::ops::Bound::Unbounded,
+        };
+        Ok(t.range((from, std::ops::Bound::Unbounded))
+            .take(limit)
+            .map(|(k, v)| (k.raw.clone(), v.clone()))
+            .collect())
     }
 }
 
@@ -534,8 +1236,8 @@ impl Encode for DynamicState {
             tag.encode(out);
             (rows.len() as u64).encode(out);
             for (k, v) in rows {
-                k.encode(out);
-                v.encode(out);
+                out.extend_from_slice(&k.raw);
+                out.extend_from_slice(v);
             }
         }
     }
@@ -543,20 +1245,24 @@ impl Encode for DynamicState {
 
 impl Decode for DynamicState {
     fn decode(input: &mut Reader<'_>) -> Option<Self> {
+        let codec = active_dynamic_codec()?;
         let count = input.u8()?;
-        let mut tables = BTreeMap::new();
+        let mut state = DynamicState {
+            codec: Some(codec.clone()),
+            tables: BTreeMap::new(),
+            indexes: BTreeMap::new(),
+        };
         for _ in 0..count {
             let tag = input.u8()?;
+            let tc = codec.tables.get(&tag)?;
             let rows_len = usize::try_from(input.u64()?).ok()?;
-            let mut rows = BTreeMap::new();
             for _ in 0..rows_len {
-                let k = Vec::<u8>::decode(input)?;
-                let v = Vec::<u8>::decode(input)?;
-                rows.insert(k, v);
+                let k = tc.take_key(input)?;
+                let v = tc.take_row(input)?.to_vec();
+                state.put_raw(tag, k, v)?;
             }
-            tables.insert(tag, rows);
         }
-        Some(DynamicState { tables })
+        Some(state)
     }
 }
 
@@ -583,28 +1289,29 @@ impl Tables for DynamicState {
     fn apply(&mut self, write: &DynamicWrite) {
         match write {
             DynamicWrite::Put { table, key, val } => {
-                self.tables
-                    .entry(*table)
-                    .or_default()
-                    .insert(key.clone(), val.clone());
+                let _ = self.put_raw(*table, key, val.clone());
             }
             DynamicWrite::Delete { table, key } => {
-                if let Some(t) = self.tables.get_mut(table) {
-                    t.remove(key);
-                }
+                self.delete_raw(*table, key);
             }
         }
     }
 
     fn order(a: &DynamicWrite, b: &DynamicWrite) -> Ordering {
-        fn key_of(w: &DynamicWrite) -> (u8, &[u8]) {
-            match w {
-                DynamicWrite::Put { table, key, .. } | DynamicWrite::Delete { table, key } => {
-                    (*table, key.as_slice())
-                }
+        let (ta, ka) = match a {
+            DynamicWrite::Put { table, key, .. } | DynamicWrite::Delete { table, key } => {
+                (*table, key.as_slice())
             }
+        };
+        let (tb, kb) = match b {
+            DynamicWrite::Put { table, key, .. } | DynamicWrite::Delete { table, key } => {
+                (*table, key.as_slice())
+            }
+        };
+        match ta.cmp(&tb) {
+            Ordering::Equal => Self::key_cmp(ta, ka, kb).unwrap_or_else(|| ka.cmp(kb)),
+            ord => ord,
         }
-        key_of(a).cmp(&key_of(b))
     }
 
     fn rows_in(&self, table: u8) -> usize {
@@ -615,16 +1322,14 @@ impl Tables for DynamicState {
         match write {
             DynamicWrite::Put { table, key, .. } => {
                 let exists = self
-                    .tables
-                    .get(table)
-                    .is_some_and(|t| t.contains_key(key));
+                    .make_key(*table, key)
+                    .is_some_and(|ok| self.tables.get(table).is_some_and(|t| t.contains_key(&ok)));
                 i64::from(!exists)
             }
             DynamicWrite::Delete { table, key } => {
                 let exists = self
-                    .tables
-                    .get(table)
-                    .is_some_and(|t| t.contains_key(key));
+                    .make_key(*table, key)
+                    .is_some_and(|ok| self.tables.get(table).is_some_and(|t| t.contains_key(&ok)));
                 -i64::from(exists)
             }
         }
@@ -633,7 +1338,7 @@ impl Tables for DynamicState {
     fn last_key(&self, table: u8) -> Option<Vec<u8>> {
         self.tables
             .get(&table)
-            .and_then(|t| t.last_key_value().map(|(k, _)| k.clone()))
+            .and_then(|t| t.last_key_value().map(|(k, _)| k.raw.clone()))
     }
 
     fn copy_rows(
@@ -644,6 +1349,9 @@ impl Tables for DynamicState {
         out: &mut Vec<u8>,
     ) -> Option<Chunk> {
         let Some(t) = self.tables.get(&table) else {
+            if let Some(k) = after {
+                self.make_key(table, k)?;
+            }
             return Some(Chunk {
                 rows: 0,
                 last: None,
@@ -651,38 +1359,49 @@ impl Tables for DynamicState {
             });
         };
         let from = match after {
-            Some(k) => std::ops::Bound::Excluded(k.to_vec()),
+            Some(k) => std::ops::Bound::Excluded(self.make_key(table, k)?),
             None => std::ops::Bound::Unbounded,
         };
         let mut iter = t.range((from, std::ops::Bound::Unbounded));
         let mut rows = 0;
         let mut last = None;
         for (k, v) in iter.by_ref().take(max) {
-            k.encode(out);
-            v.encode(out);
+            out.extend_from_slice(&k.raw);
+            out.extend_from_slice(v);
             rows += 1;
-            last = Some(k.clone());
+            last = Some(k.raw.clone());
         }
         let end = iter.next().is_none();
         Some(Chunk { rows, last, end })
     }
 
     fn load_rows(&mut self, table: u8, count: u64, input: &mut Reader<'_>) -> Option<()> {
-        let t = self.tables.entry(table).or_default();
+        let codec = self.resolved_codec()?;
+        let tc = codec.tables.get(&table)?;
         for _ in 0..count {
-            let k = Vec::<u8>::decode(input)?;
-            let v = Vec::<u8>::decode(input)?;
-            t.insert(k, v);
+            let k = tc.take_key(input)?;
+            let v = tc.take_row(input)?.to_vec();
+            self.put_raw(table, k, v)?;
         }
         Some(())
     }
 
-    fn key_cmp(_table: u8, a: &[u8], b: &[u8]) -> Option<Ordering> {
-        Some(a.cmp(b))
+    fn key_cmp(table: u8, a: &[u8], b: &[u8]) -> Option<Ordering> {
+        if let Some(codec) = active_dynamic_codec() {
+            let tc = codec.tables.get(&table)?;
+            let ka = tc.make_ordered_key(a)?;
+            let kb = tc.make_ordered_key(b)?;
+            Some(ka.cmp(&kb))
+        } else {
+            Some(a.cmp(b))
+        }
     }
 
     fn get_encoded(&self, table: u8, key: &[u8], out: &mut Vec<u8>) -> Option<bool> {
-        match self.get(table, key) {
+        let codec = self.resolved_codec()?;
+        let tc = codec.tables.get(&table)?;
+        let ok = tc.make_ordered_key(key)?;
+        match self.tables.get(&table).and_then(|t| t.get(&ok)) {
             Some(v) => {
                 out.extend_from_slice(v);
                 Some(true)
@@ -691,27 +1410,69 @@ impl Tables for DynamicState {
         }
     }
 
-    fn find_encoded(&self, table: u8, _index_key: &[u8], out: &mut Vec<u8>) -> Option<u32> {
-        const MAX_FIND_BYTES: usize = 1024 * 1024;
-        let Some(t) = self.tables.get(&table) else {
+    fn find_encoded(&self, table: u8, index_key: &[u8], out: &mut Vec<u8>) -> Option<u32> {
+        const MAX_FIND_BYTES: usize = 4 * 1024 * 1024;
+        let codec = self.resolved_codec()?;
+        let tc = codec.tables.get(&table)?;
+        if tc.indexed_fields.is_empty() {
+            return Some(0);
+        }
+        let Some(rows) = self.tables.get(&table) else {
             return Some(0);
         };
-        let mut count = 0u32;
-        for (k, v) in t {
-            let entry_len = 8usize.saturating_add(k.len()).saturating_add(v.len());
+
+        let mut emit_row = |ok: &OrderedKey, count: &mut u32| -> Option<()> {
+            let v = rows.get(ok)?;
+            let entry_len = 8usize.saturating_add(ok.raw.len()).saturating_add(v.len());
             if out.len().saturating_add(entry_len) > MAX_FIND_BYTES {
                 return None;
             }
-            put_u32(out, k.len() as u32);
-            out.extend_from_slice(k);
+            put_u32(out, ok.raw.len() as u32);
+            out.extend_from_slice(&ok.raw);
             put_u32(out, v.len() as u32);
             out.extend_from_slice(v);
-            count += 1;
+            *count = count.checked_add(1)?;
+            Some(())
+        };
+
+        let mut count = 0u32;
+        if tc.indexed_fields.len() == 1 {
+            let field_pos = tc.indexed_fields[0];
+            if let Some(pks) = self
+                .indexes
+                .get(&(table, field_pos))
+                .and_then(|m| m.get(index_key))
+            {
+                for ok in pks {
+                    emit_row(ok, &mut count)?;
+                }
+            }
+        } else {
+            let mut union_pks: BTreeSet<&OrderedKey> = BTreeSet::new();
+            for &field_pos in &tc.indexed_fields {
+                if let Some(pks) = self
+                    .indexes
+                    .get(&(table, field_pos))
+                    .and_then(|m| m.get(index_key))
+                {
+                    union_pks.extend(pks.iter());
+                }
+            }
+            for ok in union_pks {
+                emit_row(ok, &mut count)?;
+            }
         }
         Some(count)
     }
 
     fn decode_put(table: u8, key: &[u8], val: &[u8]) -> Option<DynamicWrite> {
+        if let Some(codec) = active_dynamic_codec() {
+            let tc = codec.tables.get(&table)?;
+            tc.make_ordered_key(key)?;
+            if !tc.validate_row(val) {
+                return None;
+            }
+        }
         Some(DynamicWrite::Put {
             table,
             key: key.to_vec(),
@@ -720,6 +1481,10 @@ impl Tables for DynamicState {
     }
 
     fn decode_delete(table: u8, key: &[u8]) -> Option<DynamicWrite> {
+        if let Some(codec) = active_dynamic_codec() {
+            let tc = codec.tables.get(&table)?;
+            tc.make_ordered_key(key)?;
+        }
         Some(DynamicWrite::Delete {
             table,
             key: key.to_vec(),
@@ -737,32 +1502,21 @@ impl Encode for DynamicCommand {
     }
 }
 
-/// Raw wire-encoded reply bytes returned by the Wasm guest `check`.
+/// Raw wire-encoded reply bytes (`[reply_tag: u8, raw_fields...]`), matching
+/// compiled `#[derive(Encode, Decode)]` enums byte-for-byte.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynamicReply(pub Vec<u8>);
 
 impl Encode for DynamicReply {
     fn encode(&self, out: &mut Vec<u8>) {
-        // Length-prefixed when stored in the log/ID files, raw when passed over Wasm ABI.
-        // Wait: WasmRuntime decodes P::Reply from reply_slice using `P::Reply::decode`
-        // AND `store` encodes/decodes P::Reply in logs & ID files. Using raw remaining
-        // bytes for Wasm and length-prefix for store would conflict; instead we use
-        // length-prefixed `Vec<u8>` everywhere EXCEPT WasmRuntime decodes via `Decode`!
-        // Since Wasm guest writes raw reply bytes (e.g. `[tag, u64...]`), `DynamicReply`
-        // encodes as `Vec<u8>` in logs and `DynamicEngine` wraps the Wasm reply bytes.
-        self.0.encode(out);
+        out.extend_from_slice(&self.0);
     }
 }
 
 impl Decode for DynamicReply {
     fn decode(input: &mut Reader<'_>) -> Option<Self> {
-        // If called from log/ID files, it's length-prefixed.
-        // Note: WasmRuntime decodes `P::Reply` from the guest's `reply_ptr..reply_len`.
-        // To keep both identical, `DynamicProgram` uses `WasmReply`? Even simpler:
-        // `DynamicReply` encodes with a u64 length prefix, OR we use a custom `Checker`
-        // that wraps `WasmRuntime`? Let's make `DynamicEngine` wrap `WasmRuntime` cleanly
-        // so the guest still writes plain raw reply bytes (identical to `guest-rules`!)!
-        Vec::<u8>::decode(input).map(DynamicReply)
+        let codec = active_dynamic_codec()?;
+        codec.decode_reply_bytes(input).map(DynamicReply)
     }
 }
 
@@ -774,13 +1528,21 @@ impl Program for DynamicProgram {
     type Reply = DynamicReply;
     const VERSION: u32 = 1;
 
+    fn runtime_version() -> u32 {
+        active_dynamic_codec().map_or(Self::VERSION, |c| c.version)
+    }
+
+    fn runtime_schema() -> Option<StoredSchema> {
+        active_dynamic_codec().map(|c| c.stored_schema.clone())
+    }
+
     fn check(
         _state: &DynamicState,
         _command: &DynamicCommand,
         _now_ms: u64,
     ) -> Verdict<DynamicWrite, DynamicReply> {
-        // Always overridden by `WasmRuntime` via `Engine::set_checker`.
-        Verdict::Reject(DynamicReply(vec![11]))
+        let tag = active_dynamic_codec().map_or(0, |c| c.fallback_error_tag);
+        Verdict::Reject(DynamicReply(vec![tag]))
     }
 }
 
@@ -793,7 +1555,9 @@ pub fn encode_json_value(ty: &str, val: &JsonValue, out: &mut Vec<u8>) -> Result
     match ty {
         "()" => Ok(()),
         "bool" => {
-            let b = val.as_bool().ok_or_else(|| format!("expected bool, got {val}"))?;
+            let b = val
+                .as_bool()
+                .ok_or_else(|| format!("expected bool, got {val}"))?;
             b.encode(out);
             Ok(())
         }
@@ -804,12 +1568,16 @@ pub fn encode_json_value(ty: &str, val: &JsonValue, out: &mut Vec<u8>) -> Result
         }
         "u16" => {
             let n = as_u64(val)?;
-            u16::try_from(n).map_err(|_| "u16 out of range")?.encode(out);
+            u16::try_from(n)
+                .map_err(|_| "u16 out of range")?
+                .encode(out);
             Ok(())
         }
         "u32" => {
             let n = as_u64(val)?;
-            u32::try_from(n).map_err(|_| "u32 out of range")?.encode(out);
+            u32::try_from(n)
+                .map_err(|_| "u32 out of range")?
+                .encode(out);
             Ok(())
         }
         "u64" => {
@@ -828,12 +1596,16 @@ pub fn encode_json_value(ty: &str, val: &JsonValue, out: &mut Vec<u8>) -> Result
         }
         "i16" => {
             let n = as_i64(val)?;
-            i16::try_from(n).map_err(|_| "i16 out of range")?.encode(out);
+            i16::try_from(n)
+                .map_err(|_| "i16 out of range")?
+                .encode(out);
             Ok(())
         }
         "i32" => {
             let n = as_i64(val)?;
-            i32::try_from(n).map_err(|_| "i32 out of range")?.encode(out);
+            i32::try_from(n)
+                .map_err(|_| "i32 out of range")?
+                .encode(out);
             Ok(())
         }
         "i64" => {
@@ -846,7 +1618,9 @@ pub fn encode_json_value(ty: &str, val: &JsonValue, out: &mut Vec<u8>) -> Result
             Ok(())
         }
         "String" => {
-            let s = val.as_str().ok_or_else(|| format!("expected string, got {val}"))?;
+            let s = val
+                .as_str()
+                .ok_or_else(|| format!("expected string, got {val}"))?;
             s.encode(out);
             Ok(())
         }
@@ -862,7 +1636,9 @@ pub fn encode_json_value(ty: &str, val: &JsonValue, out: &mut Vec<u8>) -> Result
         }
         _ if ty.starts_with("Vec<") && ty.ends_with('>') => {
             let inner = &ty[4..ty.len() - 1];
-            let arr = val.as_array().ok_or_else(|| format!("expected array, got {val}"))?;
+            let arr = val
+                .as_array()
+                .ok_or_else(|| format!("expected array, got {val}"))?;
             put_u64(out, arr.len() as u64);
             for item in arr {
                 encode_json_value(inner, item, out)?;
@@ -898,8 +1674,14 @@ pub fn decode_json_value(ty: &str, r: &mut Reader<'_>) -> Option<JsonValue> {
             }
         }
         _ if ty.starts_with("Vec<") && ty.ends_with('>') => {
-            let inner = &ty[4..ty.len() - 1];
+            let inner = &ty[4..ty.len() - 1].trim();
             let len = usize::try_from(r.u64()?).ok()?;
+            if *inner == "()" {
+                if len > 1_000_000 {
+                    return None;
+                }
+                return Some(JsonValue::Array(vec![JsonValue::Null; len]));
+            }
             if len > r.remaining() {
                 return None;
             }
@@ -970,6 +1752,7 @@ pub fn parse_request_id(val: &JsonValue) -> Result<u128, String> {
 pub struct DynamicEngine {
     engine: Engine<DynamicProgram>,
     schema: Arc<DynamicSchema>,
+    codec: Arc<DynamicCodec>,
     wasm_config: WasmConfig,
 }
 
@@ -993,6 +1776,8 @@ impl DynamicEngine {
         options: Options,
         wasm_config: WasmConfig,
     ) -> Result<Self, String> {
+        schema.validate()?;
+        let codec = DynamicCodec::from_schema(&schema)?;
         let schema = Arc::new(schema);
         if wasm_bytes.is_none() && !schema.has_all_declarative_rules() {
             let missing: Vec<&str> = schema
@@ -1005,12 +1790,13 @@ impl DynamicEngine {
                 "no Wasm rules provided and commands {missing:?} have no declarative `[commands.rule]`"
             ));
         }
-        let engine = Engine::<DynamicProgram>::open(dir, options)
+        let scope = make_scope_enter(codec.clone());
+        let engine = Engine::<DynamicProgram>::open_with_scope(dir, options, Some(scope))
             .map_err(|e: OpenError| e.to_string())?;
         let wasm_checker = match wasm_bytes {
             Some(bytes) => {
                 let compiled = CompiledRules::compile(bytes, wasm_config)?;
-                Some(make_raw_wasm_checker(&compiled)?)
+                Some(make_raw_wasm_checker(&compiled, codec.clone())?)
             }
             None => None,
         };
@@ -1025,6 +1811,7 @@ impl DynamicEngine {
         Ok(DynamicEngine {
             engine,
             schema,
+            codec,
             wasm_config,
         })
     }
@@ -1033,12 +1820,19 @@ impl DynamicEngine {
         &self.schema
     }
 
+    /// Cleanly closes the database, writing a whole-state snapshot so a higher
+    /// `app.version` can inspect or upgrade it.
+    pub fn close(self) -> Result<(), String> {
+        let _g = enter_dynamic_codec(self.codec.clone());
+        self.engine.close().map_err(|e| e.to_string())
+    }
+
     /// Hot-swaps the Wasm rule module without restarting or reloading state.
     pub fn hot_swap(&self, wasm_bytes: &[u8]) -> Result<SwapStats, String> {
         let compiled = CompiledRules::compile(wasm_bytes, self.wasm_config)?;
         let compile_us = compiled.compile_us();
         let t0 = std::time::Instant::now();
-        let wasm_checker = make_raw_wasm_checker(&compiled)?;
+        let wasm_checker = make_raw_wasm_checker(&compiled, self.codec.clone())?;
         let checker = if self.schema.has_any_declarative_rules() {
             make_tiered_checker(self.schema.clone(), Some(wasm_checker))?
         } else {
@@ -1055,19 +1849,24 @@ impl DynamicEngine {
     }
 
     /// Executes a named command from `dimedb.toml` with a JSON arguments object
-    /// and returns a JSON response `{ "status": ..., "reply": ... }`.
+    /// and returns a JSON response `{ "outcome": ..., "reply": ... }`.
     pub fn call_json(
         &self,
         command_name: &str,
         request_id: u128,
         args: &JsonValue,
     ) -> Result<JsonValue, String> {
+        let _g = enter_dynamic_codec(self.codec.clone());
         let cmd_bytes = encode_command(&self.schema, command_name, args)?;
         let outcome = self
             .engine
             .call(request_id, DynamicCommand(cmd_bytes))
             .map_err(|e| e.to_string())?;
-        Ok(outcome_to_json(&self.schema, outcome))
+        Ok(outcome_to_json(
+            &self.schema,
+            self.codec.fallback_error_tag,
+            outcome,
+        ))
     }
 
     /// Async version of [`DynamicEngine::call_json`].
@@ -1078,12 +1877,16 @@ impl DynamicEngine {
         args: &JsonValue,
     ) -> Result<JsonValue, String> {
         let cmd_bytes = encode_command(&self.schema, command_name, args)?;
-        let outcome = self
-            .engine
-            .call_async(request_id, DynamicCommand(cmd_bytes))
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(outcome_to_json(&self.schema, outcome))
+        let pending = {
+            let _g = enter_dynamic_codec(self.codec.clone());
+            self.engine.call_async(request_id, DynamicCommand(cmd_bytes))
+        };
+        let outcome = pending.await.map_err(|e| e.to_string())?;
+        Ok(outcome_to_json(
+            &self.schema,
+            self.codec.fallback_error_tag,
+            outcome,
+        ))
     }
 
     /// Looks up what became of `request_id` (applied / not_applied / forgotten).
@@ -1093,7 +1896,11 @@ impl DynamicEngine {
             .lookup_async(request_id)
             .await
             .map_err(|e: LookupError| e.to_string())?;
-        Ok(lookup_to_json(&self.schema, found))
+        Ok(lookup_to_json(
+            &self.schema,
+            self.codec.fallback_error_tag,
+            found,
+        ))
     }
 
     /// Reads one row by JSON key from `table_name` in the published state.
@@ -1115,7 +1922,8 @@ impl DynamicEngine {
         Ok(Some(decode_row_json(table, &bytes)?))
     }
 
-    /// Paginated scan over `table_name` in key order from the published state.
+    /// Paginated scan over `table_name` in logical `WireType` key order from the
+    /// published state.
     /// Returns `{ "rows": [{ "key": ..., "row": { ... } }, ...], "next_cursor": <key_or_null> }`.
     pub fn list_json(
         &self,
@@ -1144,19 +1952,9 @@ impl DynamicEngine {
             }
             _ => None,
         };
-        let raw_entries: Vec<(Vec<u8>, Vec<u8>)> = self.engine.read(|s| {
-            let Some(t) = s.tables.get(&table.tag) else {
-                return Vec::new();
-            };
-            let from = match &after_bytes {
-                Some(k) => std::ops::Bound::Excluded(k.clone()),
-                None => std::ops::Bound::Unbounded,
-            };
-            t.range((from, std::ops::Bound::Unbounded))
-                .take(limit + 1)
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        });
+        let raw_entries = self
+            .engine
+            .read(|s| s.list_after(table.tag, after_bytes.as_deref(), limit + 1))?;
 
         let has_more = raw_entries.len() > limit;
         let mut rows = Vec::with_capacity(raw_entries.len().min(limit));
@@ -1176,7 +1974,8 @@ impl DynamicEngine {
         }))
     }
 
-    /// Finds rows in `table_name` where indexed field `field_name` equals `value`.
+    /// Finds rows in `table_name` where indexed field `field_name` equals `value`
+    /// in O(log N + limit) using the maintained in-memory secondary index.
     /// Returns `{ "rows": [{ "key": ..., "row": { ... } }, ...] }`.
     pub fn find_json(
         &self,
@@ -1221,21 +2020,11 @@ impl DynamicEngine {
         let mut target_bytes = Vec::new();
         encode_json_value(&idx.ty, value, &mut target_bytes)?;
 
-        let field_types: Vec<&str> = table.fields.iter().map(|f| f.ty.as_str()).collect();
         let raw_matches: Vec<(Vec<u8>, Vec<u8>)> = self.engine.read(|s| {
-            let Some(t) = s.tables.get(&table.tag) else {
-                return Vec::new();
-            };
-            let mut out = Vec::new();
-            for (k, v) in t {
-                if row_field_matches(v, &field_types, field_pos, &target_bytes) {
-                    out.push((k.clone(), v.clone()));
-                    if out.len() >= limit {
-                        break;
-                    }
-                }
-            }
-            out
+            s.iter_indexed(table.tag, field_pos, &target_bytes)
+                .take(limit)
+                .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                .collect()
         });
 
         let mut rows = Vec::with_capacity(raw_matches.len());
@@ -1268,9 +2057,9 @@ mod consensus_dynamic {
     use serde_json::{Value as JsonValue, json};
 
     use super::{
-        DynamicCommand, DynamicProgram, DynamicSchema, DynamicState, decode_json_value,
-        decode_row_json, encode_command, encode_json_value, lookup_to_json, make_raw_wasm_checker,
-        outcome_to_json, row_field_matches,
+        DynamicCodec, DynamicCommand, DynamicProgram, DynamicSchema, DynamicState,
+        decode_json_value, decode_row_json, encode_command, encode_json_value, lookup_to_json,
+        make_raw_wasm_checker, make_scope_enter, outcome_to_json,
     };
     use crate::{CompiledRules, WasmConfig};
 
@@ -1330,6 +2119,7 @@ mod consensus_dynamic {
     pub struct DynamicClusterNode {
         node: ConsensusNode<DynamicProgram>,
         schema: Arc<DynamicSchema>,
+        codec: Arc<DynamicCodec>,
         read_consistency: ReadConsistency,
     }
 
@@ -1355,6 +2145,8 @@ mod consensus_dynamic {
             wasm_config: WasmConfig,
             cluster: DynamicClusterConfig,
         ) -> Result<Self, String> {
+            schema.validate()?;
+            let codec = DynamicCodec::from_schema(&schema)?;
             let schema = Arc::new(schema);
             if wasm_bytes.is_none() && !schema.has_all_declarative_rules() {
                 let missing: Vec<&str> = schema
@@ -1367,7 +2159,6 @@ mod consensus_dynamic {
                     "no Wasm rules provided and commands {missing:?} have no declarative `[commands.rule]`"
                 ));
             }
-            // Validate initial Wasm module up front when provided.
             if let Some(bytes) = wasm_bytes {
                 let _ = CompiledRules::compile(bytes, wasm_config)?;
             }
@@ -1381,14 +2172,19 @@ mod consensus_dynamic {
             cfg.election_timeout_ticks = cluster.election_timeout_ticks;
             cfg.heartbeat_interval_ticks = cluster.heartbeat_interval_ticks;
             cfg.options = options;
+            cfg.scope = Some(make_scope_enter(codec.clone()));
             cfg.initial_rules_wasm = Some(wasm_bytes.map(|b| b.to_vec()).unwrap_or_default());
             let schema_for_compiler = schema.clone();
+            let codec_for_compiler = codec.clone();
             cfg.rule_compiler = Some(Arc::new(move |bytes: &[u8]| {
                 let wasm_checker = if bytes.is_empty() {
                     None
                 } else {
                     let compiled = CompiledRules::compile(bytes, wasm_config)?;
-                    Some(make_raw_wasm_checker(&compiled)?)
+                    Some(make_raw_wasm_checker(
+                        &compiled,
+                        codec_for_compiler.clone(),
+                    )?)
                 };
                 if schema_for_compiler.has_any_declarative_rules() {
                     crate::rules::make_tiered_checker(schema_for_compiler.clone(), wasm_checker)
@@ -1400,6 +2196,7 @@ mod consensus_dynamic {
             Ok(DynamicClusterNode {
                 node,
                 schema,
+                codec,
                 read_consistency: cluster.read_consistency,
             })
         }
@@ -1434,7 +2231,10 @@ mod consensus_dynamic {
 
         /// Replicates a Wasm rule hot-swap atomically across the cluster.
         pub async fn hot_swap_async(&self, wasm_bytes: Vec<u8>) -> Result<(), DynamicClusterError> {
-            self.node.swap_rules_async(wasm_bytes).await.map_err(Into::into)
+            self.node
+                .swap_rules_async(wasm_bytes)
+                .await
+                .map_err(Into::into)
         }
 
         /// Executes a named command through Raft consensus (RPO=0).
@@ -1450,7 +2250,11 @@ mod consensus_dynamic {
                 .node
                 .call_async(request_id, DynamicCommand(cmd_bytes))
                 .await?;
-            Ok(outcome_to_json(&self.schema, outcome))
+            Ok(outcome_to_json(
+                &self.schema,
+                self.codec.fallback_error_tag,
+                outcome,
+            ))
         }
 
         /// Looks up what became of `request_id`.
@@ -1463,7 +2267,11 @@ mod consensus_dynamic {
                 .lookup_async(request_id)
                 .await
                 .map_err(|e| DynamicClusterError::Invalid(e.to_string()))?;
-            Ok(lookup_to_json(&self.schema, found))
+            Ok(lookup_to_json(
+                &self.schema,
+                self.codec.fallback_error_tag,
+                found,
+            ))
         }
 
         async fn ensure_read_barrier(&self) -> Result<(), DynamicClusterError> {
@@ -1501,7 +2309,7 @@ mod consensus_dynamic {
             Ok(Some(row))
         }
 
-        /// Paginated scan over `table_name` in key order.
+        /// Paginated scan over `table_name` in logical `WireType` key order.
         pub async fn list_json_async(
             &self,
             table_name: &str,
@@ -1533,26 +2341,22 @@ mod consensus_dynamic {
                 }
                 _ => None,
             };
-            let raw_entries: Vec<(Vec<u8>, Vec<u8>)> = self.node.read_local(|s: &DynamicState| {
-                let Some(t) = s.tables.get(&table.tag) else {
-                    return Vec::new();
-                };
-                let from = match &after_bytes {
-                    Some(k) => std::ops::Bound::Excluded(k.clone()),
-                    None => std::ops::Bound::Unbounded,
-                };
-                t.range((from, std::ops::Bound::Unbounded))
-                    .take(limit + 1)
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            });
+            let raw_entries = self
+                .node
+                .read_local(|s: &DynamicState| {
+                    s.list_after(table.tag, after_bytes.as_deref(), limit + 1)
+                })
+                .map_err(DynamicClusterError::Invalid)?;
             let has_more = raw_entries.len() > limit;
             let mut rows = Vec::with_capacity(raw_entries.len().min(limit));
             let mut last_key = JsonValue::Null;
             for (k_bytes, v_bytes) in raw_entries.into_iter().take(limit) {
                 let mut kr = Reader::new(&k_bytes);
                 let key_json = decode_json_value(&table.key, &mut kr).ok_or_else(|| {
-                    DynamicClusterError::Invalid(format!("failed to decode key for `{}`", table.name))
+                    DynamicClusterError::Invalid(format!(
+                        "failed to decode key for `{}`",
+                        table.name
+                    ))
                 })?;
                 let row_json =
                     decode_row_json(table, &v_bytes).map_err(DynamicClusterError::Invalid)?;
@@ -1566,7 +2370,8 @@ mod consensus_dynamic {
             }))
         }
 
-        /// Finds rows in `table_name` where indexed field `field_name` equals `value`.
+        /// Finds rows in `table_name` where indexed field `field_name` equals `value`
+        /// in O(log N + limit) using the maintained secondary index.
         pub async fn find_json_async(
             &self,
             table_name: &str,
@@ -1613,27 +2418,21 @@ mod consensus_dynamic {
             let mut target_bytes = Vec::new();
             encode_json_value(&idx.ty, value, &mut target_bytes)
                 .map_err(DynamicClusterError::Invalid)?;
-            let field_types: Vec<&str> = table.fields.iter().map(|f| f.ty.as_str()).collect();
-            let raw_matches: Vec<(Vec<u8>, Vec<u8>)> = self.node.read_local(|s: &DynamicState| {
-                let Some(t) = s.tables.get(&table.tag) else {
-                    return Vec::new();
-                };
-                let mut out = Vec::new();
-                for (k, v) in t {
-                    if row_field_matches(v, &field_types, field_pos, &target_bytes) {
-                        out.push((k.clone(), v.clone()));
-                        if out.len() >= limit {
-                            break;
-                        }
-                    }
-                }
-                out
-            });
+            let raw_matches: Vec<(Vec<u8>, Vec<u8>)> =
+                self.node.read_local(|s: &DynamicState| {
+                    s.iter_indexed(table.tag, field_pos, &target_bytes)
+                        .take(limit)
+                        .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                        .collect()
+                });
             let mut rows = Vec::with_capacity(raw_matches.len());
             for (k_bytes, v_bytes) in raw_matches {
                 let mut kr = Reader::new(&k_bytes);
                 let key_json = decode_json_value(&table.key, &mut kr).ok_or_else(|| {
-                    DynamicClusterError::Invalid(format!("failed to decode key for `{}`", table.name))
+                    DynamicClusterError::Invalid(format!(
+                        "failed to decode key for `{}`",
+                        table.name
+                    ))
                 })?;
                 let row_json =
                     decode_row_json(table, &v_bytes).map_err(DynamicClusterError::Invalid)?;
@@ -1652,95 +2451,67 @@ fn decode_row_json(table: &TableSchema, bytes: &[u8]) -> Result<JsonValue, Strin
             .ok_or_else(|| format!("failed to decode field `{}.{}`", table.name, f.name))?;
         obj.insert(f.name.clone(), v);
     }
+    if !r.is_empty() {
+        return Err(format!("trailing bytes in row for `{}`", table.name));
+    }
     Ok(JsonValue::Object(obj))
 }
 
-fn skip_wire_value(ty: &str, r: &mut Reader<'_>) -> Option<()> {
-    let ty = ty.trim();
-    match ty {
-        "()" => Some(()),
-        "bool" | "u8" | "i8" => r.u8().map(|_| ()),
-        "u16" | "i16" => r.take(2).map(|_| ()),
-        "u32" | "i32" => r.take(4).map(|_| ()),
-        "u64" | "i64" => r.take(8).map(|_| ()),
-        "u128" | "i128" => r.take(16).map(|_| ()),
-        "String" => {
-            let len = usize::try_from(r.u64()?).ok()?;
-            r.take(len).map(|_| ())
-        }
-        _ if ty.starts_with("Option<") && ty.ends_with('>') => {
-            let inner = &ty[7..ty.len() - 1];
-            match r.u8()? {
-                0 => Some(()),
-                1 => skip_wire_value(inner, r),
-                _ => None,
-            }
-        }
-        _ if ty.starts_with("Vec<") && ty.ends_with('>') => {
-            let inner = &ty[4..ty.len() - 1];
-            let len = usize::try_from(r.u64()?).ok()?;
-            if len > r.remaining() {
-                return None;
-            }
-            for _ in 0..len {
-                skip_wire_value(inner, r)?;
-            }
-            Some(())
-        }
-        _ => None,
-    }
-}
-
-fn row_field_matches(
+pub(crate) fn row_field_matches_typed(
     row_bytes: &[u8],
-    field_types: &[&str],
+    field_tys: &[DynWireType],
     target_pos: usize,
     target_bytes: &[u8],
 ) -> bool {
     let mut r = Reader::new(row_bytes);
-    for (i, ty) in field_types.iter().enumerate() {
-        if i == target_pos {
-            let start = row_bytes.len() - r.remaining();
-            if skip_wire_value(ty, &mut r).is_none() {
-                return false;
-            }
-            let end = row_bytes.len() - r.remaining();
-            return &row_bytes[start..end] == target_bytes;
-        }
-        if skip_wire_value(ty, &mut r).is_none() {
+    for (i, ty) in field_tys.iter().enumerate() {
+        let Some(slice) = take_typed_slice(ty, &mut r) else {
             return false;
+        };
+        if i == target_pos {
+            return slice == target_bytes;
         }
     }
     false
 }
 
-/// Wraps `WasmRuntime<DynamicProgram>` so guests write plain raw reply bytes
-/// (matching `guest-rules`), while `DynamicReply` stores them length-prefixed
-/// in the WAL/ID files.
-fn make_raw_wasm_checker(compiled: &CompiledRules) -> Result<dimedb::Checker<DynamicProgram>, String> {
-    let linker = crate::build_linker::<DynamicProgram>(&compiled.engine)?;
-    let (mut store, memory, check_fn, scratch_base, _) =
-        crate::instantiate_module::<DynamicProgram>(&compiled.engine, &linker, &compiled.module, compiled.config)?;
+/// Wraps Wasm execution for `DynamicProgram`, validating guest writes and reply
+/// bytes against `codec`, rejecting partial writes (`emit_failed`), and
+/// re-instantiating the Wasm store after any trap so dirty linear memory never
+/// poisons subsequent commands.
+fn make_raw_wasm_checker(
+    compiled: &CompiledRules,
+    codec: Arc<DynamicCodec>,
+) -> Result<dimedb::Checker<DynamicProgram>, String> {
+    let engine = compiled.engine.clone();
+    let module = compiled.module.clone();
+    let linker = crate::build_linker::<DynamicProgram>(&engine)?;
     let config = compiled.config;
+    let (mut store, mut memory, mut check_fn, mut scratch_base, _) =
+        crate::instantiate_module::<DynamicProgram>(&engine, &linker, &module, config)?;
     let mut reply_buf = vec![0u8; 256];
+    let fallback_tag = codec.fallback_error_tag;
 
     Ok(Box::new(move |state, command, now_ms| {
+        let fallback = || Verdict::Reject(DynamicReply(vec![fallback_tag]));
+        let _codec_guard = enter_dynamic_codec(codec.clone());
+
         if command.0.len() > crate::REPLY_OFFSET as usize {
-            return Verdict::Reject(DynamicReply(vec![11]));
+            return fallback();
         }
         let Some(cmd_ptr) = scratch_base.checked_add(crate::CMD_OFFSET) else {
-            return Verdict::Reject(DynamicReply(vec![11]));
+            return fallback();
         };
         let Some(reply_ptr) = scratch_base.checked_add(crate::REPLY_OFFSET) else {
-            return Verdict::Reject(DynamicReply(vec![11]));
+            return fallback();
         };
         if memory.write(&mut store, cmd_ptr as usize, &command.0).is_err() {
-            return Verdict::Reject(DynamicReply(vec![11]));
+            return fallback();
         }
         if config.consume_fuel {
             let _ = store.set_fuel(config.fuel_per_check);
         }
-        let (res, writes) = {
+        let (res, writes, emit_failed) = {
             let mut guard = crate::StateGuard::enter(&mut store, state);
             let res = check_fn.call(
                 &mut *guard.store,
@@ -1752,26 +2523,46 @@ fn make_raw_wasm_checker(compiled: &CompiledRules) -> Result<dimedb::Checker<Dyn
                     crate::REPLY_CAP,
                 ),
             );
+            let emit_failed = guard.emit_failed();
             let writes = guard.take_writes();
-            (res, writes)
+            (res, writes, emit_failed)
         };
         let Ok(code) = res else {
-            return Verdict::Reject(DynamicReply(vec![11]));
+            // Trap occurred (e.g. out-of-fuel or unreachable): re-instantiate a
+            // clean linear memory & store so partial guest mutations cannot poison
+            // future commands!
+            if let Ok((s, m, f, sb, _)) =
+                crate::instantiate_module::<DynamicProgram>(&engine, &linker, &module, config)
+            {
+                store = s;
+                memory = m;
+                check_fn = f;
+                scratch_base = sb;
+            }
+            return fallback();
         };
+        // Never allow a partial transaction if any `host_emit_put` / `host_emit_delete`
+        // call failed or hit a write limit (`C4`)!
+        if emit_failed {
+            return fallback();
+        }
         let (accepted, reply_len) = if code >= 0 {
             (true, code as usize)
         } else {
             (false, (-(code + 1)) as usize)
         };
         if reply_len > crate::REPLY_CAP as usize {
-            return Verdict::Reject(DynamicReply(vec![11]));
+            return fallback();
         }
         if reply_buf.len() < reply_len {
             reply_buf.resize(reply_len, 0);
         }
         let slice = &mut reply_buf[..reply_len];
         if memory.read(&store, reply_ptr as usize, slice).is_err() {
-            return Verdict::Reject(DynamicReply(vec![11]));
+            return fallback();
+        }
+        if !codec.validate_reply_bytes(slice) {
+            return fallback();
         }
         let reply = DynamicReply(slice.to_vec());
         if accepted {
@@ -1795,20 +2586,26 @@ fn encode_command(
     let mut out = Vec::with_capacity(64);
     out.push(cmd.tag);
     for f in &cmd.fields {
-        let val = args
-            .get(&f.name)
-            .ok_or_else(|| format!("missing required field `{}` for command `{}`", f.name, cmd.name))?;
+        let val = args.get(&f.name).ok_or_else(|| {
+            format!(
+                "missing required field `{}` for command `{}`",
+                f.name, cmd.name
+            )
+        })?;
         encode_json_value(&f.ty, val, &mut out)?;
     }
     Ok(out)
 }
 
-fn decode_reply_json(schema: &DynamicSchema, raw: &[u8]) -> JsonValue {
+fn decode_reply_json(schema: &DynamicSchema, fallback_tag: u8, raw: &[u8]) -> JsonValue {
     let mut r = Reader::new(raw);
     let Some(tag) = r.u8() else {
-        return json!({ "kind": "Unknown" });
+        return json!({ "kind": "Invalid" });
     };
     let Some(rep) = schema.replies.iter().find(|v| v.tag == tag) else {
+        if tag == fallback_tag {
+            return json!({ "kind": "Invalid" });
+        }
         return json!({ "kind": format!("Tag({tag})") });
     };
     let mut obj = Map::new();
@@ -1821,15 +2618,19 @@ fn decode_reply_json(schema: &DynamicSchema, raw: &[u8]) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-fn outcome_to_json(schema: &DynamicSchema, outcome: Outcome<DynamicReply>) -> JsonValue {
+fn outcome_to_json(
+    schema: &DynamicSchema,
+    fallback_tag: u8,
+    outcome: Outcome<DynamicReply>,
+) -> JsonValue {
     match outcome {
         Outcome::Done(r) => json!({
             "outcome": "done",
-            "reply": decode_reply_json(schema, &r.0),
+            "reply": decode_reply_json(schema, fallback_tag, &r.0),
         }),
         Outcome::Rejected(r) => json!({
             "outcome": "rejected",
-            "reply": decode_reply_json(schema, &r.0),
+            "reply": decode_reply_json(schema, fallback_tag, &r.0),
         }),
         Outcome::IdConflict => json!({ "outcome": "id_conflict" }),
         Outcome::KeyExpired => json!({ "outcome": "key_expired" }),
@@ -1842,11 +2643,15 @@ fn outcome_to_json(schema: &DynamicSchema, outcome: Outcome<DynamicReply>) -> Js
     }
 }
 
-fn lookup_to_json(schema: &DynamicSchema, lookup: Lookup<DynamicReply>) -> JsonValue {
+fn lookup_to_json(
+    schema: &DynamicSchema,
+    fallback_tag: u8,
+    lookup: Lookup<DynamicReply>,
+) -> JsonValue {
     match lookup {
         Lookup::Done(r) => json!({
             "state": "applied",
-            "reply": decode_reply_json(schema, &r.0),
+            "reply": decode_reply_json(schema, fallback_tag, &r.0),
         }),
         Lookup::NotYet => json!({
             "state": "not_applied",

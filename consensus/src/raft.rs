@@ -345,6 +345,7 @@ impl Message {
 /// Snapshot received by a follower to install into its local `dimedb` store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotData {
+    pub leader_id: NodeId,
     pub last_included_index: u64,
     pub last_included_term: u64,
     pub last_included_seq: u64,
@@ -411,8 +412,9 @@ pub struct RaftCore<D: Dir> {
     election_elapsed: u64,
     election_timeout: u64,
     heartbeat_elapsed: u64,
-    /// Tracks whether we are in PreVote phase.
+    /// Tracks whether we are in PreVote phase and for which target term.
     pre_voting: bool,
+    pre_vote_term: u64,
     pre_votes_granted: BTreeSet<NodeId>,
     votes_granted: BTreeSet<NodeId>,
     /// Leader replication tracking.
@@ -424,8 +426,9 @@ pub struct RaftCore<D: Dir> {
     round: u64,
     peer_round_ack: BTreeMap<NodeId, u64>,
     pending_reads: Vec<PendingRead>,
-    /// Active leadership transfer target, if any.
+    /// Active leadership transfer target and elapsed ticks since initiated.
     transfer_target: Option<NodeId>,
+    transfer_elapsed: u64,
 }
 
 impl<D: Dir> RaftCore<D> {
@@ -446,6 +449,7 @@ impl<D: Dir> RaftCore<D> {
             election_timeout: 15,
             heartbeat_elapsed: 0,
             pre_voting: false,
+            pre_vote_term: 0,
             pre_votes_granted: BTreeSet::new(),
             votes_granted: BTreeSet::new(),
             next_index: BTreeMap::new(),
@@ -455,6 +459,7 @@ impl<D: Dir> RaftCore<D> {
             peer_round_ack: BTreeMap::new(),
             pending_reads: Vec::new(),
             transfer_target: None,
+            transfer_elapsed: 0,
         };
         core.reset_election_timeout();
         Ok(core)
@@ -500,6 +505,10 @@ impl<D: Dir> RaftCore<D> {
         self.storage.snapshot_term()
     }
 
+    pub fn term_at(&self, index: u64) -> Option<u64> {
+        self.storage.term_at(index)
+    }
+
     pub fn is_transferring(&self) -> bool {
         self.transfer_target.is_some()
     }
@@ -525,6 +534,16 @@ impl<D: Dir> RaftCore<D> {
         let mut ready = Ready::default();
         match self.role {
             Role::Leader => {
+                // Abort an unfinished leadership transfer after one election timeout
+                // (Raft dissertation §3.10) so a dead target or dropped TimeoutNow
+                // never wedges cluster writes permanently.
+                if self.transfer_target.is_some() {
+                    self.transfer_elapsed += 1;
+                    if self.transfer_elapsed >= self.cfg.election_timeout_ticks.max(2) {
+                        self.transfer_target = None;
+                        self.transfer_elapsed = 0;
+                    }
+                }
                 // Expire timed-out in-flight snapshots so offline peers retry on reconnect.
                 self.snapshot_inflight.retain(|_, rem| {
                     if *rem > 1 {
@@ -630,6 +649,7 @@ impl<D: Dir> RaftCore<D> {
             return ready;
         }
         self.transfer_target = Some(peer);
+        self.transfer_elapsed = 0;
         let peer_match = self.match_index.get(&peer).copied().unwrap_or(0);
         if peer_match >= self.storage.last_index() {
             ready.messages.push((
@@ -673,6 +693,40 @@ impl<D: Dir> RaftCore<D> {
         ready
     }
 
+    /// Completes (or aborts) a follower snapshot installation initiated by
+    /// `Ready::install_snapshot` *after* the state machine snapshot is durably
+    /// unpacked on disk, then emits the `InstallSnapshotResp`.
+    pub fn finish_install_snapshot(
+        &mut self,
+        snap: &SnapshotData,
+        success: bool,
+    ) -> io::Result<Ready> {
+        let mut ready = Ready::default();
+        if success && snap.last_included_index > self.storage.snapshot_index() {
+            self.storage.reset_to_snapshot(
+                snap.last_included_index,
+                snap.last_included_term,
+                snap.last_included_seq,
+            )?;
+            self.commit_index = self.commit_index.max(snap.last_included_index);
+            self.last_applied = self.last_applied.max(snap.last_included_index);
+        }
+        ready.messages.push((
+            snap.leader_id,
+            Message::InstallSnapshotResp {
+                term: self.current_term(),
+                from: self.cfg.id,
+                last_included_index: if success {
+                    self.commit_index
+                } else {
+                    self.storage.snapshot_index()
+                },
+                success,
+            },
+        ));
+        Ok(ready)
+    }
+
     /// Processes one inbound RPC message.
     pub fn step(&mut self, msg: Message) -> io::Result<Ready> {
         let mut ready = Ready::default();
@@ -686,16 +740,21 @@ impl<D: Dir> RaftCore<D> {
                 // Reject PreVote if we have an active leader and haven't timed out,
                 // or if candidate's term/log is behind ours.
                 let cur_term = self.current_term();
+                let hs = self.storage.hard_state();
                 let leader_active = self.role == Role::Leader
                     || (self.leader_id.is_some()
                         && self.election_elapsed < self.cfg.election_timeout_ticks);
+                let term_ok = term > cur_term
+                    || (term == cur_term
+                        && (hs.voted_for.is_none() || hs.voted_for == Some(candidate_id)));
                 let granted = !leader_active
-                    && term >= cur_term
+                    && term_ok
                     && self.is_log_up_to_date(last_log_index, last_log_term);
+                let resp_term = if granted { term } else { cur_term };
                 ready.messages.push((
                     candidate_id,
                     Message::PreVoteResp {
-                        term: cur_term,
+                        term: resp_term,
                         from: self.cfg.id,
                         granted,
                     },
@@ -706,9 +765,13 @@ impl<D: Dir> RaftCore<D> {
                 from,
                 granted,
             } => {
-                if term > self.current_term() {
+                if term > self.current_term() && !granted {
                     self.become_follower(term, None, &mut ready)?;
-                } else if self.pre_voting && self.role == Role::Follower && granted {
+                } else if self.pre_voting
+                    && self.role == Role::Follower
+                    && term == self.pre_vote_term
+                    && granted
+                {
                     self.pre_votes_granted.insert(from);
                     if self.pre_votes_granted.len() >= self.cfg.quorum() {
                         self.start_election(false, &mut ready)?;
@@ -998,30 +1061,56 @@ impl<D: Dir> RaftCore<D> {
                 self.election_elapsed = 0;
                 self.pre_voting = false;
 
-                if last_included_index > self.commit_index {
-                    self.storage.reset_to_snapshot(
+                if last_included_index <= self.commit_index
+                    || last_included_index <= self.storage.snapshot_index()
+                {
+                    ready.messages.push((
+                        leader_id,
+                        Message::InstallSnapshotResp {
+                            term: self.current_term(),
+                            from: self.cfg.id,
+                            last_included_index: self
+                                .commit_index
+                                .max(self.storage.snapshot_index()),
+                            success: true,
+                        },
+                    ));
+                } else if self.storage.term_at(last_included_index) == Some(last_included_term) {
+                    // Raft §7 Rule 6: our log already contains `(last_included_index,
+                    // last_included_term)` (for example after a restart where volatile
+                    // `commit_index` started at `snapshot_index`, while `raft_log` and
+                    // `dimedb` already hold entries past `last_included_index`). Advance
+                    // `commit_index`, drain any unapplied prefix, and compact up to
+                    // `last_included_index` while retaining all subsequent log entries!
+                    if last_included_index > self.commit_index {
+                        self.commit_index = last_included_index;
+                        self.drain_committed(&mut ready);
+                    }
+                    self.storage.compact_to(
                         last_included_index,
                         last_included_term,
                         last_included_seq,
                     )?;
-                    self.commit_index = last_included_index;
-                    self.last_applied = last_included_index;
+                    ready.messages.push((
+                        leader_id,
+                        Message::InstallSnapshotResp {
+                            term: self.current_term(),
+                            from: self.cfg.id,
+                            last_included_index: self.commit_index,
+                            success: true,
+                        },
+                    ));
+                } else {
+                    // Defer `reset_to_snapshot` and `InstallSnapshotResp` until the host
+                    // durably unpacks `data` on disk via `finish_install_snapshot`.
                     ready.install_snapshot = Some(SnapshotData {
+                        leader_id,
                         last_included_index,
                         last_included_term,
                         last_included_seq,
                         data,
                     });
                 }
-                ready.messages.push((
-                    leader_id,
-                    Message::InstallSnapshotResp {
-                        term: self.current_term(),
-                        from: self.cfg.id,
-                        last_included_index: self.commit_index,
-                        success: true,
-                    },
-                ));
             }
             Message::InstallSnapshotResp {
                 term,
@@ -1058,11 +1147,17 @@ impl<D: Dir> RaftCore<D> {
     }
 
     fn start_pre_vote(&mut self, ready: &mut Ready) {
+        if self.role != Role::Follower || self.leader_id.is_some() {
+            self.role = Role::Follower;
+            self.leader_id = None;
+            ready.role_changed = Some((Role::Follower, None));
+        }
+        let next_term = self.current_term() + 1;
         self.pre_voting = true;
+        self.pre_vote_term = next_term;
         self.pre_votes_granted.clear();
         self.pre_votes_granted.insert(self.cfg.id);
         self.reset_election_timeout();
-        let next_term = self.current_term() + 1;
         let last_log_index = self.storage.last_index();
         let last_log_term = self.storage.last_term();
         for &peer in &self.cfg.peers {
@@ -1090,7 +1185,9 @@ impl<D: Dir> RaftCore<D> {
         self.role = Role::Candidate;
         self.leader_id = None;
         self.pre_voting = false;
+        self.pre_vote_term = 0;
         self.transfer_target = None;
+        self.transfer_elapsed = 0;
         self.votes_granted.clear();
         self.votes_granted.insert(self.cfg.id);
         self.reset_election_timeout();
@@ -1137,7 +1234,9 @@ impl<D: Dir> RaftCore<D> {
         self.role = Role::Follower;
         self.leader_id = leader;
         self.pre_voting = false;
+        self.pre_vote_term = 0;
         self.transfer_target = None;
+        self.transfer_elapsed = 0;
         self.snapshot_inflight.clear();
         self.fail_pending_reads(ready);
         self.reset_election_timeout();
@@ -1151,7 +1250,9 @@ impl<D: Dir> RaftCore<D> {
         self.role = Role::Leader;
         self.leader_id = Some(self.cfg.id);
         self.pre_voting = false;
+        self.pre_vote_term = 0;
         self.transfer_target = None;
+        self.transfer_elapsed = 0;
         self.heartbeat_elapsed = 0;
         self.snapshot_inflight.clear();
         self.peer_round_ack.clear();

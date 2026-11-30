@@ -595,6 +595,7 @@ dependencies = [
  "clap",
  "crc32c",
  "dimedb",
+ "dimedb-wasm",
  "rusqlite",
  "serde",
  "serde_json",

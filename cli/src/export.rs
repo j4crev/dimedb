@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::{self, BufWriter, Write as _};
 use std::path::Path;
 
-use dimedb::disk::FileDir;
+use dimedb::disk::ReadOnlyDir;
 use dimedb::store;
 use dimedb::wire::{Decode, Reader};
 use rusqlite::{Connection, params_from_iter};
@@ -20,15 +20,16 @@ pub struct ExportStats {
     pub last_seq: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum DynValue {
     Unit,
+    Null,
     Bool(bool),
     Signed(i64),
+    BigSigned(i128),
     Unsigned(u64),
-    BigInt(String),
+    BigUnsigned(u128),
     Str(String),
-    Null,
     List(Vec<DynValue>),
 }
 
@@ -39,20 +40,12 @@ impl DynValue {
             DynValue::Bool(b) => JsonValue::Bool(*b),
             DynValue::Signed(v) => json!(v),
             DynValue::Unsigned(v) => json!(v),
-            DynValue::BigInt(s) | DynValue::Str(s) => JsonValue::String(s.clone()),
-            DynValue::List(items) => JsonValue::Array(items.iter().map(DynValue::to_json).collect()),
-        }
-    }
-
-    fn to_key_string(&self) -> String {
-        match self {
-            DynValue::Unit => "()".into(),
-            DynValue::Bool(b) => b.to_string(),
-            DynValue::Signed(v) => v.to_string(),
-            DynValue::Unsigned(v) => v.to_string(),
-            DynValue::BigInt(s) | DynValue::Str(s) => s.clone(),
-            DynValue::Null => "null".into(),
-            DynValue::List(_) => self.to_json().to_string(),
+            DynValue::BigSigned(v) => JsonValue::String(v.to_string()),
+            DynValue::BigUnsigned(v) => JsonValue::String(v.to_string()),
+            DynValue::Str(s) => JsonValue::String(s.clone()),
+            DynValue::List(items) => {
+                JsonValue::Array(items.iter().map(DynValue::to_json).collect())
+            }
         }
     }
 
@@ -65,7 +58,9 @@ impl DynValue {
                 Ok(i) => rusqlite::types::Value::Integer(i),
                 Err(_) => rusqlite::types::Value::Text(v.to_string()),
             },
-            DynValue::BigInt(s) | DynValue::Str(s) => rusqlite::types::Value::Text(s.clone()),
+            DynValue::BigSigned(v) => rusqlite::types::Value::Text(v.to_string()),
+            DynValue::BigUnsigned(v) => rusqlite::types::Value::Text(v.to_string()),
+            DynValue::Str(s) => rusqlite::types::Value::Text(s.clone()),
             DynValue::List(_) => rusqlite::types::Value::Text(self.to_json().to_string()),
         }
     }
@@ -79,12 +74,12 @@ fn decode_wire(ty: &WireType, r: &mut Reader<'_>) -> Option<DynValue> {
         WireType::U16 => u16::decode(r).map(|v| DynValue::Unsigned(u64::from(v))),
         WireType::U32 => u32::decode(r).map(|v| DynValue::Unsigned(u64::from(v))),
         WireType::U64 => u64::decode(r).map(DynValue::Unsigned),
-        WireType::U128 => u128::decode(r).map(|v| DynValue::BigInt(v.to_string())),
+        WireType::U128 => u128::decode(r).map(DynValue::BigUnsigned),
         WireType::I8 => i8::decode(r).map(|v| DynValue::Signed(i64::from(v))),
         WireType::I16 => i16::decode(r).map(|v| DynValue::Signed(i64::from(v))),
         WireType::I32 => i32::decode(r).map(|v| DynValue::Signed(i64::from(v))),
         WireType::I64 => i64::decode(r).map(DynValue::Signed),
-        WireType::I128 => i128::decode(r).map(|v| DynValue::BigInt(v.to_string())),
+        WireType::I128 => i128::decode(r).map(DynValue::BigSigned),
         WireType::String => String::decode(r).map(DynValue::Str),
         WireType::Option(inner) => match r.u8()? {
             0 => Some(DynValue::Null),
@@ -93,6 +88,12 @@ fn decode_wire(ty: &WireType, r: &mut Reader<'_>) -> Option<DynValue> {
         },
         WireType::Vec(inner) => {
             let count = usize::try_from(r.u64()?).ok()?;
+            if matches!(**inner, WireType::Unit) {
+                if count > 1_000_000 {
+                    return None;
+                }
+                return Some(DynValue::List(vec![DynValue::Unit; count]));
+            }
             if count > r.remaining() {
                 return None;
             }
@@ -159,7 +160,11 @@ impl<'a> CompiledSchema<'a> {
         })
     }
 
-    fn decode_row(&self, t: &CompiledTable<'_>, r: &mut Reader<'_>) -> Option<(DynValue, Vec<DynValue>)> {
+    fn decode_row(
+        &self,
+        t: &CompiledTable<'_>,
+        r: &mut Reader<'_>,
+    ) -> Option<(DynValue, Vec<DynValue>)> {
         let key = decode_wire(&t.key_ty, r)?;
         let mut vals = Vec::with_capacity(t.field_tys.len());
         for (_, ty) in &t.field_tys {
@@ -181,10 +186,10 @@ impl<'a> CompiledSchema<'a> {
     }
 }
 
-/// Reconstructed in-memory snapshot of all tables.
+/// Reconstructed in-memory snapshot of all tables, ordered by logical key.
 struct DecodedSnapshot {
-    /// table tag -> (key_string -> (key_val, field_vals))
-    tables: BTreeMap<u8, BTreeMap<String, (DynValue, Vec<DynValue>)>>,
+    /// table tag -> (key_val -> field_vals)
+    tables: BTreeMap<u8, BTreeMap<DynValue, Vec<DynValue>>>,
     last_seq: u64,
 }
 
@@ -193,10 +198,10 @@ fn reconstruct_snapshot(
     db_dir: &Path,
 ) -> Result<DecodedSnapshot, Box<dyn std::error::Error>> {
     let compiled = CompiledSchema::compile(schema).map_err(io::Error::other)?;
-    let dir = FileDir::open(db_dir)?;
+    let dir = ReadOnlyDir::open(db_dir)?;
     let raw = store::read_raw_database(&dir)?;
 
-    let mut tables: BTreeMap<u8, BTreeMap<String, (DynValue, Vec<DynValue>)>> = BTreeMap::new();
+    let mut tables: BTreeMap<u8, BTreeMap<DynValue, Vec<DynValue>>> = BTreeMap::new();
     for &tag in compiled.by_tag.keys() {
         tables.insert(tag, BTreeMap::new());
     }
@@ -217,7 +222,7 @@ fn reconstruct_snapshot(
                     let (k, vals) = compiled
                         .decode_row(t, &mut r)
                         .ok_or_else(|| format!("failed to decode row in table `{}`", t.def.name))?;
-                    map.insert(k.to_key_string(), (k, vals));
+                    map.insert(k, vals);
                 }
             }
         } else {
@@ -233,10 +238,10 @@ fn reconstruct_snapshot(
                     .ok_or_else(|| format!("unknown table tag {tag} in {}", sf.name))?;
                 let map = tables.entry(tag).or_default();
                 for _ in 0..rows {
-                    let (k, vals) = compiled
-                        .decode_row(t, &mut cr)
-                        .ok_or_else(|| format!("failed to decode slice row in `{}`", t.def.name))?;
-                    map.insert(k.to_key_string(), (k, vals));
+                    let (k, vals) = compiled.decode_row(t, &mut cr).ok_or_else(|| {
+                        format!("failed to decode slice row in `{}`", t.def.name)
+                    })?;
+                    map.insert(k, vals);
                 }
             }
         }
@@ -266,14 +271,14 @@ fn reconstruct_snapshot(
                                 .decode_row(t, &mut r)
                                 .ok_or("failed to decode log Put row")?;
                             if apply {
-                                tables.entry(tag).or_default().insert(k.to_key_string(), (k, vals));
+                                tables.entry(tag).or_default().insert(k, vals);
                             }
                         }
                         2 => {
                             let k = decode_wire(&t.key_ty, &mut r)
                                 .ok_or("failed to decode log Delete key")?;
                             if apply {
-                                tables.entry(tag).or_default().remove(&k.to_key_string());
+                                tables.entry(tag).or_default().remove(&k);
                             }
                         }
                         other => return Err(format!("unknown row op {other}").into()),
@@ -301,12 +306,17 @@ pub fn export_to_sqlite(
     if sqlite_path.exists() {
         std::fs::remove_file(sqlite_path)?;
     }
-    let mut conn = Connection::open(sqlite_path)?;
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(sqlite_path, std::fs::Permissions::from_mode(0o600))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let _ = opts.open(sqlite_path)?;
     }
+    let mut conn = Connection::open(sqlite_path)?;
     let tx = conn.transaction()?;
 
     let quote_ident = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
@@ -329,7 +339,7 @@ pub fn export_to_sqlite(
         );
         let mut stmt = tx.prepare(&insert_sql)?;
         if let Some(rows) = snap.tables.get(&t.tag) {
-            for (k, vals) in rows.values() {
+            for (k, vals) in rows {
                 let mut params = Vec::with_capacity(1 + vals.len());
                 params.push(k.to_sql());
                 for v in vals {
@@ -370,7 +380,7 @@ pub fn export_to_jsonl(
     let mut total_rows = 0usize;
     for t in &schema.tables {
         if let Some(rows) = snap.tables.get(&t.tag) {
-            for (k, vals) in rows.values() {
+            for (k, vals) in rows {
                 let mut row_obj = Map::new();
                 for (f, v) in t.fields.iter().zip(vals.iter()) {
                     row_obj.insert(f.name.clone(), v.to_json());
@@ -403,7 +413,7 @@ pub fn export_feed_jsonl(
     mut writer: impl io::Write,
 ) -> Result<usize, Box<dyn std::error::Error>> {
     let compiled = CompiledSchema::compile(schema).map_err(io::Error::other)?;
-    let dir = FileDir::open(db_dir)?;
+    let dir = ReadOnlyDir::open(db_dir)?;
     let raw = store::read_raw_database(&dir)?;
 
     let mut count = 0usize;

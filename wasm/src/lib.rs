@@ -115,6 +115,8 @@ pub(crate) struct HostCtx<P: Program> {
     state_ptr: *const P::State,
     writes: Vec<Write<P>>,
     write_bytes: usize,
+    emit_failed: bool,
+    consume_fuel: bool,
     max_writes: usize,
     max_write_bytes: usize,
     limits: StoreLimits,
@@ -142,7 +144,12 @@ impl<P: Program> StateGuard<'_, P> {
         ctx.state_ptr = state as *const P::State;
         ctx.writes.clear();
         ctx.write_bytes = 0;
+        ctx.emit_failed = false;
         StateGuard { store }
+    }
+
+    pub(crate) fn emit_failed(&self) -> bool {
+        self.store.data().emit_failed
     }
 
     pub(crate) fn take_writes(&mut self) -> Vec<Write<P>> {
@@ -155,6 +162,7 @@ impl<P: Program> Drop for StateGuard<'_, P> {
         let ctx = self.store.data_mut();
         ctx.state_ptr = std::ptr::null();
         ctx.write_bytes = 0;
+        ctx.emit_failed = false;
         if ctx.val_buf.capacity() > MAX_VAL_BUF_RETAIN {
             ctx.val_buf = Vec::with_capacity(128);
         }
@@ -164,6 +172,7 @@ impl<P: Program> Drop for StateGuard<'_, P> {
 /// Persistent, pre-instantiated WebAssembly rule evaluator for any [`Program`].
 pub struct WasmRuntime<P: Program> {
     engine: Engine,
+    module: Module,
     linker: Linker<HostCtx<P>>,
     config: WasmConfig,
     store: Store<HostCtx<P>>,
@@ -198,6 +207,7 @@ impl<P: Program> WasmRuntime<P> {
             instantiate_module::<P>(&compiled.engine, &linker, &compiled.module, compiled.config)?;
         Ok(WasmRuntime {
             engine: compiled.engine.clone(),
+            module: compiled.module.clone(),
             linker,
             config: compiled.config,
             store,
@@ -217,6 +227,7 @@ impl<P: Program> WasmRuntime<P> {
         let compile_us = t0.elapsed().as_micros() as u64;
         let (store, memory, check_fn, scratch_base, instantiate_us) =
             instantiate_module::<P>(&self.engine, &self.linker, &module, self.config)?;
+        self.module = module;
         self.store = store;
         self.memory = memory;
         self.check_fn = check_fn;
@@ -257,7 +268,7 @@ impl<P: Program> WasmRuntime<P> {
         if self.config.consume_fuel {
             let _ = self.store.set_fuel(self.config.fuel_per_check);
         }
-        let (res, writes) = {
+        let (res, writes, emit_failed) = {
             let mut guard = StateGuard::enter(&mut self.store, state);
             let res = self.check_fn.call(
                 &mut *guard.store,
@@ -269,13 +280,27 @@ impl<P: Program> WasmRuntime<P> {
                     REPLY_CAP,
                 ),
             );
+            let emit_failed = guard.emit_failed();
             let writes = guard.take_writes();
-            (res, writes)
+            (res, writes, emit_failed)
         };
 
         let Ok(code) = res else {
+            // Re-instantiate clean linear memory & store after any trap (`H6`)!
+            if let Ok((store, memory, check_fn, scratch_base, _)) =
+                instantiate_module::<P>(&self.engine, &self.linker, &self.module, self.config)
+            {
+                self.store = store;
+                self.memory = memory;
+                self.check_fn = check_fn;
+                self.scratch_base = scratch_base;
+            }
             return Verdict::Reject(self.reject_on_trap.clone());
         };
+        // Reject partial/torn write lists if any host_emit_* failed (`C4`)!
+        if emit_failed {
+            return Verdict::Reject(self.reject_on_trap.clone());
+        }
         let (accepted, reply_len) = if code >= 0 {
             (true, code as usize)
         } else {
@@ -313,6 +338,15 @@ impl<P: Program> WasmRuntime<P> {
     }
 }
 
+fn charge_host_fuel<P: Program>(caller: &mut Caller<'_, HostCtx<P>>, bytes: usize) {
+    if caller.data().consume_fuel
+        && let Ok(cur) = caller.get_fuel()
+    {
+        let cost = 16u64.saturating_add((bytes as u64) / 16);
+        let _ = caller.set_fuel(cur.saturating_sub(cost));
+    }
+}
+
 fn build_linker<P: Program>(engine: &Engine) -> Result<Linker<HostCtx<P>>, String> {
     let mut linker: Linker<HostCtx<P>> = Linker::new(engine);
 
@@ -334,8 +368,11 @@ fn build_linker<P: Program>(engine: &Engine) -> Result<Linker<HostCtx<P>>, Strin
                     return -1;
                 };
                 let key_len = key_len as usize;
+                let Some(key_end) = (key_ptr as usize).checked_add(key_len) else {
+                    return -1;
+                };
                 let (data, store) = mem.data_and_store_mut(&mut caller);
-                let Some(key_slice) = data.get(key_ptr as usize..key_ptr as usize + key_len) else {
+                let Some(key_slice) = data.get(key_ptr as usize..key_end) else {
                     return -1;
                 };
                 store.key_buf.clear();
@@ -352,16 +389,22 @@ fn build_linker<P: Program>(engine: &Engine) -> Result<Linker<HostCtx<P>>, Strin
                     Some(false) | None => false,
                 };
                 if !found {
+                    charge_host_fuel(&mut caller, key_len);
                     return -1;
                 }
                 let n = store.val_buf.len();
                 if n > out_cap as usize {
+                    charge_host_fuel(&mut caller, key_len.saturating_add(n));
                     return -2;
                 }
-                let Some(dst) = data.get_mut(out_ptr as usize..out_ptr as usize + n) else {
+                let Some(out_end) = (out_ptr as usize).checked_add(n) else {
+                    return -2;
+                };
+                let Some(dst) = data.get_mut(out_ptr as usize..out_end) else {
                     return -2;
                 };
                 dst.copy_from_slice(&store.val_buf);
+                charge_host_fuel(&mut caller, key_len.saturating_add(n));
                 n as i32
             },
         )
@@ -385,9 +428,11 @@ fn build_linker<P: Program>(engine: &Engine) -> Result<Linker<HostCtx<P>>, Strin
                     return -1;
                 };
                 let idx_len = idx_key_len as usize;
+                let Some(idx_end) = (idx_key_ptr as usize).checked_add(idx_len) else {
+                    return -1;
+                };
                 let (data, store) = mem.data_and_store_mut(&mut caller);
-                let Some(key_slice) = data.get(idx_key_ptr as usize..idx_key_ptr as usize + idx_len)
-                else {
+                let Some(key_slice) = data.get(idx_key_ptr as usize..idx_end) else {
                     return -1;
                 };
                 store.key_buf.clear();
@@ -403,17 +448,23 @@ fn build_linker<P: Program>(engine: &Engine) -> Result<Linker<HostCtx<P>>, Strin
                 let state = unsafe { &*state_ptr };
                 let Some(count) = state.find_encoded(table, &store.key_buf, &mut store.val_buf)
                 else {
+                    charge_host_fuel(&mut caller, idx_len);
                     return -1;
                 };
                 store.val_buf[0..4].copy_from_slice(&count.to_le_bytes());
                 let n = store.val_buf.len();
                 if n > out_cap as usize {
+                    charge_host_fuel(&mut caller, idx_len.saturating_add(n));
                     return -2;
                 }
-                let Some(dst) = data.get_mut(out_ptr as usize..out_ptr as usize + n) else {
+                let Some(out_end) = (out_ptr as usize).checked_add(n) else {
+                    return -2;
+                };
+                let Some(dst) = data.get_mut(out_ptr as usize..out_end) else {
                     return -2;
                 };
                 dst.copy_from_slice(&store.val_buf);
+                charge_host_fuel(&mut caller, idx_len.saturating_add(n));
                 n as i32
             },
         )
@@ -431,35 +482,53 @@ fn build_linker<P: Program>(engine: &Engine) -> Result<Linker<HostCtx<P>>, Strin
              val_len: u32|
              -> i32 {
                 let Ok(table) = u8::try_from(table) else {
+                    caller.data_mut().emit_failed = true;
                     return -1;
                 };
                 let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    caller.data_mut().emit_failed = true;
+                    return -1;
+                };
+                let Some(key_end) = (key_ptr as usize).checked_add(key_len as usize) else {
+                    caller.data_mut().emit_failed = true;
+                    return -1;
+                };
+                let Some(val_end) = (val_ptr as usize).checked_add(val_len as usize) else {
+                    caller.data_mut().emit_failed = true;
                     return -1;
                 };
                 let (data, store) = mem.data_and_store_mut(&mut caller);
-                let Some(k) = data.get(key_ptr as usize..key_ptr as usize + key_len as usize)
-                else {
+                let Some(k) = data.get(key_ptr as usize..key_end) else {
+                    store.emit_failed = true;
                     return -1;
                 };
-                let Some(v) = data.get(val_ptr as usize..val_ptr as usize + val_len as usize)
-                else {
+                let Some(v) = data.get(val_ptr as usize..val_end) else {
+                    store.emit_failed = true;
                     return -1;
                 };
                 if store.writes.len() >= store.max_writes {
+                    store.emit_failed = true;
                     return -3;
                 }
-                let entry_bytes = key_len as usize + val_len as usize;
+                let Some(entry_bytes) = (key_len as usize).checked_add(val_len as usize) else {
+                    store.emit_failed = true;
+                    return -3;
+                };
                 let Some(next_bytes) = store.write_bytes.checked_add(entry_bytes) else {
+                    store.emit_failed = true;
                     return -3;
                 };
                 if next_bytes > store.max_write_bytes {
+                    store.emit_failed = true;
                     return -3;
                 }
                 let Some(write) = P::State::decode_put(table, k, v) else {
+                    store.emit_failed = true;
                     return -1;
                 };
                 store.write_bytes = next_bytes;
                 store.writes.push(write);
+                charge_host_fuel(&mut caller, entry_bytes);
                 0
             },
         )
@@ -471,30 +540,41 @@ fn build_linker<P: Program>(engine: &Engine) -> Result<Linker<HostCtx<P>>, Strin
             "host_emit_delete",
             |mut caller: Caller<'_, HostCtx<P>>, table: u32, key_ptr: u32, key_len: u32| -> i32 {
                 let Ok(table) = u8::try_from(table) else {
+                    caller.data_mut().emit_failed = true;
                     return -1;
                 };
                 let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    caller.data_mut().emit_failed = true;
+                    return -1;
+                };
+                let Some(key_end) = (key_ptr as usize).checked_add(key_len as usize) else {
+                    caller.data_mut().emit_failed = true;
                     return -1;
                 };
                 let (data, store) = mem.data_and_store_mut(&mut caller);
-                let Some(k) = data.get(key_ptr as usize..key_ptr as usize + key_len as usize)
-                else {
+                let Some(k) = data.get(key_ptr as usize..key_end) else {
+                    store.emit_failed = true;
                     return -1;
                 };
                 if store.writes.len() >= store.max_writes {
+                    store.emit_failed = true;
                     return -3;
                 }
                 let Some(next_bytes) = store.write_bytes.checked_add(key_len as usize) else {
+                    store.emit_failed = true;
                     return -3;
                 };
                 if next_bytes > store.max_write_bytes {
+                    store.emit_failed = true;
                     return -3;
                 }
                 let Some(write) = P::State::decode_delete(table, k) else {
+                    store.emit_failed = true;
                     return -1;
                 };
                 store.write_bytes = next_bytes;
                 store.writes.push(write);
+                charge_host_fuel(&mut caller, key_len as usize);
                 0
             },
         )
@@ -531,6 +611,8 @@ fn instantiate_module<P: Program>(
             state_ptr: std::ptr::null(),
             writes: Vec::with_capacity(4),
             write_bytes: 0,
+            emit_failed: false,
+            consume_fuel: config.consume_fuel,
             max_writes: config.max_writes_per_check,
             max_write_bytes: config.max_write_bytes_per_check,
             limits,
