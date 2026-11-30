@@ -1,6 +1,6 @@
 [workspace]
-members = ["derive", "replication", "consensus", "http", "cli", "wasm", "bench/rivals", "examples/axum"]
-exclude = ["wasm/guest-rules"]
+members = ["derive", "replication", "consensus", "http", "cli", "wasm", "bindings/ffi", "bench/rivals", "examples/axum"]
+exclude = ["wasm/guest-rules", "bindings/node", "bindings/python"]
 
 [package]
 name = "dimedb"

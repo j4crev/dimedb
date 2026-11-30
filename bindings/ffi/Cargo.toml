@@ -1,0 +1,18 @@
+[package]
+name = "dimedb-ffi"
+version = "0.4.3"
+edition = "2024"
+description = "C ABI shared/static library for embedding dimeDB in Go (purego/cgo), C, Zig, and other languages"
+license = "MIT"
+publish = false
+
+[lib]
+name = "dimedb"
+crate-type = ["cdylib", "staticlib"]
+doctest = false
+
+[dependencies]
+dimedb = { path = "../.." }
+dimedb-wasm = { path = "../../wasm" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
