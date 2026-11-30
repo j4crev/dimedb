@@ -4,7 +4,7 @@ exclude = ["wasm/guest-rules", "bindings/node", "bindings/python"]
 
 [package]
 name = "dimedb"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "Durable in-memory embedded transactional state machine"
 license = "MIT"
@@ -15,7 +15,7 @@ exclude = ["bench/", "data/", "docs/"]
 [dependencies]
 arc-swap = "1.9"
 crc32c = "0.6.9"
-dimedb-derive = { version = "0.5.0", path = "derive" }
+dimedb-derive = { version = "0.5.1", path = "derive" }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }
