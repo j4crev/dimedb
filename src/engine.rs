@@ -357,19 +357,19 @@ struct Shared<P: Program> {
     /// What became of a request ID made since this is on record.
     kept_from: AtomicU64,
     open: OpenTimes,
-    /// Searches the files for a request ID.
-    find: Find<P>,
+    /// Searches the files for a request ID (returning full `Recorded` entry).
+    find_recorded: FindRecorded<P>,
     /// Bounded worker pool for [`Engine::lookup_async`] file searches.
     lookup_pool: Mutex<LookupPool<P>>,
     lookup_work: Condvar,
     /// Live change-feed subscribers, guarded by `has_subscribers` for zero
     /// overhead when unused.
     has_subscribers: AtomicBool,
-    subscribers: Mutex<Vec<SyncSender<ChangeEvent<P>>>>,
+    subscribers: Mutex<Vec<SyncSender<Arc<ShipBatch>>>>,
     /// Live replication shippers, guarded by `has_shippers` for zero overhead
     /// when unused.
     has_shippers: AtomicBool,
-    shippers: Mutex<Vec<SyncSender<ShipBatch>>>,
+    shippers: Mutex<Vec<SyncSender<Arc<ShipBatch>>>>,
     /// Backfills committed events from log files for `subscribe_from`.
     read_feed_from: ReadFeed<P>,
     /// Reads raw committed WAL batches from log files for `LogShipper::backfill`.
@@ -393,8 +393,11 @@ struct LookupPool<P: Program> {
     queue: VecDeque<LookupJob<P>>,
 }
 
-type Find<P> =
-    Box<dyn Fn(u128) -> Result<Option<(u64, <P as Program>::Reply)>, OpenError> + Send + Sync>;
+type FindRecorded<P> = Box<
+    dyn Fn(u128) -> Result<Option<store::Recorded<<P as Program>::Reply>>, OpenError>
+        + Send
+        + Sync,
+>;
 
 type ReadFeed<P> = Box<dyn Fn(u64) -> Result<Vec<ChangeEvent<P>>, OpenError> + Send + Sync>;
 
@@ -554,12 +557,12 @@ impl<P: Program> Engine<P> {
             full: AtomicBool::new(initial_full),
             kept_from: AtomicU64::new(store.kept_from()),
             open: store.open_times(),
-            find: {
+            find_recorded: {
                 let dir = dir.clone();
                 let scope = scope.clone();
                 Box::new(move |id| {
                     let _g = scope.as_ref().map(|f| f());
-                    store::find::<P, D>(&dir, id, Faults::default())
+                    store::find_recorded::<P, D>(&dir, id, Faults::default())
                 })
             },
             lookup_pool: Mutex::new(LookupPool {
@@ -633,6 +636,9 @@ impl<P: Program> Engine<P> {
         }
         let now = now_ms();
         let front = shared.front.lock().map_err(|_| Stopped)?;
+        if front.shutdown || shared.stopped.load(Ordering::Acquire) {
+            return Err(Stopped);
+        }
         self.submit_locked(
             front,
             now,
@@ -655,12 +661,15 @@ impl<P: Program> Engine<P> {
         }
         let now = now_ms();
         let front = shared.front.lock().map_err(|_| Stopped)?;
+        if front.shutdown || shared.stopped.load(Ordering::Acquire) {
+            return Err(Stopped);
+        }
         self.submit_locked(front, now, submissions.drain(..))
     }
 
-    fn submit_locked(
-        &self,
-        mut front: std::sync::MutexGuard<'_, Front<P>>,
+    fn submit_locked<'a>(
+        &'a self,
+        mut front: std::sync::MutexGuard<'a, Front<P>>,
         now: u64,
         mut rest: impl Iterator<Item = Submission<P>>,
     ) -> Result<(), Stopped> {
@@ -671,19 +680,66 @@ impl<P: Program> Engine<P> {
                 tag: s.tag,
                 to: Some(s.to),
             };
+            let mut cold = core::ColdResolution::Unchecked;
             loop {
+                if front.shutdown || shared.stopped.load(Ordering::Acquire) {
+                    drop(front);
+                    // Dropped tickets answer `Outcome::Unknown` for already-drained items.
+                    drop(ticket);
+                    for s in rest {
+                        drop(Ticket {
+                            tag: s.tag,
+                            to: Some(s.to),
+                        });
+                    }
+                    return Ok(());
+                }
                 let flushed = shared.flushed_seq.load(Ordering::Acquire);
-                match front
-                    .writer
-                    .submit_with_flushed(ticket, s.request_id, &s.command, now, flushed)
-                {
-                    Ok(None) => break,
-                    Ok(Some(ready)) => {
-                        immediate.push(ready);
+                match front.writer.submit_with_flushed_nonblocking(
+                    ticket,
+                    s.request_id,
+                    &s.command,
+                    now,
+                    flushed,
+                    cold,
+                ) {
+                    Ok(core::SubmitNonblocking::Queued) => break,
+                    Ok(core::SubmitNonblocking::Immediate(t, outcome)) => {
+                        immediate.push((t, outcome));
                         break;
+                    }
+                    Ok(core::SubmitNonblocking::ColdCheck(back, epoch)) => {
+                        ticket = back;
+                        // Release the global writer lock before touching disk.
+                        if front.idle && front.writer.has_batch() {
+                            front.idle = false;
+                            drop(front);
+                            shared.work.notify_one();
+                        } else {
+                            drop(front);
+                        }
+                        cold = match (shared.find_recorded)(s.request_id) {
+                            Ok(Some(rec)) => core::ColdResolution::Found(rec),
+                            Ok(None) => core::ColdResolution::Absent(epoch),
+                            Err(_) => core::ColdResolution::IoError,
+                        };
+                        match shared.front.lock() {
+                            Ok(f) => front = f,
+                            Err(_) => {
+                                drop(ticket);
+                                for s in rest {
+                                    drop(Ticket {
+                                        tag: s.tag,
+                                        to: Some(s.to),
+                                    });
+                                }
+                                return Ok(());
+                            }
+                        }
                     }
                     Err(back) => {
                         ticket = back;
+                        cold = core::ColdResolution::Unchecked;
                         if front.idle {
                             front.idle = false;
                             shared.work.notify_one();
@@ -815,13 +871,41 @@ impl<P: Program> Engine<P> {
         if to.exists() {
             return taken(to, "exists already");
         }
-        if partial.exists() {
-            return taken(
-                &partial,
-                "exists: a backup was cut short there, so remove it",
-            );
+        if let Some(parent) = partial.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
         }
-        let dest = FileDir::open(&partial)?;
+        // Claim `&partial` atomically so two concurrent backups to the same
+        // path cannot race and delete each other's in-progress directory.
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            if let Err(e) = std::fs::DirBuilder::new()
+                .recursive(false)
+                .mode(0o700)
+                .create(&partial)
+            {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    return taken(
+                        &partial,
+                        "exists: a backup is in progress or was cut short there, so remove it",
+                    );
+                }
+                return Err(e.into());
+            }
+        }
+        let dest = match FileDir::open(&partial) {
+            Ok(dest) => dest,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&partial);
+                return Err(e.into());
+            }
+        };
         let copied = match self.new_log() {
             Ok(()) => self.copy_to(dest),
             Err(stopped) => Err(stopped.into()),
@@ -905,6 +989,7 @@ impl<P: Program> Engine<P> {
                 front.close = close;
             }
             self.shared.work.notify_one();
+            self.shared.room.notify_all();
             if flusher.join().is_err() {
                 self.shared.stopped.store(true, Ordering::Release);
             }
@@ -1069,8 +1154,8 @@ fn conclude_cold<P: Program>(
     shared: &Shared<P>,
     request_id: u128,
 ) -> Result<Lookup<P::Reply>, LookupError> {
-    if let Some((_, reply)) = (shared.find)(request_id).map_err(LookupError::Files)? {
-        return Ok(Lookup::Done(reply));
+    if let Some(rec) = (shared.find_recorded)(request_id).map_err(LookupError::Files)? {
+        return Ok(Lookup::Done(rec.reply));
     }
     // Bloom false positive or concurrently pruned bucket: re-check without
     // cold disk search so expiry / NotYet semantics match exactly.
@@ -1219,6 +1304,10 @@ fn ask<P: Program>(
     let now = now_ms();
     let mut front = shared.front.lock().map_err(|_| LookupError::Stopped)?;
     loop {
+        if front.shutdown || shared.stopped.load(Ordering::Acquire) {
+            ticket.to = None;
+            return Err(LookupError::Stopped);
+        }
         let flushed = shared.flushed_seq.load(Ordering::Acquire);
         match front
             .writer
@@ -1267,8 +1356,8 @@ fn conclude<P: Program>(
         Outcome::KeyExpired => {
             // Everything accepted before is on disk, and nothing more with this
             // ID can be.
-            if let Some((_, reply)) = (shared.find)(request_id).map_err(LookupError::Files)? {
-                return Ok(Lookup::Done(reply));
+            if let Some(rec) = (shared.find_recorded)(request_id).map_err(LookupError::Files)? {
+                return Ok(Lookup::Done(rec.reply));
             }
             // Read after the search: whatever it missed was removed for being
             // older than this.
@@ -1382,6 +1471,8 @@ fn house_loop<P: Program, D: Dir>(dir: D, shared: Arc<Shared<P>>, options: Optio
         if let Err(e) = result {
             // As after any failed flush, nothing more is accepted.
             shared.stopped.store(true, Ordering::Release);
+            shared.work.notify_one();
+            shared.room.notify_all();
             eprintln!("dimedb: stopping after an error saving the state or making a log: {e}");
             return;
         }
@@ -1683,18 +1774,20 @@ fn commit<P: Program, D: Dir>(
     reported: &mut bool,
 ) -> Option<Arc<core::Snapshot<P>>> {
     shared.room.notify_all();
+    // If the engine was already stopped (e.g. housekeeper disk failure), never
+    // append further changes to storage.
+    if shared.stopped.load(Ordering::Acquire) {
+        core::fail_batch(batch, &mut |ticket, outcome| {
+            if let Some(sink) = ticket.answer(outcome) {
+                wakes.add(sink);
+            }
+        });
+        return None;
+    }
     let count = batch.len() as u64;
     let mut snapshot = batch.take_snapshot();
     let mut retired: Option<Arc<core::Snapshot<P>>> = None;
-    let need_payload = shared.has_subscribers.load(Ordering::Relaxed)
-        || shared.has_shippers.load(Ordering::Relaxed);
-    let mut ship = (need_payload && !batch.is_empty()).then(|| ShipBatch {
-        first_seq: batch.first_seq(),
-        count: batch.count(),
-        time_ms: batch.time_ms(),
-        payload: batch.payload().to_vec(),
-    });
-    let result: io::Result<()> = core::commit(
+    let result = core::commit_returning_payload(
         store,
         batch,
         Faults::default(),
@@ -1709,29 +1802,6 @@ fn commit<P: Program, D: Dir>(
                 shared.published.publish(changes, seq);
             }
             shared.flushed_seq.store(seq, Ordering::Release);
-            if let Some(batch) = ship.take() {
-                if shared.has_shippers.load(Ordering::Relaxed) {
-                    let mut shippers = shared
-                        .shippers
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    shippers.retain(|tx| tx.try_send(batch.clone()).is_ok());
-                    if shippers.is_empty() {
-                        shared.has_shippers.store(false, Ordering::Release);
-                    }
-                }
-                if shared.has_subscribers.load(Ordering::Relaxed) {
-                    let events = feed::decode_batch_events::<P>(batch.count, &batch.payload);
-                    let mut subs = shared
-                        .subscribers
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    subs.retain(|tx| events.iter().all(|ev| tx.try_send(ev.clone()).is_ok()));
-                    if subs.is_empty() {
-                        shared.has_subscribers.store(false, Ordering::Release);
-                    }
-                }
-            }
         },
         &mut |ticket: Ticket<P::Reply>, outcome| {
             // Marked before the caller hears of it, so that whatever it
@@ -1744,13 +1814,51 @@ fn commit<P: Program, D: Dir>(
             }
         },
     );
-    // Never retried: after a failed flush nothing is known. Later batches
-    // still come through here so that `commit` answers them.
-    if let Err(e) = result {
-        shared.stopped.store(true, Ordering::Release);
-        if !*reported {
-            *reported = true;
-            eprintln!("dimedb: stopping after a disk error: {e}");
+    match result {
+        Ok(Some((first_seq, batch_count, time_ms, payload))) => {
+            // Sample subscriber/shipper flags AFTER `fsync` with Acquire so any
+            // subscriber registering during an in-flight flush cannot miss this
+            // batch between backfill and live streaming.
+            let has_shippers = shared.has_shippers.load(Ordering::Acquire);
+            let has_subscribers = shared.has_subscribers.load(Ordering::Acquire);
+            if has_shippers || has_subscribers {
+                let ship = Arc::new(ShipBatch {
+                    first_seq,
+                    count: batch_count,
+                    time_ms,
+                    payload,
+                });
+                if has_shippers {
+                    let mut shippers = shared
+                        .shippers
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    shippers.retain(|tx| tx.try_send(Arc::clone(&ship)).is_ok());
+                    if shippers.is_empty() {
+                        shared.has_shippers.store(false, Ordering::Release);
+                    }
+                }
+                if has_subscribers {
+                    let mut subs = shared
+                        .subscribers
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    subs.retain(|tx| tx.try_send(Arc::clone(&ship)).is_ok());
+                    if subs.is_empty() {
+                        shared.has_subscribers.store(false, Ordering::Release);
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        // Never retried: after a failed flush nothing is known. Later batches
+        // still come through here so that `commit` answers them.
+        Err(e) => {
+            shared.stopped.store(true, Ordering::Release);
+            if !*reported {
+                *reported = true;
+                eprintln!("dimedb: stopping after a disk error: {e}");
+            }
         }
     }
     retired

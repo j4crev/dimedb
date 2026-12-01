@@ -168,20 +168,14 @@ impl<P: Program, T> Batch<P, T> {
         self.count == 0
     }
 
+    #[cfg(test)]
     pub(crate) fn first_seq(&self) -> u64 {
         self.first_seq
     }
 
+    #[cfg(test)]
     pub(crate) fn count(&self) -> u32 {
         self.count
-    }
-
-    pub(crate) fn time_ms(&self) -> u64 {
-        self.time_ms
-    }
-
-    pub(crate) fn payload(&self) -> &[u8] {
-        &self.payload
     }
 
     /// Takes the Copy-on-Write state snapshot captured when this batch was
@@ -470,6 +464,30 @@ pub(crate) enum FindNonblocking<T, R> {
     ColdCheck(T),
 }
 
+/// Result of an off-lock cold-ID disk lookup passed back into
+/// [`Writer::submit_with_flushed_nonblocking`].
+pub(crate) enum ColdResolution<R> {
+    /// No off-lock disk lookup has been performed yet.
+    Unchecked,
+    /// Found this durable record on disk for `request_id`.
+    Found(Recorded<R>),
+    /// Disk lookup found nothing while `Ids::cold_epoch()` was this value.
+    Absent(u64),
+    /// Disk lookup failed with an I/O error; refuse safely with `Unknown`.
+    IoError,
+}
+
+/// Non-blocking outcome of [`Writer::submit_with_flushed_nonblocking`].
+pub(crate) enum SubmitNonblocking<T, R> {
+    /// Queued in the current batch; `token` will receive its outcome once flushed.
+    Queued,
+    /// Retry of an already-flushed change; answer immediately without waking flusher.
+    Immediate(T, Outcome<R>),
+    /// Cold Bloom filter matched; release the writer lock, resolve `request_id`
+    /// on disk, and retry with the returned `cold_epoch`.
+    ColdCheck(T, u64),
+}
+
 /// Outcome of [`Writer::find_with_flushed`].
 pub enum FindResult<T, R> {
     /// Queued in the current batch; `token` will receive the outcome once flushed.
@@ -748,6 +766,7 @@ impl<P: Program, T> Writer<P, T> {
     /// Like [`Self::submit`], but if `request_id` is a retry of a change with
     /// `seq <= flushed_seq` (already durable on disk), returns
     /// `Ok(Some((token, outcome)))` immediately without queuing on the flusher.
+    #[allow(clippy::type_complexity)]
     pub fn submit_with_flushed(
         &mut self,
         token: T,
@@ -756,6 +775,60 @@ impl<P: Program, T> Writer<P, T> {
         now_ms: u64,
         flushed_seq: u64,
     ) -> Result<Option<(T, Outcome<P::Reply>)>, T> {
+        match self.submit_with_flushed_nonblocking(
+            token,
+            request_id,
+            command,
+            now_ms,
+            flushed_seq,
+            ColdResolution::Unchecked,
+        )? {
+            SubmitNonblocking::Queued => Ok(None),
+            SubmitNonblocking::Immediate(t, outcome) => Ok(Some((t, outcome))),
+            SubmitNonblocking::ColdCheck(t, epoch) => {
+                // Blocking fallback for direct `Writer` callers (`consensus`,
+                // tests) that do not drive an off-lock lookup pool.
+                let cold = match self.ids.lookup(request_id) {
+                    Ok(Some(seen)) => ColdResolution::Found(seen.into_owned()),
+                    Ok(None) => ColdResolution::Absent(epoch),
+                    Err(_) => ColdResolution::IoError,
+                };
+                // Retry immediately with resolved cold result; cannot loop
+                // because `cold_epoch` did not change on the same thread.
+                match self.submit_with_flushed_nonblocking(
+                    t,
+                    request_id,
+                    command,
+                    now_ms,
+                    flushed_seq,
+                    cold,
+                )? {
+                    SubmitNonblocking::Queued => Ok(None),
+                    SubmitNonblocking::Immediate(t, outcome) => Ok(Some((t, outcome))),
+                    SubmitNonblocking::ColdCheck(_, _) => {
+                        unreachable!("cold_epoch cannot change during synchronous lookup")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Non-blocking variant of [`Self::submit_with_flushed`] for [`crate::Engine`].
+    ///
+    /// Never performs disk I/O while holding the writer mutex: on a cold Bloom
+    /// filter match, returns [`SubmitNonblocking::ColdCheck`] with the current
+    /// `Ids::cold_epoch` so the caller can release the lock, search `ids-*`/`log-*`
+    /// off-lock, and re-enter safely without an ABA race against concurrent
+    /// overlay compactions.
+    pub(crate) fn submit_with_flushed_nonblocking(
+        &mut self,
+        token: T,
+        request_id: u128,
+        command: &P::Command,
+        now_ms: u64,
+        flushed_seq: u64,
+        cold: ColdResolution<P::Reply>,
+    ) -> Result<SubmitNonblocking<T, P::Reply>, T> {
         if self.batch.waiters.len() >= self.limits.max_waiters.max(1) {
             return Err(token);
         }
@@ -779,17 +852,17 @@ impl<P: Program, T> Writer<P, T> {
                     let needed_ms = self.needed_ms_for_expiry(made, window);
                     if self.full && needed_ms > self.stored_ms {
                         self.batch.waiters.push((token, Outcome::DiskFull));
-                        return Ok(None);
+                        return Ok(SubmitNonblocking::Queued);
                     }
                     // Only the timestamp needed to sustain this refusal across
                     // a restart with a rolled-back clock must be durable.
                     self.batch.refused_ms = self.batch.refused_ms.max(needed_ms);
                     self.batch.waiters.push((token, Outcome::KeyExpired));
-                    return Ok(None);
+                    return Ok(SubmitNonblocking::Queued);
                 }
                 if made > now_ms.saturating_add(self.limits.key_skew_ms) {
                     self.batch.waiters.push((token, Outcome::KeyTooNew));
-                    return Ok(None);
+                    return Ok(SubmitNonblocking::Queued);
                 }
             }
             let forget_to = if self.full {
@@ -804,26 +877,62 @@ impl<P: Program, T> Writer<P, T> {
         // A retry of an already-flushed change can be answered immediately;
         // otherwise it waits with the current batch so it cannot be answered
         // before the original is on disk.
-        match self.ids.lookup(request_id) {
-            Ok(Some(seen)) => {
+        match self.ids.lookup_memory(request_id) {
+            MemoryLookup::Found(seen) => {
                 let outcome = if seen.command_hash == command_hash {
                     Outcome::Done(seen.reply.clone())
                 } else {
                     Outcome::IdConflict
                 };
                 if seen.seq <= flushed_seq {
-                    return Ok(Some((token, outcome)));
+                    return Ok(SubmitNonblocking::Immediate(token, outcome));
                 }
                 self.batch.waiters.push((token, outcome));
-                return Ok(None);
+                return Ok(SubmitNonblocking::Queued);
             }
-            Ok(None) => {}
-            Err(_) => {
-                // Disk read failed while checking a cold Bloom hit; never
-                // risk applying a duplicate.
-                self.batch.io_failed = true;
-                self.batch.waiters.push((token, Outcome::Unknown));
-                return Ok(None);
+            MemoryLookup::ColdHit => match cold {
+                ColdResolution::Found(seen) => {
+                    let outcome = if seen.command_hash == command_hash {
+                        Outcome::Done(seen.reply)
+                    } else {
+                        Outcome::IdConflict
+                    };
+                    if seen.seq <= flushed_seq {
+                        return Ok(SubmitNonblocking::Immediate(token, outcome));
+                    }
+                    self.batch.waiters.push((token, outcome));
+                    return Ok(SubmitNonblocking::Queued);
+                }
+                ColdResolution::Absent(epoch) if epoch == self.ids.cold_epoch() => {}
+                ColdResolution::Unchecked | ColdResolution::Absent(_) => {
+                    return Ok(SubmitNonblocking::ColdCheck(token, self.ids.cold_epoch()));
+                }
+                ColdResolution::IoError => {
+                    // Disk read failed while checking a cold Bloom hit; never
+                    // risk applying a duplicate.
+                    self.batch.io_failed = true;
+                    self.batch.waiters.push((token, Outcome::Unknown));
+                    return Ok(SubmitNonblocking::Queued);
+                }
+            },
+            MemoryLookup::Absent => {
+                if let ColdResolution::Found(seen) = cold {
+                    let outcome = if seen.command_hash == command_hash {
+                        Outcome::Done(seen.reply)
+                    } else {
+                        Outcome::IdConflict
+                    };
+                    if seen.seq <= flushed_seq {
+                        return Ok(SubmitNonblocking::Immediate(token, outcome));
+                    }
+                    self.batch.waiters.push((token, outcome));
+                    return Ok(SubmitNonblocking::Queued);
+                }
+                if matches!(cold, ColdResolution::IoError) {
+                    self.batch.io_failed = true;
+                    self.batch.waiters.push((token, Outcome::Unknown));
+                    return Ok(SubmitNonblocking::Queued);
+                }
             }
         }
 
@@ -837,7 +946,7 @@ impl<P: Program, T> Writer<P, T> {
             Verdict::Reject(reply) => {
                 self.now_ms = now_ms;
                 self.batch.waiters.push((token, Outcome::Rejected(reply)));
-                return Ok(None);
+                return Ok(SubmitNonblocking::Queued);
             }
         };
         if let Some(rejection) = P::check_invariants(&self.state, &changes, now_ms) {
@@ -845,12 +954,12 @@ impl<P: Program, T> Writer<P, T> {
             self.batch
                 .waiters
                 .push((token, Outcome::Rejected(rejection)));
-            return Ok(None);
+            return Ok(SubmitNonblocking::Queued);
         }
         if self.full {
             self.now_ms = now_ms;
             self.batch.waiters.push((token, Outcome::DiskFull));
-            return Ok(None);
+            return Ok(SubmitNonblocking::Queued);
         }
         if self
             .limits
@@ -859,14 +968,14 @@ impl<P: Program, T> Writer<P, T> {
         {
             self.now_ms = now_ms;
             self.batch.waiters.push((token, Outcome::TooManyIds));
-            return Ok(None);
+            return Ok(SubmitNonblocking::Queued);
         }
         if let Some(max) = self.limits.max_rows
             && over_rows(&self.state, &changes, max)
         {
             self.now_ms = now_ms;
             self.batch.waiters.push((token, Outcome::TooManyRows));
-            return Ok(None);
+            return Ok(SubmitNonblocking::Queued);
         }
         if self.batch.len() >= self.limits.max_batch_ops.max(1) {
             return Err(token);
@@ -884,7 +993,7 @@ impl<P: Program, T> Writer<P, T> {
         log::encode_entry(&entry, &mut self.scratch);
         if frame_size(self.scratch.len()) > self.max_batch {
             self.batch.waiters.push((token, Outcome::TooLarge));
-            return Ok(None);
+            return Ok(SubmitNonblocking::Queued);
         }
         if frame_size(self.batch.payload.len() + self.scratch.len()) > self.max_batch {
             return Err(token);
@@ -906,7 +1015,7 @@ impl<P: Program, T> Writer<P, T> {
         self.batch.payload.extend_from_slice(&self.scratch);
         self.batch.changes.extend(entry.changes);
         self.batch.waiters.push((token, Outcome::Done(entry.reply)));
-        Ok(None)
+        Ok(SubmitNonblocking::Queued)
     }
 
     /// Hands over the current batch, if anyone is waiting on it. Batches must
@@ -923,20 +1032,29 @@ impl<P: Program, T> Writer<P, T> {
     }
 }
 
-/// Stores a batch, then publishes its changes, then releases its replies. A
-/// batch without changes only releases replies: whatever they depend on was
-/// stored by an earlier batch. Unless one refuses a request ID as expired by a
-/// time not yet on disk: then that time is stored first, on its own.
-///
-/// On a disk error every reply becomes [`Outcome::Unknown`], and the store
-/// accepts nothing more.
-pub fn commit<P: Program, T, D: Dir>(
+/// Fails every waiter in `batch` with [`Outcome::Unknown`] without touching
+/// storage (used when the engine stopped due to a background error).
+pub(crate) fn fail_batch<P: Program, T>(
+    batch: Batch<P, T>,
+    release: &mut dyn FnMut(T, Outcome<P::Reply>),
+) {
+    for (token, _) in batch.waiters {
+        release(token, Outcome::Unknown);
+    }
+}
+
+/// Like [`commit`], returning the committed raw payload metadata (`first_seq`,
+/// `count`, `time_ms`, `payload`) *after* `fsync` succeeds when the batch had
+/// changes, so callers can inspect subscriber/shipper flags after durability
+/// without copying before `fsync`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn commit_returning_payload<P: Program, T, D: Dir>(
     store: &mut Store<D>,
     mut batch: Batch<P, T>,
     faults: Faults,
     publish: &mut dyn FnMut(&[Write<P>], u64),
     release: &mut dyn FnMut(T, Outcome<P::Reply>),
-) -> io::Result<()> {
+) -> io::Result<Option<(u64, u32, u64, Vec<u8>)>> {
     // Even a batch with nothing to store may repeat the reply to a change that
     // was lost with the failed write.
     if store.is_poisoned() {
@@ -953,7 +1071,7 @@ pub fn commit<P: Program, T, D: Dir>(
         if batch.io_failed {
             return Err(io::Error::other("disk read failed during request-ID lookup"));
         }
-        return Ok(());
+        return Ok(None);
     }
     let last_seq = batch.first_seq + u64::from(batch.count) - 1;
     let changed = !batch.is_empty();
@@ -981,7 +1099,24 @@ pub fn commit<P: Program, T, D: Dir>(
     if batch.io_failed {
         return Err(io::Error::other("disk read failed during request-ID lookup"));
     }
-    Ok(())
+    Ok(changed.then_some((batch.first_seq, batch.count, batch.time_ms, batch.payload)))
+}
+
+/// Stores a batch, then publishes its changes, then releases its replies. A
+/// batch without changes only releases replies: whatever they depend on was
+/// stored by an earlier batch. Unless one refuses a request ID as expired by a
+/// time not yet on disk: then that time is stored first, on its own.
+///
+/// On a disk error every reply becomes [`Outcome::Unknown`], and the store
+/// accepts nothing more.
+pub fn commit<P: Program, T, D: Dir>(
+    store: &mut Store<D>,
+    batch: Batch<P, T>,
+    faults: Faults,
+    publish: &mut dyn FnMut(&[Write<P>], u64),
+    release: &mut dyn FnMut(T, Outcome<P::Reply>),
+) -> io::Result<()> {
+    commit_returning_payload(store, batch, faults, publish, release).map(|_| ())
 }
 
 #[cfg(test)]
