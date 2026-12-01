@@ -420,9 +420,6 @@ struct Front<P: Program> {
     /// New logs asked for, for backups, and those started.
     new_logs_asked: u64,
     new_logs_done: u64,
-    /// Retired published snapshots handed back by the flusher so the
-    /// allocating caller thread drops them into its thread-local slab pool.
-    retired: Vec<Arc<core::Snapshot<P>>>,
 }
 
 struct Shared<P: Program> {
@@ -630,7 +627,6 @@ impl<P: Program> Engine<P> {
                 close: false,
                 new_logs_asked: 0,
                 new_logs_done: 0,
-                retired: Vec::new(),
             }),
             work: Condvar::new(),
             room: Condvar::new(),
@@ -881,16 +877,6 @@ impl<P: Program> Engine<P> {
                 }
             }
         }
-        let retired = if !front.retired.is_empty() {
-            std::mem::take(&mut front.retired)
-        } else {
-            Vec::new()
-        };
-        let dying_ids = if front.writer.has_dying_ids() {
-            front.writer.take_dying_ids()
-        } else {
-            Vec::new()
-        };
         let wake_flusher = front.idle && front.writer.has_batch();
         if wake_flusher {
             // Cleared here, so that others do not wake the flusher as well.
@@ -900,8 +886,6 @@ impl<P: Program> Engine<P> {
         if wake_flusher {
             shared.work.notify_one();
         }
-        drop(retired);
-        drop(dying_ids);
         if !immediate.is_empty() {
             let mut wakes = Wakes(Vec::new());
             for (ticket, outcome) in immediate {
@@ -1823,12 +1807,11 @@ fn flush_loop<P: Program, D: Dir>(
 ) {
     let mut reported = false;
     let mut wakes = Wakes(Vec::new());
-    let mut pending_retired: Option<Arc<core::Snapshot<P>>> = None;
     // Double-buffered `Batch` reused across flushes to avoid per-batch
     // reallocations of the up-to-1 MiB WAL frame and waiters buffers.
     let mut batch_buf: core::Batch<P, Ticket<P::Reply>> = core::Batch::new(0);
     loop {
-        let (has_batch, new_log) = {
+        let (has_batch, new_log, dying_ids) = {
             let mut front = match shared.front.lock() {
                 Ok(front) => front,
                 // Judging panicked, so the state is in doubt. What was already
@@ -1840,30 +1823,23 @@ fn flush_loop<P: Program, D: Dir>(
                     return;
                 }
             };
-            let mut overflow_drop = None;
-            if let Some(old) = pending_retired.take() {
-                if front.retired.len() < 4 {
-                    front.retired.push(old);
-                } else {
-                    overflow_drop = Some(old);
-                }
-            }
             front.writer.set_stored_ms(store.stored_ms());
             front
                 .writer
                 .set_durable_seq(shared.flushed_seq.load(Ordering::Acquire));
             let has_batch = front.writer.take_batch_into(&mut batch_buf);
+            let dying_ids = if front.writer.has_dying_ids() {
+                front.writer.take_dying_ids()
+            } else {
+                Vec::new()
+            };
             // After the batch just taken, which ends at the last change.
             let new_log = (front.new_logs_asked > front.new_logs_done)
                 .then(|| (front.new_logs_asked, front.writer.last_seq() + 1));
             match (has_batch, new_log) {
                 (false, None) if front.shutdown => {
                     let (close, next) = (front.close, front.writer.last_seq() + 1);
-                    let retired = std::mem::take(&mut front.retired);
-                    let dying_ids = front.writer.take_dying_ids();
                     drop(front);
-                    drop(overflow_drop);
-                    drop(retired);
                     drop(dying_ids);
                     if close && !store.is_poisoned() {
                         start_empty_log(&mut store, &shared, next);
@@ -1871,15 +1847,8 @@ fn flush_loop<P: Program, D: Dir>(
                     return;
                 }
                 (false, None) => {
-                    if !front.retired.is_empty()
-                        || overflow_drop.is_some()
-                        || front.writer.has_dying_ids()
-                    {
-                        let retired = std::mem::take(&mut front.retired);
-                        let dying_ids = front.writer.take_dying_ids();
+                    if !dying_ids.is_empty() {
                         drop(front);
-                        drop(overflow_drop);
-                        drop(retired);
                         drop(dying_ids);
                         continue;
                     }
@@ -1890,17 +1859,17 @@ fn flush_loop<P: Program, D: Dir>(
                     }
                     continue;
                 }
-                found => {
+                (hb, nl) => {
                     drop(front);
-                    drop(overflow_drop);
-                    found
+                    (hb, nl, dying_ids)
                 }
             }
         };
-        if has_batch {
-            pending_retired =
-                commit(&mut store, &shared, &mut batch_buf, &mut wakes, &mut reported);
-        }
+        let retired = if has_batch {
+            commit(&mut store, &shared, &mut batch_buf, &mut wakes, &mut reported)
+        } else {
+            None
+        };
         if let Some((_, next)) = new_log
             && !store.is_poisoned()
             && let Err(e) = store.rotate(next)
@@ -1923,6 +1892,11 @@ fn flush_loop<P: Program, D: Dir>(
             shared.chores.notify_one();
         }
         wakes.wake();
+        // Drop retired published snapshots and demoted ID tables on the
+        // flusher thread after waking waiting callers, keeping reclamation
+        // completely off the write critical path.
+        drop(retired);
+        drop(dying_ids);
         // The housekeeper knows of the new log by now.
         if let Some((asked, _)) = new_log {
             let mut front = shared.front.lock().unwrap_or_else(PoisonError::into_inner);

@@ -66,7 +66,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io;
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -152,7 +152,74 @@ fn whole_blocks(log_size: u64) -> u64 {
     (log_size / BLOCK as u64 * BLOCK as u64).max(MIN_LOG)
 }
 
-type Table<R> = HashMap<u128, Recorded<R>>;
+/// Fast per-instance seeded hasher for `u128` request IDs (2-instruction
+/// 64×64→128 multiply-fold instead of SipHash-1-3).
+#[derive(Clone, Copy)]
+pub(crate) struct IdBuildHasher {
+    seed1: u64,
+    seed2: u64,
+}
+
+impl IdBuildHasher {
+    fn from_random(pick: &RandomState) -> Self {
+        let seed1 = pick.hash_one(0x243f_6a88_85a3_08d3u64);
+        let seed2 = pick.hash_one(0x1319_8a2e_0370_7344u64) | 1;
+        IdBuildHasher { seed1, seed2 }
+    }
+
+    #[inline]
+    fn mix_u128(&self, id: u128) -> u64 {
+        let lo = (id as u64) ^ self.seed1;
+        let hi = ((id >> 64) as u64) ^ self.seed2;
+        let m = u128::from(lo).wrapping_mul(u128::from(hi | 1));
+        (m as u64) ^ ((m >> 64) as u64)
+    }
+}
+
+pub(crate) struct IdHasher {
+    seed1: u64,
+    seed2: u64,
+    hash: u64,
+}
+
+impl Hasher for IdHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.hash = (self.hash ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        let lo = (i as u64) ^ self.seed1;
+        let hi = ((i >> 64) as u64) ^ self.seed2;
+        let m = u128::from(lo).wrapping_mul(u128::from(hi | 1));
+        self.hash = (m as u64) ^ ((m >> 64) as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+impl BuildHasher for IdBuildHasher {
+    type Hasher = IdHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> IdHasher {
+        IdHasher {
+            seed1: self.seed1,
+            seed2: self.seed2,
+            hash: self.seed1,
+        }
+    }
+}
+
+pub(crate) type IdTable<R> = HashMap<u128, Recorded<R>, IdBuildHasher>;
+
+type Table<R> = IdTable<R>;
 
 /// The tables one thread fills while opening: some of each group's, in the
 /// order of the groups.
@@ -256,7 +323,7 @@ enum Group<R> {
         hot_count: usize,
         cold_count: usize,
         filter: BloomFilter,
-        overlay: HashMap<u128, Recorded<R>>,
+        overlay: Table<R>,
         overlay_max_seq: u64,
     },
     /// Older durable bucket in the retry window: guarded by compact in-memory
@@ -266,7 +333,7 @@ enum Group<R> {
         count: usize,
         /// Late/backdated IDs inserted after demotion, kept in RAM until
         /// durable (`overlay_max_seq <= durable_seq`).
-        overlay: HashMap<u128, Recorded<R>>,
+        overlay: Table<R>,
         overlay_max_seq: u64,
     },
 }
@@ -367,6 +434,11 @@ pub struct Ids<R> {
     /// Random, so that the tables fill unevenly and do not all grow at once,
     /// and Bloom filters use independent per-filter seeds.
     pick: RandomState,
+    /// Fast per-instance seeded `u128` hasher for shard selection and `IdTable`s.
+    id_hasher: IdBuildHasher,
+    /// Fast-path guards to skip redundant per-request `demote_hot` scans.
+    last_demote_ms: u64,
+    last_demote_durable: u64,
     /// Counter mixed into `pick` to derive fresh seeds for each Bloom filter.
     seed_seq: u64,
     /// Monotonic counter bumped whenever a hot bucket is demoted or a cold
@@ -397,6 +469,9 @@ impl<R: Clone> Clone for Ids<R> {
             len: self.len,
             dying: Vec::new(),
             pick: self.pick.clone(),
+            id_hasher: self.id_hasher,
+            last_demote_ms: self.last_demote_ms,
+            last_demote_durable: self.last_demote_durable,
             seed_seq: self.seed_seq,
             cold_epoch: self.cold_epoch,
             loader: self.loader.clone(),
@@ -426,7 +501,7 @@ impl<R> Ids<R> {
     /// Tables in the only group, without a window.
     const TABLES: usize = 4096;
     /// Tables in each hot group, with one.
-    const GROUP_TABLES: usize = 256;
+    const GROUP_TABLES: usize = 64;
     /// Minimum groups a window is divided into.
     const GROUPS: u64 = 32;
     /// Maximum span (ms) of a single time bucket so long windows still demote
@@ -445,6 +520,8 @@ impl<R> Ids<R> {
             (Some(w), Some(s)) => Self::DEFAULT_HOT_WINDOW_MS.min(w / 4).max(s),
             _ => 0,
         };
+        let pick = RandomState::new();
+        let id_hasher = IdBuildHasher::from_random(&pick);
         Ids {
             groups: BTreeMap::new(),
             hot_groups: BTreeSet::new(),
@@ -455,7 +532,10 @@ impl<R> Ids<R> {
             horizon: 0,
             len: 0,
             dying: Vec::new(),
-            pick: RandomState::new(),
+            pick,
+            id_hasher,
+            last_demote_ms: 0,
+            last_demote_durable: 0,
             seed_seq: 1,
             cold_epoch: 0,
             loader: None,
@@ -472,7 +552,7 @@ impl<R> Ids<R> {
 
     /// Transfers forgotten/demoted hash tables out so callers can deallocate
     /// them off the writer mutex.
-    pub(crate) fn take_dying(&mut self) -> Vec<HashMap<u128, Recorded<R>>> {
+    pub(crate) fn take_dying(&mut self) -> Vec<IdTable<R>> {
         std::mem::take(&mut self.dying)
     }
 
@@ -507,22 +587,28 @@ impl<R> Ids<R> {
     }
 
     /// The group and table for an ID.
+    #[inline]
     fn place(&self, id: u128) -> (u64, usize) {
         let group = match self.slice {
             Some(slice) => key_time(id) / slice,
             None => 0,
         };
-        (group, self.pick.hash_one(id) as usize % self.tables())
+        let mask = self.tables() - 1;
+        debug_assert!(self.tables().is_power_of_two());
+        (group, (self.id_hasher.mix_u128(id) as usize) & mask)
     }
 
     /// Ensures a hot group exists for `group`.
     fn ensure_hot_group(&mut self, group: u64) {
         if !self.groups.contains_key(&group) {
             let tables = self.tables();
+            let hasher = self.id_hasher;
             self.groups.insert(
                 group,
                 Group::Hot {
-                    tables: (0..tables).map(|_| HashMap::new()).collect(),
+                    tables: (0..tables)
+                        .map(|_| HashMap::with_hasher(hasher))
+                        .collect(),
                     len: 0,
                     max_seq: 0,
                 },
@@ -738,12 +824,13 @@ impl<R> Ids<R> {
                 unreachable!("insert_cold_keys called on a hot/demoting group");
             }
             None => {
+                let hasher = self.id_hasher;
                 self.groups.insert(
                     group,
                     Group::Cold {
                         filters: vec![filter],
                         count: added,
-                        overlay: HashMap::new(),
+                        overlay: HashMap::with_hasher(hasher),
                         overlay_max_seq: 0,
                     },
                 );
@@ -759,6 +846,7 @@ impl<R> Ids<R> {
         let Some(g) = self.demoting_group else {
             return;
         };
+        let hasher = self.id_hasher;
         let finished = match self.groups.get_mut(&g) {
             Some(Group::Demoting {
                 tables,
@@ -771,7 +859,7 @@ impl<R> Ids<R> {
                 let mut hashed = 0usize;
                 let mut i = *next_shard;
                 while i < tables.len() {
-                    let moved = std::mem::take(&mut tables[i]);
+                    let moved = std::mem::replace(&mut tables[i], HashMap::with_hasher(hasher));
                     let n = moved.len();
                     for &id in moved.keys() {
                         filter.insert(id);
@@ -841,6 +929,17 @@ impl<R> Ids<R> {
             return;
         }
         let bulk = max_groups == usize::MAX;
+        if !bulk
+            && self.demoting_group.is_none()
+            && self.cold_overlays.is_empty()
+            && now_ms == self.last_demote_ms
+            && durable_seq == self.last_demote_durable
+        {
+            return;
+        }
+        self.last_demote_ms = now_ms;
+        self.last_demote_durable = durable_seq;
+        let hasher = self.id_hasher;
 
         // First compact ready cold-group overlays without heap allocation.
         while !self.cold_overlays.is_empty() {
@@ -880,7 +979,7 @@ impl<R> Ids<R> {
                         }
                         filters.push(Arc::new(filter));
                     }
-                    let old = std::mem::take(overlay);
+                    let old = std::mem::replace(overlay, HashMap::with_hasher(hasher));
                     if old.capacity() > 0 {
                         self.dying.push(old);
                     }
@@ -930,7 +1029,7 @@ impl<R> Ids<R> {
                         Group::Cold {
                             filters: vec![Arc::new(filter)],
                             count: len,
-                            overlay: HashMap::new(),
+                            overlay: HashMap::with_hasher(hasher),
                             overlay_max_seq: 0,
                         },
                     );
@@ -974,7 +1073,7 @@ impl<R> Ids<R> {
                             hot_count: len,
                             cold_count: 0,
                             filter,
-                            overlay: HashMap::new(),
+                            overlay: HashMap::with_hasher(hasher),
                             overlay_max_seq: 0,
                         },
                     );
@@ -1150,7 +1249,10 @@ impl<R> Ids<R> {
         let Some(slice) = self.slice else {
             return;
         };
-        self.horizon = self.horizon.max(time);
+        if time <= self.horizon {
+            return;
+        }
+        self.horizon = time;
         while let Some(oldest) = self.groups.first_entry() {
             let group_key = *oldest.key();
             let end = group_key.saturating_add(1).saturating_mul(slice);
@@ -2666,21 +2768,23 @@ pub fn disk_use<D: Dir>(dir: &D) -> io::Result<u64> {
     Ok(total)
 }
 
-/// Zeroes `[0..len)` of an open file, using `Disk::zero_range`
-/// (`fallocate(FALLOC_FL_ZERO_RANGE)` on Linux) when supported and falling back
-/// to writing from the static `ZEROS` buffer with async writeback throttling.
+/// Zeroes `[0..len)` of an open file by writing real zero blocks from the
+/// static `ZEROS` buffer with async writeback throttling.
+///
+/// Intentionally avoids `fallocate(FALLOC_FL_ZERO_RANGE)`: on ext4,
+/// `FALLOC_FL_ZERO_RANGE` leaves extents marked unwritten, which forces ext4
+/// to split extents and journal metadata on every subsequent WAL `fdatasync`,
+/// more than doubling flush latency.
 fn zero_file_in_place<F: Disk>(file: &mut F, len: u64, header: &[u8]) -> io::Result<()> {
-    if !file.zero_range(0, len)? {
-        let mut at = 0u64;
-        let mut flushed_async = 0u64;
-        while at < len {
-            let n = (len - at).min(ZEROS.len() as u64) as usize;
-            file.write_at(at, &ZEROS[..n])?;
-            at += n as u64;
-            if at - flushed_async >= FLUSH_EVERY as u64 {
-                file.flush_range_async(flushed_async, at - flushed_async);
-                flushed_async = at;
-            }
+    let mut at = 0u64;
+    let mut flushed_async = 0u64;
+    while at < len {
+        let n = (len - at).min(ZEROS.len() as u64) as usize;
+        file.write_at(at, &ZEROS[..n])?;
+        at += n as u64;
+        if at - flushed_async >= FLUSH_EVERY as u64 {
+            file.flush_range_async(flushed_async, at - flushed_async);
+            flushed_async = at;
         }
     }
     if !header.is_empty() {

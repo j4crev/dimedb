@@ -613,9 +613,7 @@ impl<P: Program, T> Writer<P, T> {
     }
 
     /// Removes retired ID hash tables so the caller can drop them off-lock.
-    pub(crate) fn take_dying_ids(
-        &mut self,
-    ) -> Vec<std::collections::HashMap<u128, Recorded<P::Reply>>> {
+    pub(crate) fn take_dying_ids(&mut self) -> Vec<store::IdTable<P::Reply>> {
         self.ids.take_dying()
     }
 

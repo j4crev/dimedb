@@ -1,17 +1,16 @@
 //! Persistent Copy-on-Write B+-tree backed by compact separate leaf/internal
-//! refcounted nodes.
+//! nodes with epoch-based reclamation (zero per-child atomic refcounts).
 //!
-//! Cloning a [`CowBTreeMap`] or [`CowBTreeSet`] is O(1) (a single atomic
-//! reference-count bump on the root). Mutations path-copy only along the
+//! Cloning a [`CowBTreeMap`] or [`CowBTreeSet`] is O(1) (pins a snapshot epoch
+//! without touching any tree nodes). Mutations path-copy only along the
 //! root-to-leaf path of touched keys, leaving untouched subtrees shared in RAM.
-//! When a node has `refs == 1`, it is mutated in place with zero allocation.
+//! Because children are raw tagged pointers rather than individually refcounted
+//! arcs, copying an internal node is a plain `memcpy` with zero atomic RMWs or
+//! cache misses on sibling subtrees, and retiring an old snapshot frees only
+//! the replaced nodes in a flat list without walking the tree.
 //!
-//! [`LeafNode`] and [`InternalNode`] are allocated as separate heap structs
-//! behind a 1-bit tagged pointer [`NodeArc`] (`MIN_KEYS = 11`, `MAX_KEYS = 23`),
-//! so internal nodes never pay for `Leaf` value storage and `CowBTreeSet`
-//! leaves never pay for child pointers. Nodes are allocated and freed directly
-//! via the global allocator so non-allocating threads (readers, housekeeper,
-//! worker pools) never hoard retired slabs in thread-local storage.
+//! When a node was allocated after the latest snapshot (`birth > clone_epoch`),
+//! it is uniquely owned by the writer and mutated in place with zero allocation.
 
 use std::alloc::{self, Layout};
 use std::cmp::Ordering as CmpOrdering;
@@ -21,154 +20,31 @@ use std::marker::PhantomData;
 use std::mem::{self, MaybeUninit};
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{self, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-const MIN_KEYS: usize = 11;
-const MAX_KEYS: usize = 23;
-const MIN_CHILDREN: usize = MIN_KEYS + 1; // 12
-const MAX_CHILDREN: usize = MAX_KEYS + 1; // 24
+/// Leaf node key bounds (`MAX >= 2 * MIN` so merging underflowing siblings fits).
+/// Sized so `LeafNode<u64, Account>` (~784 B) stays well below glibc's 1032 B tcache cap.
+const LEAF_MIN_KEYS: usize = 8;
+const LEAF_MAX_KEYS: usize = 23;
+const LEAF_KEY_CAP: usize = LEAF_MAX_KEYS + 1; // 24
 
-/// Capacity holds `MAX_KEYS + 1` so an overflowing insert can split cleanly.
-const KEY_CAP: usize = MAX_KEYS + 1; // 24
-/// Capacity holds `MAX_CHILDREN + 1` so an overflowing internal split works cleanly.
-const CHILD_CAP: usize = MAX_CHILDREN + 1; // 25
+/// Internal node key/child bounds: wide 48-way fanout keeps all internal levels
+/// compact (fitting in L2/L3 cache even at 10M+ rows) while staying ~784 B for
+/// `u64` keys and avoiding sibling touches on copy or drop.
+const INTERNAL_MIN_KEYS: usize = 16;
+const INTERNAL_MAX_KEYS: usize = 47;
+const INTERNAL_MIN_CHILDREN: usize = INTERNAL_MIN_KEYS + 1; // 17
+const INTERNAL_MAX_CHILDREN: usize = INTERNAL_MAX_KEYS + 1; // 48
+const INTERNAL_KEY_CAP: usize = INTERNAL_MAX_KEYS + 1; // 48
+const INTERNAL_CHILD_CAP: usize = INTERNAL_MAX_CHILDREN + 1; // 49
 
-/// Maximum B-tree height supported by inline iterator stacks (`12^16 > 10^17` rows).
+/// Bounded per-tree recycled box pool capacity (freed when `TreeEpoch` drops;
+/// zero TLS hoarding).
+const POOL_CAP: usize = 4096;
+
+/// Maximum B-tree height supported by inline iterator stacks (`17^16 > 10^19` rows).
 const MAX_STACK_DEPTH: usize = 16;
-
-// ---- Strong-only refcounted node pointer (no weak count, no TLS hoarding) ---
-
-#[repr(C)]
-struct NodeBox<T> {
-    refs: AtomicUsize,
-    value: T,
-}
-
-/// Strong-only `Arc`-like pointer (8 bytes less metadata than `std::sync::Arc`
-/// since no `Weak` references exist).
-struct NodeRef<T> {
-    ptr: NonNull<NodeBox<T>>,
-    _marker: PhantomData<NodeBox<T>>,
-}
-
-// SAFETY: `NodeRef<T>` provides shared immutable access (`&T`) across threads
-// and only yields `&mut T` when `refs == 1` (Acquire/Release synchronized),
-// matching `std::sync::Arc<T>`.
-unsafe impl<T: Send + Sync> Send for NodeRef<T> {}
-unsafe impl<T: Send + Sync> Sync for NodeRef<T> {}
-
-impl<T> NodeRef<T> {
-    #[inline]
-    fn new(value: T) -> Self {
-        let layout = Layout::new::<NodeBox<T>>();
-        // SAFETY: `NodeBox<T>` always contains `AtomicUsize`, so its size is
-        // strictly non-zero and its alignment is at least `align_of::<AtomicUsize>() >= 4`.
-        let mem = unsafe { alloc::alloc(layout) };
-        let Some(nn) = NonNull::new(mem) else {
-            alloc::handle_alloc_error(layout);
-        };
-        let ptr = nn.cast::<NodeBox<T>>();
-        // SAFETY: `ptr` is valid, properly aligned for `NodeBox<T>`, and uniquely owned.
-        unsafe {
-            ptr.as_ptr().write(NodeBox {
-                refs: AtomicUsize::new(1),
-                value,
-            });
-        }
-        NodeRef {
-            ptr,
-            _marker: PhantomData,
-        }
-    }
-
-    #[inline]
-    fn into_raw_nonnull(self) -> NonNull<NodeBox<T>> {
-        let ptr = self.ptr;
-        mem::forget(self);
-        ptr
-    }
-
-    #[inline]
-    unsafe fn from_raw_nonnull(ptr: NonNull<NodeBox<T>>) -> Self {
-        NodeRef {
-            ptr,
-            _marker: PhantomData,
-        }
-    }
-
-    #[inline]
-    fn inner(&self) -> &NodeBox<T> {
-        // SAFETY: `self.ptr` points to a live initialized `NodeBox<T>`.
-        unsafe { self.ptr.as_ref() }
-    }
-
-    #[inline]
-    fn is_unique(&self) -> bool {
-        // No `Weak` pointers exist, so `refs == 1` with Acquire ordering
-        // synchronizes with all prior `fetch_sub(..., Release)` drops.
-        self.inner().refs.load(Ordering::Acquire) == 1
-    }
-
-    #[inline]
-    fn try_unwrap(this: Self) -> Result<T, Self> {
-        if !this.is_unique() {
-            return Err(this);
-        }
-        let ptr = this.ptr;
-        mem::forget(this);
-        let layout = Layout::new::<NodeBox<T>>();
-        // SAFETY: `this` was the sole owner; move `value` out and deallocate raw memory.
-        let value = unsafe { ptr::read(&(*ptr.as_ptr()).value) };
-        unsafe { alloc::dealloc(ptr.as_ptr() as *mut u8, layout) };
-        Ok(value)
-    }
-}
-
-impl<T> Clone for NodeRef<T> {
-    #[inline]
-    fn clone(&self) -> Self {
-        let old = self.inner().refs.fetch_add(1, Ordering::Relaxed);
-        if old > isize::MAX as usize {
-            std::process::abort();
-        }
-        NodeRef {
-            ptr: self.ptr,
-            _marker: PhantomData,
-        }
-    }
-}
-
-impl<T> Deref for NodeRef<T> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &T {
-        &self.inner().value
-    }
-}
-
-impl<T> Drop for NodeRef<T> {
-    #[inline]
-    fn drop(&mut self) {
-        if self.inner().refs.fetch_sub(1, Ordering::Release) != 1 {
-            return;
-        }
-        atomic::fence(Ordering::Acquire);
-        struct DeallocGuard<T>(NonNull<NodeBox<T>>);
-        impl<T> Drop for DeallocGuard<T> {
-            fn drop(&mut self) {
-                let layout = Layout::new::<NodeBox<T>>();
-                // SAFETY: `self.0` was allocated with `layout` and has no remaining references.
-                unsafe { alloc::dealloc(self.0.as_ptr() as *mut u8, layout) };
-            }
-        }
-        let _guard = DeallocGuard(self.ptr);
-        // SAFETY: Refcount reached zero with Acquire fence.
-        unsafe {
-            ptr::drop_in_place(&mut (*self.ptr.as_ptr()).value);
-        }
-    }
-}
 
 // ---- Fixed-capacity inline vector for B-tree node storage -------------------
 
@@ -286,6 +162,32 @@ impl<T, const CAP: usize> InlineVec<T, CAP> {
         }
     }
 
+    #[inline]
+    fn copy_all(&self) -> Self
+    where
+        T: Copy,
+    {
+        let len = self.len as usize;
+        let mut out = Self::new();
+        // SAFETY: `T: Copy` and `0..len` are initialized.
+        unsafe {
+            ptr::copy_nonoverlapping(self.data.as_ptr(), out.data.as_mut_ptr(), len);
+        }
+        out.len = self.len;
+        out
+    }
+
+    #[inline]
+    fn copy_with_replaced(&self, replace_idx: usize, replacement: T) -> Self
+    where
+        T: Copy,
+    {
+        let mut out = self.copy_all();
+        debug_assert!(replace_idx < out.len());
+        out.data[replace_idx].write(replacement);
+        out
+    }
+
     /// Clones `self` while replacing element `replace_idx` with `replacement`
     /// without cloning the overwritten element.
     #[inline]
@@ -296,6 +198,14 @@ impl<T, const CAP: usize> InlineVec<T, CAP> {
         let slice = self.deref();
         debug_assert!(replace_idx < slice.len());
         let mut out = Self::new();
+        if !mem::needs_drop::<T>() {
+            for (i, item) in slice.iter().enumerate() {
+                out.data[i].write(item.clone());
+            }
+            out.data[replace_idx].write(replacement);
+            out.len = self.len;
+            return out;
+        }
         for (i, item) in slice[..replace_idx].iter().enumerate() {
             out.data[i].write(item.clone());
             out.len = (i + 1) as u8;
@@ -356,6 +266,13 @@ impl<T: Clone, const CAP: usize> Clone for InlineVec<T, CAP> {
     #[inline]
     fn clone(&self) -> Self {
         let mut out = Self::new();
+        if !mem::needs_drop::<T>() {
+            for (i, item) in self.deref().iter().enumerate() {
+                out.data[i].write(item.clone());
+            }
+            out.len = self.len;
+            return out;
+        }
         for (i, item) in self.deref().iter().enumerate() {
             out.data[i].write(item.clone());
             out.len = (i + 1) as u8;
@@ -381,37 +298,62 @@ impl<T, const CAP: usize> Drop for InlineVec<T, CAP> {
     }
 }
 
-// ---- Separate Leaf / Internal B+-tree nodes behind an 8-byte tagged pointer -
+// ---- Tagged Leaf / Internal B+-tree node pointers (no per-node refcounts) ---
 
-#[derive(Clone)]
-struct LeafNode<K, V> {
-    keys: InlineVec<K, KEY_CAP>,
-    vals: InlineVec<V, KEY_CAP>,
+#[repr(C)]
+struct NodeBox<T> {
+    birth: u64,
+    value: T,
 }
 
 #[derive(Clone)]
+struct LeafNode<K, V> {
+    keys: InlineVec<K, LEAF_KEY_CAP>,
+    vals: InlineVec<V, LEAF_KEY_CAP>,
+}
+
 struct InternalNode<K, V> {
     /// Separator keys: all keys in `children[i]` are `< keys[i]`,
     /// and all keys in `children[i + 1]` are `>= keys[i]`.
-    keys: InlineVec<K, KEY_CAP>,
-    children: InlineVec<NodeArc<K, V>, CHILD_CAP>,
+    keys: InlineVec<K, INTERNAL_KEY_CAP>,
+    children: InlineVec<NodePtr<K, V>, INTERNAL_CHILD_CAP>,
+}
+
+impl<K: Clone, V> Clone for InternalNode<K, V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        InternalNode {
+            keys: self.keys.clone(),
+            children: self.children.copy_all(),
+        }
+    }
 }
 
 const TAG_INTERNAL: usize = 1;
 
-type NodeMarker<K, V> = (NodeRef<LeafNode<K, V>>, NodeRef<InternalNode<K, V>>);
+type NodeMarker<K, V> = (NonNull<NodeBox<LeafNode<K, V>>>, NonNull<NodeBox<InternalNode<K, V>>>);
 
-/// 1-bit tagged refcounted pointer to either a `LeafNode<K, V>` (bit 0 = 0) or
-/// an `InternalNode<K, V>` (bit 0 = 1). Occupies a single pointer word (8 bytes).
-struct NodeArc<K, V> {
+/// 1-bit tagged raw pointer to either a `NodeBox<LeafNode<K, V>>` (bit 0 = 0)
+/// or a `NodeBox<InternalNode<K, V>>` (bit 0 = 1). Occupies one word (8 bytes)
+/// and is `Copy` — no atomic refcounts exist on individual nodes.
+struct NodePtr<K, V> {
     tagged: NonNull<u8>,
     _marker: PhantomData<NodeMarker<K, V>>,
 }
 
-// SAFETY: `NodeArc<K, V>` wraps either `NodeRef<LeafNode<K, V>>` or
-// `NodeRef<InternalNode<K, V>>`, both of which are `Send + Sync` when `K, V` are.
-unsafe impl<K: Send + Sync, V: Send + Sync> Send for NodeArc<K, V> {}
-unsafe impl<K: Send + Sync, V: Send + Sync> Sync for NodeArc<K, V> {}
+impl<K, V> Copy for NodePtr<K, V> {}
+
+impl<K, V> Clone for NodePtr<K, V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+// SAFETY: Nodes are immutable once shared (`birth <= clone_epoch`) and only
+// mutated exclusively by the sole writer when `birth > clone_epoch`.
+unsafe impl<K: Send + Sync, V: Send + Sync> Send for NodePtr<K, V> {}
+unsafe impl<K: Send + Sync, V: Send + Sync> Sync for NodePtr<K, V> {}
 
 enum NodeBorrow<'a, K, V> {
     Leaf(&'a LeafNode<K, V>),
@@ -423,54 +365,70 @@ enum NodeBorrowMut<'a, K, V> {
     Internal(&'a mut InternalNode<K, V>),
 }
 
-impl<K, V> NodeArc<K, V> {
+impl<K, V> NodePtr<K, V> {
     #[inline]
-    fn leaf(node: LeafNode<K, V>) -> Self {
+    fn alloc_box<T>(birth: u64, value: T) -> NonNull<NodeBox<T>> {
+        let layout = Layout::new::<NodeBox<T>>();
+        // SAFETY: `NodeBox<T>` always contains `birth: u64`, so size >= 8 and align >= 8.
+        let mem = unsafe { alloc::alloc(layout) };
+        let Some(nn) = NonNull::new(mem) else {
+            alloc::handle_alloc_error(layout);
+        };
+        let ptr = nn.cast::<NodeBox<T>>();
+        // SAFETY: `ptr` is valid, properly aligned, and uniquely owned.
+        unsafe {
+            ptr.as_ptr().write(NodeBox { birth, value });
+        }
+        ptr
+    }
+
+    #[inline]
+    fn leaf(birth: u64, node: LeafNode<K, V>) -> Self {
         const {
             assert!(mem::align_of::<NodeBox<LeafNode<K, V>>>() >= 2);
         }
-        let raw = NodeRef::new(node).into_raw_nonnull().cast::<u8>();
+        let raw = Self::alloc_box(birth, node).cast::<u8>();
         debug_assert_eq!(raw.as_ptr() as usize & TAG_INTERNAL, 0);
-        NodeArc {
+        NodePtr {
             tagged: raw,
             _marker: PhantomData,
         }
     }
 
     #[inline]
-    fn internal(node: InternalNode<K, V>) -> Self {
+    fn internal(birth: u64, node: InternalNode<K, V>) -> Self {
         const {
             assert!(mem::align_of::<NodeBox<InternalNode<K, V>>>() >= 2);
         }
-        let raw = NodeRef::new(node).into_raw_nonnull().as_ptr() as *mut u8;
+        let raw = Self::alloc_box(birth, node).as_ptr() as *mut u8;
         debug_assert_eq!(raw as usize & TAG_INTERNAL, 0);
         // SAFETY: `raw` is non-null and aligned to >= 2; setting bit 0 preserves provenance.
         let tagged = unsafe { NonNull::new_unchecked(raw.map_addr(|a| a | TAG_INTERNAL)) };
-        NodeArc {
+        NodePtr {
             tagged,
             _marker: PhantomData,
         }
     }
 
     #[inline]
-    fn is_internal(&self) -> bool {
+    fn is_internal(self) -> bool {
         (self.tagged.as_ptr() as usize & TAG_INTERNAL) != 0
     }
 
     #[cfg(test)]
     #[inline]
-    fn raw_addr(&self) -> usize {
+    fn raw_addr(self) -> usize {
         self.tagged.as_ptr() as usize & !TAG_INTERNAL
     }
 
     #[inline]
-    fn leaf_box_ptr(&self) -> NonNull<NodeBox<LeafNode<K, V>>> {
+    fn leaf_box_ptr(self) -> NonNull<NodeBox<LeafNode<K, V>>> {
         debug_assert!(!self.is_internal());
         self.tagged.cast::<NodeBox<LeafNode<K, V>>>()
     }
 
     #[inline]
-    fn internal_box_ptr(&self) -> NonNull<NodeBox<InternalNode<K, V>>> {
+    fn internal_box_ptr(self) -> NonNull<NodeBox<InternalNode<K, V>>> {
         debug_assert!(self.is_internal());
         let untagged = self.tagged.as_ptr().map_addr(|a| a & !TAG_INTERNAL);
         // SAFETY: untagging restores the original non-null `NodeBox<InternalNode<K, V>>` pointer.
@@ -478,132 +436,567 @@ impl<K, V> NodeArc<K, V> {
     }
 
     #[inline]
-    fn refs(&self) -> &AtomicUsize {
+    fn birth(self) -> u64 {
         // SAFETY: Both `NodeBox<LeafNode<..>>` and `NodeBox<InternalNode<..>>`
-        // are `#[repr(C)]` with `refs: AtomicUsize` at offset 0.
-        let ptr = self.tagged.as_ptr().map_addr(|a| a & !TAG_INTERNAL) as *const AtomicUsize;
-        unsafe { &*ptr }
+        // are `#[repr(C)]` with `birth: u64` at offset 0.
+        let ptr = self.tagged.as_ptr().map_addr(|a| a & !TAG_INTERNAL) as *const u64;
+        unsafe { *ptr }
     }
 
     #[inline]
-    fn is_unique(&self) -> bool {
-        self.refs().load(Ordering::Acquire) == 1
-    }
-
-    #[inline]
-    fn ptr_eq(a: &Self, b: &Self) -> bool {
+    fn ptr_eq(a: Self, b: Self) -> bool {
         a.tagged == b.tagged
     }
 
     #[inline]
-    fn borrow(&self) -> NodeBorrow<'_, K, V> {
+    unsafe fn borrow<'a>(self) -> NodeBorrow<'a, K, V> {
         if self.is_internal() {
-            // SAFETY: Tag bit indicates `NodeBox<InternalNode<K, V>>`.
             NodeBorrow::Internal(unsafe { &self.internal_box_ptr().as_ref().value })
         } else {
-            // SAFETY: Tag bit indicates `NodeBox<LeafNode<K, V>>`.
             NodeBorrow::Leaf(unsafe { &self.leaf_box_ptr().as_ref().value })
         }
     }
 
     #[inline]
-    fn make_mut(&mut self) -> NodeBorrowMut<'_, K, V>
-    where
-        K: Clone,
-        V: Clone,
-    {
-        if !self.is_unique() {
-            *self = match self.borrow() {
-                NodeBorrow::Leaf(l) => NodeArc::leaf(l.clone()),
-                NodeBorrow::Internal(i) => NodeArc::internal(i.clone()),
-            };
-        }
+    unsafe fn borrow_mut<'a>(self) -> NodeBorrowMut<'a, K, V> {
         if self.is_internal() {
-            // SAFETY: Unique owner and tagged as internal.
             NodeBorrowMut::Internal(unsafe { &mut (*self.internal_box_ptr().as_ptr()).value })
         } else {
-            // SAFETY: Unique owner and tagged as leaf.
             NodeBorrowMut::Leaf(unsafe { &mut (*self.leaf_box_ptr().as_ptr()).value })
         }
     }
 
+    /// Drops `value` in place and returns the raw box pointer for recycling
+    /// (without calling `alloc::dealloc`).
     #[inline]
-    fn key_len(&self) -> usize {
-        match self.borrow() {
+    unsafe fn drop_value_into_raw(self) -> (bool, NonNull<u8>) {
+        if self.is_internal() {
+            let ptr = self.internal_box_ptr();
+            unsafe { ptr::drop_in_place(&mut (*ptr.as_ptr()).value) };
+            (true, ptr.cast::<u8>())
+        } else {
+            let ptr = self.leaf_box_ptr();
+            unsafe { ptr::drop_in_place(&mut (*ptr.as_ptr()).value) };
+            (false, ptr.cast::<u8>())
+        }
+    }
+
+    #[inline]
+    unsafe fn dealloc_raw_leaf(raw: NonNull<u8>) {
+        let layout = Layout::new::<NodeBox<LeafNode<K, V>>>();
+        unsafe { alloc::dealloc(raw.as_ptr(), layout) };
+    }
+
+    #[inline]
+    unsafe fn dealloc_raw_internal(raw: NonNull<u8>) {
+        let layout = Layout::new::<NodeBox<InternalNode<K, V>>>();
+        unsafe { alloc::dealloc(raw.as_ptr(), layout) };
+    }
+
+    /// Drops this single node's keys/values and frees its heap box without
+    /// touching any child subtrees.
+    #[inline]
+    unsafe fn drop_shallow(self) {
+        if self.is_internal() {
+            let ptr = self.internal_box_ptr();
+            let layout = Layout::new::<NodeBox<InternalNode<K, V>>>();
+            unsafe {
+                ptr::drop_in_place(&mut (*ptr.as_ptr()).value);
+                alloc::dealloc(ptr.as_ptr() as *mut u8, layout);
+            }
+        } else {
+            let ptr = self.leaf_box_ptr();
+            let layout = Layout::new::<NodeBox<LeafNode<K, V>>>();
+            unsafe {
+                ptr::drop_in_place(&mut (*ptr.as_ptr()).value);
+                alloc::dealloc(ptr.as_ptr() as *mut u8, layout);
+            }
+        }
+    }
+
+    /// Recursively frees this entire subtree (only valid when every node in
+    /// the subtree is uniquely owned / un-retired).
+    unsafe fn drop_recursive(self) {
+        if self.is_internal() {
+            let ptr = self.internal_box_ptr();
+            let children = unsafe { (*ptr.as_ptr()).value.children.copy_all() };
+            for &child in children.deref() {
+                unsafe { child.drop_recursive() };
+            }
+            let layout = Layout::new::<NodeBox<InternalNode<K, V>>>();
+            unsafe {
+                ptr::drop_in_place(&mut (*ptr.as_ptr()).value);
+                alloc::dealloc(ptr.as_ptr() as *mut u8, layout);
+            }
+        } else {
+            unsafe { self.drop_shallow() };
+        }
+    }
+
+    /// Moves `LeafNode` out of a uniquely owned box and deallocates the box.
+    #[inline]
+    unsafe fn unwrap_leaf(self) -> LeafNode<K, V> {
+        let ptr = self.leaf_box_ptr();
+        let layout = Layout::new::<NodeBox<LeafNode<K, V>>>();
+        let val = unsafe { ptr::read(&(*ptr.as_ptr()).value) };
+        unsafe { alloc::dealloc(ptr.as_ptr() as *mut u8, layout) };
+        val
+    }
+
+    /// Moves `InternalNode` out of a uniquely owned box and deallocates the box.
+    #[inline]
+    unsafe fn unwrap_internal(self) -> InternalNode<K, V> {
+        let ptr = self.internal_box_ptr();
+        let layout = Layout::new::<NodeBox<InternalNode<K, V>>>();
+        let val = unsafe { ptr::read(&(*ptr.as_ptr()).value) };
+        unsafe { alloc::dealloc(ptr.as_ptr() as *mut u8, layout) };
+        val
+    }
+
+    unsafe fn deep_clone(self, birth: u64) -> Self
+    where
+        K: Clone,
+        V: Clone,
+    {
+        match unsafe { self.borrow() } {
+            NodeBorrow::Leaf(leaf) => NodePtr::leaf(birth, leaf.clone()),
+            NodeBorrow::Internal(internal) => {
+                let mut children = InlineVec::new();
+                for &child in internal.children.deref() {
+                    children.push(unsafe { child.deep_clone(birth) });
+                }
+                NodePtr::internal(
+                    birth,
+                    InternalNode {
+                        keys: internal.keys.clone(),
+                        children,
+                    },
+                )
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn key_len(self) -> usize {
+        match unsafe { self.borrow() } {
             NodeBorrow::Leaf(l) => l.keys.len(),
             NodeBorrow::Internal(i) => i.keys.len(),
         }
     }
+}
 
-    #[inline]
-    fn try_unwrap_leaf(self) -> Result<LeafNode<K, V>, Self> {
-        debug_assert!(!self.is_internal());
-        let ptr = self.leaf_box_ptr();
-        mem::forget(self);
-        // SAFETY: `self` owned one strong ref to this `NodeBox<LeafNode<K, V>>`.
-        let node_ref = unsafe { NodeRef::from_raw_nonnull(ptr) };
-        match NodeRef::try_unwrap(node_ref) {
-            Ok(leaf) => Ok(leaf),
-            Err(nr) => Ok_or_err_leaf(nr),
-        }
+// ---- Epoch-based snapshot & garbage reclamation -----------------------------
+
+struct RetiredBatch<K, V> {
+    retire_epoch: u64,
+    nodes: Vec<(u64, NodePtr<K, V>)>,
+}
+
+struct EpochInner<K, V> {
+    /// Handle ID currently owning write/retire rights (`0` if abandoned).
+    writer_id: u64,
+    /// Highest write epoch ever mutated.
+    last_write_epoch: u64,
+    /// Monotonic handle ID generator (initial writer is `1`).
+    next_handle_id: u64,
+    /// Live read-only snapshot handles: `(handle_id, snap_epoch)`.
+    pins: Vec<(u64, u64)>,
+    /// Retired nodes waiting for all pins in `[birth, retire_epoch)` to release.
+    retired: Vec<RetiredBatch<K, V>>,
+    /// If the writer drops while read-only snapshots exist, holds the writer's
+    /// final root so `TreeEpoch::drop` frees all un-retired nodes.
+    abandoned_root: Option<NodePtr<K, V>>,
+    /// Bounded recycled raw `NodeBox<LeafNode<K, V>>` memory (values already dropped).
+    free_leaves: Vec<NonNull<u8>>,
+    /// Bounded recycled raw `NodeBox<InternalNode<K, V>>` memory (values already dropped).
+    free_internals: Vec<NonNull<u8>>,
+}
+
+struct TreeEpoch<K, V> {
+    /// Highest snapshot epoch taken so far. A node with `birth > clone_epoch`
+    /// is guaranteed uniquely owned by the current writer.
+    clone_epoch: AtomicU64,
+    inner: Mutex<EpochInner<K, V>>,
+}
+
+// SAFETY: `NodePtr<K, V>` is `Send + Sync` when `K, V` are, and all mutations
+// to `EpochInner` are serialized by `inner: Mutex<...>`.
+unsafe impl<K: Send + Sync, V: Send + Sync> Send for TreeEpoch<K, V> {}
+unsafe impl<K: Send + Sync, V: Send + Sync> Sync for TreeEpoch<K, V> {}
+
+impl<K, V> TreeEpoch<K, V> {
+    fn new(initial_write_epoch: u64) -> Arc<Self> {
+        Arc::new(TreeEpoch {
+            clone_epoch: AtomicU64::new(0),
+            inner: Mutex::new(EpochInner {
+                writer_id: 1,
+                last_write_epoch: initial_write_epoch,
+                next_handle_id: 2,
+                pins: Vec::new(),
+                retired: Vec::new(),
+                abandoned_root: None,
+                free_leaves: Vec::new(),
+                free_internals: Vec::new(),
+            }),
+        })
     }
 
-    #[inline]
-    fn try_unwrap_internal(self) -> Result<InternalNode<K, V>, Self> {
-        debug_assert!(self.is_internal());
-        let ptr = self.internal_box_ptr();
-        mem::forget(self);
-        // SAFETY: `self` owned one strong ref to this `NodeBox<InternalNode<K, V>>`.
-        let node_ref = unsafe { NodeRef::from_raw_nonnull(ptr) };
-        match NodeRef::try_unwrap(node_ref) {
-            Ok(internal) => Ok(internal),
-            Err(nr) => {
-                let raw = nr.into_raw_nonnull().as_ptr() as *mut u8;
-                let tagged =
-                    unsafe { NonNull::new_unchecked(raw.map_addr(|a| a | TAG_INTERNAL)) };
-                Err(NodeArc {
-                    tagged,
-                    _marker: PhantomData,
-                })
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, EpochInner<K, V>> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Extracts all retired nodes whose `[birth, retire_epoch)` interval is
+    /// no longer pinned by any live snapshot. Must be freed outside the lock.
+    fn collect_reclaimable(inner: &mut EpochInner<K, V>, out: &mut Vec<NodePtr<K, V>>) {
+        if inner.retired.is_empty() {
+            return;
+        }
+        if inner.pins.is_empty() {
+            for batch in inner.retired.drain(..) {
+                out.extend(batch.nodes.into_iter().map(|(_, p)| p));
+            }
+            return;
+        }
+        let mut min_pin = u64::MAX;
+        let mut max_pin = 0u64;
+        for &(_, p) in &inner.pins {
+            if p < min_pin {
+                min_pin = p;
+            }
+            if p > max_pin {
+                max_pin = p;
             }
         }
+        let mut keep_idx = 0usize;
+        for i in 0..inner.retired.len() {
+            let r = inner.retired[i].retire_epoch;
+            if r <= min_pin {
+                // Fast path: every node in this batch was retired before the
+                // oldest live snapshot!
+                let batch = mem::replace(
+                    &mut inner.retired[i],
+                    RetiredBatch {
+                        retire_epoch: 0,
+                        nodes: Vec::new(),
+                    },
+                );
+                out.extend(batch.nodes.into_iter().map(|(_, p)| p));
+                continue;
+            }
+            if inner.pins.len() > 1 && r <= max_pin {
+                // Slow/slicer path: a long-lived snapshot (e.g. Slicer) is
+                // pinned at `min_pin`, while intermediate snapshots have
+                // already dropped. Free any node born strictly after every pin
+                // that is `< r`.
+                let pins = &inner.pins;
+                inner.retired[i].nodes.retain(|&(birth, ptr)| {
+                    let still_pinned = pins.iter().any(|&(_, p)| birth <= p && p < r);
+                    if !still_pinned {
+                        out.push(ptr);
+                    }
+                    still_pinned
+                });
+                if inner.retired[i].nodes.is_empty() {
+                    continue;
+                }
+            }
+            if keep_idx != i {
+                inner.retired.swap(keep_idx, i);
+            }
+            keep_idx += 1;
+        }
+        inner.retired.truncate(keep_idx);
     }
 }
 
-#[allow(non_snake_case)]
-#[inline]
-fn Ok_or_err_leaf<K, V>(nr: NodeRef<LeafNode<K, V>>) -> Result<LeafNode<K, V>, NodeArc<K, V>> {
-    Err(NodeArc {
-        tagged: nr.into_raw_nonnull().cast::<u8>(),
-        _marker: PhantomData,
-    })
+impl<K, V> TreeEpoch<K, V> {
+    /// Drops `K`/`V` payloads of `nodes` outside the epoch lock and recycles
+    /// raw boxes back into `self`'s bounded pool (deallocating any excess).
+    fn recycle_nodes(&self, nodes: Vec<NodePtr<K, V>>) {
+        if nodes.is_empty() {
+            return;
+        }
+        let mut leaves = Vec::new();
+        let mut internals = Vec::new();
+        for ptr in nodes {
+            let (is_internal, raw) = unsafe { ptr.drop_value_into_raw() };
+            if is_internal {
+                if internals.len() < POOL_CAP {
+                    internals.push(raw);
+                } else {
+                    unsafe { NodePtr::<K, V>::dealloc_raw_internal(raw) };
+                }
+            } else if leaves.len() < POOL_CAP {
+                leaves.push(raw);
+            } else {
+                unsafe { NodePtr::<K, V>::dealloc_raw_leaf(raw) };
+            }
+        }
+        let (excess_leaves, excess_internals) = {
+            let mut inner = self.lock_inner();
+            let leaf_room = POOL_CAP.saturating_sub(inner.free_leaves.len());
+            let keep_l = leaves.len().min(leaf_room);
+            inner.free_leaves.extend(leaves.drain(..keep_l));
+            let int_room = POOL_CAP.saturating_sub(inner.free_internals.len());
+            let keep_i = internals.len().min(int_room);
+            inner.free_internals.extend(internals.drain(..keep_i));
+            (leaves, internals)
+        };
+        for raw in excess_leaves {
+            unsafe { NodePtr::<K, V>::dealloc_raw_leaf(raw) };
+        }
+        for raw in excess_internals {
+            unsafe { NodePtr::<K, V>::dealloc_raw_internal(raw) };
+        }
+    }
 }
 
-impl<K, V> Clone for NodeArc<K, V> {
-    #[inline]
-    fn clone(&self) -> Self {
-        let old = self.refs().fetch_add(1, Ordering::Relaxed);
-        if old > isize::MAX as usize {
-            std::process::abort();
+impl<K, V> Drop for TreeEpoch<K, V> {
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if let Some(root) = inner.abandoned_root.take() {
+            // SAFETY: Last handle dropped; `abandoned_root` holds all
+            // un-retired nodes, strictly disjoint from `inner.retired`.
+            unsafe { root.drop_recursive() };
         }
-        NodeArc {
-            tagged: self.tagged,
+        for batch in inner.retired.drain(..) {
+            for (_, ptr) in batch.nodes {
+                // SAFETY: Last handle dropped; each retired node is freed once.
+                unsafe { ptr.drop_shallow() };
+            }
+        }
+        for raw in inner.free_leaves.drain(..) {
+            unsafe { NodePtr::<K, V>::dealloc_raw_leaf(raw) };
+        }
+        for raw in inner.free_internals.drain(..) {
+            unsafe { NodePtr::<K, V>::dealloc_raw_internal(raw) };
+        }
+    }
+}
+
+/// Mutable context threaded through recursive write operations.
+struct WriteCtx<'a, K, V> {
+    write_epoch: u64,
+    retired: &'a mut Vec<(u64, NodePtr<K, V>)>,
+    free_leaves: &'a mut Vec<NonNull<u8>>,
+    free_internals: &'a mut Vec<NonNull<u8>>,
+}
+
+impl<K, V> WriteCtx<'_, K, V> {
+    #[inline]
+    fn is_unique(&self, node: NodePtr<K, V>) -> bool {
+        node.birth() == self.write_epoch
+    }
+
+    /// Allocates a raw `NodeBox<LeafNode<K, V>>` from the writer-local recycled
+    /// pool or the global allocator, leaving its `value` uninitialized.
+    #[inline]
+    fn alloc_leaf_box(&mut self) -> NonNull<NodeBox<LeafNode<K, V>>> {
+        if let Some(raw) = self.free_leaves.pop() {
+            raw.cast::<NodeBox<LeafNode<K, V>>>()
+        } else {
+            let layout = Layout::new::<NodeBox<LeafNode<K, V>>>();
+            let mem = unsafe { alloc::alloc(layout) };
+            let Some(nn) = NonNull::new(mem) else {
+                alloc::handle_alloc_error(layout);
+            };
+            nn.cast::<NodeBox<LeafNode<K, V>>>()
+        }
+    }
+
+    /// Allocates a raw `NodeBox<InternalNode<K, V>>` from the writer-local
+    /// recycled pool or the global allocator, leaving its `value` uninitialized.
+    #[inline]
+    fn alloc_internal_box(&mut self) -> NonNull<NodeBox<InternalNode<K, V>>> {
+        if let Some(raw) = self.free_internals.pop() {
+            raw.cast::<NodeBox<InternalNode<K, V>>>()
+        } else {
+            let layout = Layout::new::<NodeBox<InternalNode<K, V>>>();
+            let mem = unsafe { alloc::alloc(layout) };
+            let Some(nn) = NonNull::new(mem) else {
+                alloc::handle_alloc_error(layout);
+            };
+            nn.cast::<NodeBox<InternalNode<K, V>>>()
+        }
+    }
+
+    #[inline]
+    fn alloc_leaf(&mut self, node: LeafNode<K, V>) -> NodePtr<K, V> {
+        let ptr = self.alloc_leaf_box();
+        unsafe {
+            ptr.as_ptr().write(NodeBox {
+                birth: self.write_epoch,
+                value: node,
+            });
+        }
+        NodePtr {
+            tagged: ptr.cast::<u8>(),
             _marker: PhantomData,
         }
     }
-}
 
-impl<K, V> Drop for NodeArc<K, V> {
     #[inline]
-    fn drop(&mut self) {
-        if self.is_internal() {
-            let ptr = self.internal_box_ptr();
-            // SAFETY: `self` owns one strong ref to `NodeBox<InternalNode<K, V>>`.
-            drop(unsafe { NodeRef::from_raw_nonnull(ptr) });
+    fn alloc_internal(&mut self, node: InternalNode<K, V>) -> NodePtr<K, V> {
+        let ptr = self.alloc_internal_box();
+        unsafe {
+            ptr.as_ptr().write(NodeBox {
+                birth: self.write_epoch,
+                value: node,
+            });
+            let raw = ptr.as_ptr() as *mut u8;
+            NodePtr {
+                tagged: NonNull::new_unchecked(raw.map_addr(|a| a | TAG_INTERNAL)),
+                _marker: PhantomData,
+            }
+        }
+    }
+
+    /// Clones `leaf` directly into a recycled/allocated `NodeBox` while
+    /// replacing `vals[replace_idx]` with `val`, copying only initialized
+    /// elements and avoiding stack-to-heap double copies.
+    #[inline]
+    fn clone_leaf_replaced(
+        &mut self,
+        leaf: &LeafNode<K, V>,
+        replace_idx: usize,
+        val: V,
+    ) -> NodePtr<K, V>
+    where
+        K: Clone,
+        V: Clone,
+    {
+        if !mem::needs_drop::<K>() && !mem::needs_drop::<V>() {
+            let dst = self.alloc_leaf_box();
+            let klen = leaf.keys.len();
+            let vlen = leaf.vals.len();
+            unsafe {
+                let b = dst.as_ptr();
+                ptr::addr_of_mut!((*b).birth).write(self.write_epoch);
+                let dst_k = ptr::addr_of_mut!((*b).value.keys);
+                let dst_v = ptr::addr_of_mut!((*b).value.vals);
+                ptr::addr_of_mut!((*dst_k).len).write(leaf.keys.len);
+                let k_out = ptr::addr_of_mut!((*dst_k).data) as *mut K;
+                for (i, item) in leaf.keys.deref().iter().enumerate() {
+                    k_out.add(i).write(item.clone());
+                }
+                debug_assert_eq!(klen, vlen);
+                ptr::addr_of_mut!((*dst_v).len).write(leaf.vals.len);
+                let v_out = ptr::addr_of_mut!((*dst_v).data) as *mut V;
+                for (i, item) in leaf.vals.deref().iter().enumerate() {
+                    v_out.add(i).write(item.clone());
+                }
+                v_out.add(replace_idx).write(val);
+            }
+            return NodePtr {
+                tagged: dst.cast::<u8>(),
+                _marker: PhantomData,
+            };
+        }
+        self.alloc_leaf(LeafNode {
+            keys: leaf.keys.clone(),
+            vals: leaf.vals.clone_with_replaced(replace_idx, val),
+        })
+    }
+
+    /// Clones `internal` directly into a recycled/allocated `NodeBox` while
+    /// replacing `children[replace_idx]` with `new_child`, copying only
+    /// initialized elements and zero sibling dereferences.
+    #[inline]
+    fn clone_internal_replaced(
+        &mut self,
+        internal: &InternalNode<K, V>,
+        replace_idx: usize,
+        new_child: NodePtr<K, V>,
+    ) -> NodePtr<K, V>
+    where
+        K: Clone,
+    {
+        if !mem::needs_drop::<K>() {
+            let dst = self.alloc_internal_box();
+            let clen = internal.children.len();
+            unsafe {
+                let b = dst.as_ptr();
+                ptr::addr_of_mut!((*b).birth).write(self.write_epoch);
+                let dst_k = ptr::addr_of_mut!((*b).value.keys);
+                let dst_c = ptr::addr_of_mut!((*b).value.children);
+                ptr::addr_of_mut!((*dst_k).len).write(internal.keys.len);
+                let k_out = ptr::addr_of_mut!((*dst_k).data) as *mut K;
+                for (i, item) in internal.keys.deref().iter().enumerate() {
+                    k_out.add(i).write(item.clone());
+                }
+                ptr::addr_of_mut!((*dst_c).len).write(internal.children.len);
+                let c_out = ptr::addr_of_mut!((*dst_c).data) as *mut NodePtr<K, V>;
+                ptr::copy_nonoverlapping(internal.children.deref().as_ptr(), c_out, clen);
+                c_out.add(replace_idx).write(new_child);
+                let raw = dst.as_ptr() as *mut u8;
+                return NodePtr {
+                    tagged: NonNull::new_unchecked(raw.map_addr(|a| a | TAG_INTERNAL)),
+                    _marker: PhantomData,
+                };
+            }
+        }
+        self.alloc_internal(InternalNode {
+            keys: internal.keys.clone(),
+            children: internal.children.copy_with_replaced(replace_idx, new_child),
+        })
+    }
+
+    #[inline]
+    fn retire(&mut self, node: NodePtr<K, V>) {
+        debug_assert_ne!(node.birth(), self.write_epoch);
+        self.retired.push((node.birth(), node));
+    }
+
+    /// Returns a mutable borrow of `slot`, path-copying it (and retiring the
+    /// old shared node) if its `birth != self.write_epoch`.
+    #[inline]
+    fn make_mut<'a>(&mut self, slot: &'a mut NodePtr<K, V>) -> NodeBorrowMut<'a, K, V>
+    where
+        K: Clone,
+        V: Clone,
+    {
+        if !self.is_unique(*slot) {
+            let old = *slot;
+            let copied = match unsafe { old.borrow() } {
+                NodeBorrow::Leaf(l) => self.alloc_leaf(l.clone()),
+                NodeBorrow::Internal(i) => self.alloc_internal(i.clone()),
+            };
+            self.retire(old);
+            *slot = copied;
+        }
+        unsafe { slot.borrow_mut() }
+    }
+
+    fn into_leaf(&mut self, node: NodePtr<K, V>) -> LeafNode<K, V>
+    where
+        K: Clone,
+        V: Clone,
+    {
+        if self.is_unique(node) {
+            unsafe { node.unwrap_leaf() }
         } else {
-            let ptr = self.leaf_box_ptr();
-            // SAFETY: `self` owns one strong ref to `NodeBox<LeafNode<K, V>>`.
-            drop(unsafe { NodeRef::from_raw_nonnull(ptr) });
+            let cloned = match unsafe { node.borrow() } {
+                NodeBorrow::Leaf(l) => l.clone(),
+                NodeBorrow::Internal(_) => unreachable!("expected leaf node"),
+            };
+            self.retire(node);
+            cloned
+        }
+    }
+
+    fn into_internal(&mut self, node: NodePtr<K, V>) -> InternalNode<K, V>
+    where
+        K: Clone,
+    {
+        if self.is_unique(node) {
+            unsafe { node.unwrap_internal() }
+        } else {
+            let cloned = match unsafe { node.borrow() } {
+                NodeBorrow::Internal(i) => i.clone(),
+                NodeBorrow::Leaf(_) => unreachable!("expected internal node"),
+            };
+            self.retire(node);
+            cloned
         }
     }
 }
@@ -611,7 +1004,7 @@ impl<K, V> Drop for NodeArc<K, V> {
 enum InsertOutcome<K, V> {
     Replaced(Option<V>),
     Inserted,
-    Split(K, NodeArc<K, V>),
+    Split(K, NodePtr<K, V>),
 }
 
 #[inline]
@@ -619,105 +1012,88 @@ fn child_index<K: Ord>(keys: &[K], target: &K) -> usize {
     keys.partition_point(|k| k <= target)
 }
 
-impl<K, V> NodeArc<K, V> {
+/// Split point for an overflowing node: balances 50/50 for interior inserts,
+/// and biases right (~70-75% full on the left) on sequential appends so
+/// sequentially-filled tables stay compact and shallow.
+#[inline]
+fn split_point(len: usize, insert_idx: usize, min_right: usize) -> usize {
+    if insert_idx + 1 >= len {
+        len - min_right
+    } else {
+        len / 2
+    }
+}
+
+impl<K, V> NodePtr<K, V> {
     #[inline]
-    fn get(&self, key: &K) -> Option<&V>
+    unsafe fn get<'a>(mut self, key: &K) -> Option<&'a V>
     where
-        K: Ord,
+        K: Ord + 'a,
+        V: 'a,
     {
-        let mut node = self;
         loop {
-            match node.borrow() {
+            match unsafe { self.borrow() } {
                 NodeBorrow::Leaf(leaf) => {
                     let i = leaf.keys.binary_search(key).ok()?;
                     return Some(&leaf.vals[i]);
                 }
                 NodeBorrow::Internal(internal) => {
                     let idx = child_index(&internal.keys, key);
-                    node = &internal.children[idx];
+                    self = internal.children[idx];
                 }
             }
         }
     }
 
-    fn last_key_value(&self) -> Option<(&K, &V)> {
-        let mut node = self;
+    unsafe fn last_key_value<'a>(mut self) -> Option<(&'a K, &'a V)>
+    where
+        K: 'a,
+        V: 'a,
+    {
         loop {
-            match node.borrow() {
+            match unsafe { self.borrow() } {
                 NodeBorrow::Leaf(leaf) => {
                     let k = leaf.keys.last()?;
                     let v = leaf.vals.last()?;
                     return Some((k, v));
                 }
                 NodeBorrow::Internal(internal) => {
-                    node = internal.children.last()?;
+                    self = *internal.children.last()?;
                 }
             }
         }
     }
 
-    fn first_key(&self) -> Option<&K> {
-        let mut node = self;
+    unsafe fn first_key<'a>(mut self) -> Option<&'a K>
+    where
+        K: 'a,
+        V: 'a,
+    {
         loop {
-            match node.borrow() {
+            match unsafe { self.borrow() } {
                 NodeBorrow::Leaf(leaf) => return leaf.keys.first(),
-                NodeBorrow::Internal(internal) => node = internal.children.first()?,
+                NodeBorrow::Internal(internal) => self = *internal.children.first()?,
             }
         }
     }
 
-    fn height(&self) -> usize {
-        let mut node = self;
+    unsafe fn height(mut self) -> usize {
         let mut h = 0;
         loop {
-            match node.borrow() {
+            match unsafe { self.borrow() } {
                 NodeBorrow::Leaf(_) => return h,
                 NodeBorrow::Internal(internal) => {
                     h += 1;
-                    node = &internal.children[0];
+                    self = internal.children[0];
                 }
             }
-        }
-    }
-
-    fn into_leaf(mut self) -> LeafNode<K, V>
-    where
-        K: Clone,
-        V: Clone,
-    {
-        match self.make_mut() {
-            NodeBorrowMut::Leaf(leaf) => mem::replace(
-                leaf,
-                LeafNode {
-                    keys: InlineVec::new(),
-                    vals: InlineVec::new(),
-                },
-            ),
-            NodeBorrowMut::Internal(_) => unreachable!("expected leaf node"),
-        }
-    }
-
-    fn into_internal(mut self) -> InternalNode<K, V>
-    where
-        K: Clone,
-        V: Clone,
-    {
-        match self.make_mut() {
-            NodeBorrowMut::Internal(internal) => mem::replace(
-                internal,
-                InternalNode {
-                    keys: InlineVec::new(),
-                    children: InlineVec::new(),
-                },
-            ),
-            NodeBorrowMut::Leaf(_) => unreachable!("expected internal node"),
         }
     }
 
     /// Joins two same-height subtrees where every key in `left` is strictly
-    /// less than `sep <= min(right)`. Returns `(left, Some((up_sep, right)))`
-    /// if the result splits into two valid nodes, or `(merged, None)`.
+    /// less than `sep <= min(right)`.
     fn join_same_height(
+        ctx: &mut WriteCtx<'_, K, V>,
         left: Self,
         sep: K,
         right: Self,
@@ -728,13 +1104,13 @@ impl<K, V> NodeArc<K, V> {
     {
         if !left.is_internal() {
             debug_assert!(!right.is_internal());
-            let mut l = left.into_leaf();
-            let mut r = right.into_leaf();
+            let mut l = ctx.into_leaf(left);
+            let mut r = ctx.into_leaf(right);
             let total = l.keys.len() + r.keys.len();
-            if total <= MAX_KEYS {
+            if total <= LEAF_MAX_KEYS {
                 l.keys.extend_owned(r.keys);
                 l.vals.extend_owned(r.vals);
-                return (NodeArc::leaf(l), None);
+                return (NodePtr::leaf(ctx.write_epoch, l), None);
             }
             let target_l = total / 2;
             if l.keys.len() > target_l {
@@ -754,22 +1130,28 @@ impl<K, V> NodeArc<K, V> {
                 r.vals = rest_v;
             }
             let new_sep = r.keys[0].clone();
-            return (NodeArc::leaf(l), Some((new_sep, NodeArc::leaf(r))));
+            return (
+                NodePtr::leaf(ctx.write_epoch, l),
+                Some((new_sep, NodePtr::leaf(ctx.write_epoch, r))),
+            );
         }
 
         debug_assert!(right.is_internal());
-        let mut l = left.into_internal();
-        let mut r = right.into_internal();
+        let mut l = ctx.into_internal(left);
+        let mut r = ctx.into_internal(right);
         let total = l.children.len() + r.children.len();
-        if total <= MAX_CHILDREN {
+        if total <= INTERNAL_MAX_CHILDREN {
             l.keys.push(sep);
             l.keys.extend_owned(r.keys);
             l.children.extend_owned(r.children);
-            return (NodeArc::internal(l), None);
+            return (NodePtr::internal(ctx.write_epoch, l), None);
         }
         let target_l = total / 2;
         if l.children.len() == target_l {
-            return (NodeArc::internal(l), Some((sep, NodeArc::internal(r))));
+            return (
+                NodePtr::internal(ctx.write_epoch, l),
+                Some((sep, NodePtr::internal(ctx.write_epoch, r))),
+            );
         }
         if l.children.len() > target_l {
             let mut new_r_children = l.children.split_off(target_l);
@@ -780,7 +1162,10 @@ impl<K, V> NodeArc<K, V> {
             new_r_children.extend_owned(r.children);
             r.keys = tail_k;
             r.children = new_r_children;
-            return (NodeArc::internal(l), Some((new_sep, NodeArc::internal(r))));
+            return (
+                NodePtr::internal(ctx.write_epoch, l),
+                Some((new_sep, NodePtr::internal(ctx.write_epoch, r))),
+            );
         }
         let move_c = target_l - l.children.len();
         let rest_children = r.children.split_off(move_c);
@@ -791,31 +1176,40 @@ impl<K, V> NodeArc<K, V> {
         l.keys.extend_owned(r.keys);
         r.keys = rest_keys;
         r.children = rest_children;
-        (NodeArc::internal(l), Some((new_sep, NodeArc::internal(r))))
+        (
+            NodePtr::internal(ctx.write_epoch, l),
+            Some((new_sep, NodePtr::internal(ctx.write_epoch, r))),
+        )
     }
 
-    fn split_overflow_internal(mut internal: InternalNode<K, V>) -> (Self, Option<(K, Self)>) {
-        if internal.children.len() <= MAX_CHILDREN {
-            return (NodeArc::internal(internal), None);
+    fn split_overflow_internal(
+        birth: u64,
+        mut internal: InternalNode<K, V>,
+    ) -> (Self, Option<(K, Self)>) {
+        if internal.children.len() <= INTERNAL_MAX_CHILDREN {
+            return (NodePtr::internal(birth, internal), None);
         }
         let mid = internal.children.len() / 2;
         let right_children = internal.children.split_off(mid);
         let mut right_keys = internal.keys.split_off(mid - 1);
         let up_sep = right_keys.remove(0);
         (
-            NodeArc::internal(internal),
+            NodePtr::internal(birth, internal),
             Some((
                 up_sep,
-                NodeArc::internal(InternalNode {
-                    keys: right_keys,
-                    children: right_children,
-                }),
+                NodePtr::internal(
+                    birth,
+                    InternalNode {
+                        keys: right_keys,
+                        children: right_children,
+                    },
+                ),
             )),
         )
     }
 
-    /// Joins `right` onto `node`'s right spine at `depth_down` levels below `node`.
     fn join_right(
+        ctx: &mut WriteCtx<'_, K, V>,
         node: Self,
         depth_down: usize,
         sep: K,
@@ -826,21 +1220,21 @@ impl<K, V> NodeArc<K, V> {
         V: Clone,
     {
         if depth_down == 0 {
-            return Self::join_same_height(node, sep, right);
+            return Self::join_same_height(ctx, node, sep, right);
         }
-        let mut internal = node.into_internal();
+        let mut internal = ctx.into_internal(node);
         let last = internal.children.pop().expect("internal has children");
-        let (new_last, split) = Self::join_right(last, depth_down - 1, sep, right);
+        let (new_last, split) = Self::join_right(ctx, last, depth_down - 1, sep, right);
         internal.children.push(new_last);
         if let Some((s, extra)) = split {
             internal.keys.push(s);
             internal.children.push(extra);
         }
-        Self::split_overflow_internal(internal)
+        Self::split_overflow_internal(ctx.write_epoch, internal)
     }
 
-    /// Joins `left` onto `node`'s left spine at `depth_down` levels below `node`.
     fn join_left(
+        ctx: &mut WriteCtx<'_, K, V>,
         left: Self,
         sep: K,
         node: Self,
@@ -851,11 +1245,11 @@ impl<K, V> NodeArc<K, V> {
         V: Clone,
     {
         if depth_down == 0 {
-            return Self::join_same_height(left, sep, node);
+            return Self::join_same_height(ctx, left, sep, node);
         }
-        let mut internal = node.into_internal();
+        let mut internal = ctx.into_internal(node);
         let first = internal.children.remove(0);
-        let (new_first, split) = Self::join_left(left, sep, first, depth_down - 1);
+        let (new_first, split) = Self::join_left(ctx, left, sep, first, depth_down - 1);
         if let Some((s, extra)) = split {
             internal.children.insert(0, extra);
             internal.children.insert(0, new_first);
@@ -863,29 +1257,35 @@ impl<K, V> NodeArc<K, V> {
         } else {
             internal.children.insert(0, new_first);
         }
-        Self::split_overflow_internal(internal)
+        Self::split_overflow_internal(ctx.write_epoch, internal)
     }
 
     #[cfg(test)]
-    fn get_mut(&mut self, key: &K) -> Option<&mut V>
+    fn get_mut<'a>(
+        ctx: &mut WriteCtx<'_, K, V>,
+        slot: &'a mut Self,
+        key: &K,
+    ) -> Option<&'a mut V>
     where
         K: Ord + Clone,
         V: Clone,
     {
-        match self.make_mut() {
+        match ctx.make_mut(slot) {
             NodeBorrowMut::Leaf(leaf) => {
                 let i = leaf.keys.binary_search(key).ok()?;
                 Some(&mut leaf.vals[i])
             }
             NodeBorrowMut::Internal(internal) => {
                 let idx = child_index(&internal.keys, key);
-                internal.children[idx].get_mut(key)
+                Self::get_mut(ctx, &mut internal.children[idx], key)
             }
         }
     }
 
-    fn insert_arc<const RETURN_OLD: bool>(
-        node: &mut Self,
+    #[inline]
+    fn insert_node<const RETURN_OLD: bool>(
+        ctx: &mut WriteCtx<'_, K, V>,
+        slot: &mut Self,
         key: K,
         val: V,
     ) -> InsertOutcome<K, V>
@@ -893,23 +1293,28 @@ impl<K, V> NodeArc<K, V> {
         K: Ord + Clone,
         V: Clone,
     {
-        if node.is_unique() {
-            return match node.make_mut() {
-                NodeBorrowMut::Leaf(leaf) => insert_leaf_unique::<K, V, RETURN_OLD>(leaf, key, val),
+        if ctx.is_unique(*slot) {
+            return match unsafe { slot.borrow_mut() } {
+                NodeBorrowMut::Leaf(leaf) => {
+                    insert_leaf_unique::<K, V, RETURN_OLD>(ctx.write_epoch, leaf, key, val)
+                }
                 NodeBorrowMut::Internal(internal) => {
-                    insert_internal_unique::<K, V, RETURN_OLD>(internal, key, val)
+                    insert_internal_unique::<K, V, RETURN_OLD>(ctx, internal, key, val)
                 }
             };
         }
-        let (outcome, new_node) = Self::insert_shared::<RETURN_OLD>(node, key, val);
-        *node = new_node;
+        let old = *slot;
+        let (outcome, new_node) = Self::insert_shared::<RETURN_OLD>(ctx, old, key, val);
+        ctx.retire(old);
+        *slot = new_node;
         outcome
     }
 
-    /// Inserts into a shared (`refs > 1`) node without cloning the descended
-    /// child `NodeArc` or (when `RETURN_OLD == false`) the overwritten leaf value.
+    /// Inserts into a shared (`birth != write_epoch`) node using plain `memcpy`
+    /// for child pointers (zero sibling dereferences or atomics).
     fn insert_shared<const RETURN_OLD: bool>(
-        node: &Self,
+        ctx: &mut WriteCtx<'_, K, V>,
+        node: Self,
         key: K,
         val: V,
     ) -> (InsertOutcome<K, V>, Self)
@@ -917,7 +1322,7 @@ impl<K, V> NodeArc<K, V> {
         K: Ord + Clone,
         V: Clone,
     {
-        match node.borrow() {
+        match unsafe { node.borrow() } {
             NodeBorrow::Leaf(leaf) => match leaf.keys.binary_search(&key) {
                 Ok(i) => {
                     let old = if RETURN_OLD {
@@ -925,10 +1330,7 @@ impl<K, V> NodeArc<K, V> {
                     } else {
                         None
                     };
-                    let new_leaf = NodeArc::leaf(LeafNode {
-                        keys: leaf.keys.clone(),
-                        vals: leaf.vals.clone_with_replaced(i, val),
-                    });
+                    let new_leaf = ctx.clone_leaf_replaced(leaf, i, val);
                     (InsertOutcome::Replaced(old), new_leaf)
                 }
                 Err(i) => {
@@ -936,24 +1338,24 @@ impl<K, V> NodeArc<K, V> {
                     let mut new_vals = leaf.vals.clone();
                     new_keys.insert(i, key);
                     new_vals.insert(i, val);
-                    if new_keys.len() <= MAX_KEYS {
+                    if new_keys.len() <= LEAF_MAX_KEYS {
                         return (
                             InsertOutcome::Inserted,
-                            NodeArc::leaf(LeafNode {
+                            ctx.alloc_leaf(LeafNode {
                                 keys: new_keys,
                                 vals: new_vals,
                             }),
                         );
                     }
-                    let mid = new_keys.len() / 2;
+                    let mid = split_point(new_keys.len(), i, LEAF_MIN_KEYS);
                     let right_keys = new_keys.split_off(mid);
                     let right_vals = new_vals.split_off(mid);
                     let sep = right_keys[0].clone();
-                    let left = NodeArc::leaf(LeafNode {
+                    let left = ctx.alloc_leaf(LeafNode {
                         keys: new_keys,
                         vals: new_vals,
                     });
-                    let right = NodeArc::leaf(LeafNode {
+                    let right = ctx.alloc_leaf(LeafNode {
                         keys: right_keys,
                         vals: right_vals,
                     });
@@ -962,46 +1364,52 @@ impl<K, V> NodeArc<K, V> {
             },
             NodeBorrow::Internal(internal) => {
                 let idx = child_index(&internal.keys, &key);
-                let (outcome, new_child) =
-                    Self::insert_shared::<RETURN_OLD>(&internal.children[idx], key, val);
-                let mut new_keys = internal.keys.clone();
-                let mut new_children = internal.children.clone_with_replaced(idx, new_child);
+                let child = internal.children[idx];
+                let (outcome, new_child) = if ctx.is_unique(child) {
+                    let mut c = child;
+                    let o = Self::insert_node::<RETURN_OLD>(ctx, &mut c, key, val);
+                    (o, c)
+                } else {
+                    let (o, nc) = Self::insert_shared::<RETURN_OLD>(ctx, child, key, val);
+                    ctx.retire(child);
+                    (o, nc)
+                };
                 match outcome {
                     InsertOutcome::Replaced(old) => (
                         InsertOutcome::Replaced(old),
-                        NodeArc::internal(InternalNode {
-                            keys: new_keys,
-                            children: new_children,
-                        }),
+                        ctx.clone_internal_replaced(internal, idx, new_child),
                     ),
                     InsertOutcome::Inserted => (
                         InsertOutcome::Inserted,
-                        NodeArc::internal(InternalNode {
-                            keys: new_keys,
-                            children: new_children,
-                        }),
+                        ctx.clone_internal_replaced(internal, idx, new_child),
                     ),
                     InsertOutcome::Split(sep, right) => {
+                        let mut new_keys = internal.keys.clone();
+                        let mut new_children = internal.children.copy_with_replaced(idx, new_child);
                         new_keys.insert(idx, sep);
                         new_children.insert(idx + 1, right);
-                        if new_keys.len() <= MAX_KEYS {
+                        if new_keys.len() <= INTERNAL_MAX_KEYS {
                             return (
                                 InsertOutcome::Inserted,
-                                NodeArc::internal(InternalNode {
+                                ctx.alloc_internal(InternalNode {
                                     keys: new_keys,
                                     children: new_children,
                                 }),
                             );
                         }
-                        let mid = new_keys.len() / 2;
-                        let right_keys = new_keys.split_off(mid + 1);
-                        let promoted = new_keys.pop().expect("internal split has median key");
-                        let right_children = new_children.split_off(mid + 1);
-                        let left = NodeArc::internal(InternalNode {
+                        let mid = split_point(
+                            new_children.len(),
+                            idx + 1,
+                            INTERNAL_MIN_CHILDREN,
+                        );
+                        let right_children = new_children.split_off(mid);
+                        let mut right_keys = new_keys.split_off(mid - 1);
+                        let promoted = right_keys.remove(0);
+                        let left = ctx.alloc_internal(InternalNode {
                             keys: new_keys,
                             children: new_children,
                         });
-                        let right = NodeArc::internal(InternalNode {
+                        let right = ctx.alloc_internal(InternalNode {
                             keys: right_keys,
                             children: right_children,
                         });
@@ -1014,13 +1422,17 @@ impl<K, V> NodeArc<K, V> {
 
     /// Single-pass removal that never clones on misses and never clones the
     /// removed key/value when `RETURN_OLD == false`.
-    fn remove_arc<const RETURN_OLD: bool>(node: &mut Self, key: &K) -> Option<Option<V>>
+    fn remove_node<const RETURN_OLD: bool>(
+        ctx: &mut WriteCtx<'_, K, V>,
+        slot: &mut Self,
+        key: &K,
+    ) -> Option<Option<V>>
     where
         K: Ord + Clone,
         V: Clone,
     {
-        if node.is_unique() {
-            return match node.make_mut() {
+        if ctx.is_unique(*slot) {
+            return match unsafe { slot.borrow_mut() } {
                 NodeBorrowMut::Leaf(leaf) => {
                     let i = leaf.keys.binary_search(key).ok()?;
                     leaf.keys.remove(i);
@@ -1029,28 +1441,38 @@ impl<K, V> NodeArc<K, V> {
                 }
                 NodeBorrowMut::Internal(internal) => {
                     let idx = child_index(&internal.keys, key);
-                    let removed = Self::remove_arc::<RETURN_OLD>(&mut internal.children[idx], key)?;
-                    if internal.children[idx].key_len() < MIN_KEYS {
-                        rebalance_child(&mut internal.keys, &mut internal.children, idx);
+                    let removed =
+                        Self::remove_node::<RETURN_OLD>(ctx, &mut internal.children[idx], key)?;
+                    let child = internal.children[idx];
+                    let min_k = if child.is_internal() {
+                        INTERNAL_MIN_KEYS
+                    } else {
+                        LEAF_MIN_KEYS
+                    };
+                    if unsafe { child.key_len() } < min_k {
+                        rebalance_child(ctx, &mut internal.keys, &mut internal.children, idx);
                     }
                     Some(removed)
                 }
             };
         }
-        let (removed, new_node) = Self::remove_shared::<RETURN_OLD>(node, key)?;
-        *node = new_node;
+        let old = *slot;
+        let (removed, new_node) = Self::remove_shared::<RETURN_OLD>(ctx, old, key)?;
+        ctx.retire(old);
+        *slot = new_node;
         Some(removed)
     }
 
     fn remove_shared<const RETURN_OLD: bool>(
-        node: &Self,
+        ctx: &mut WriteCtx<'_, K, V>,
+        node: Self,
         key: &K,
     ) -> Option<(Option<V>, Self)>
     where
         K: Ord + Clone,
         V: Clone,
     {
-        match node.borrow() {
+        match unsafe { node.borrow() } {
             NodeBorrow::Leaf(leaf) => {
                 let i = leaf.keys.binary_search(key).ok()?;
                 let old = if RETURN_OLD {
@@ -1058,27 +1480,46 @@ impl<K, V> NodeArc<K, V> {
                 } else {
                     None
                 };
-                let new_leaf = NodeArc::leaf(LeafNode {
-                    keys: leaf.keys.clone_without(i),
-                    vals: leaf.vals.clone_without(i),
-                });
+                let new_leaf = NodePtr::leaf(
+                    ctx.write_epoch,
+                    LeafNode {
+                        keys: leaf.keys.clone_without(i),
+                        vals: leaf.vals.clone_without(i),
+                    },
+                );
                 Some((old, new_leaf))
             }
             NodeBorrow::Internal(internal) => {
                 let idx = child_index(&internal.keys, key);
-                let (removed, new_child) =
-                    Self::remove_shared::<RETURN_OLD>(&internal.children[idx], key)?;
+                let child = internal.children[idx];
+                let (removed, new_child) = if ctx.is_unique(child) {
+                    let mut c = child;
+                    let r = Self::remove_node::<RETURN_OLD>(ctx, &mut c, key)?;
+                    (r, c)
+                } else {
+                    let (r, nc) = Self::remove_shared::<RETURN_OLD>(ctx, child, key)?;
+                    ctx.retire(child);
+                    (r, nc)
+                };
                 let mut new_keys = internal.keys.clone();
-                let mut new_children = internal.children.clone_with_replaced(idx, new_child);
-                if new_children[idx].key_len() < MIN_KEYS {
-                    rebalance_child(&mut new_keys, &mut new_children, idx);
+                let mut new_children = internal.children.copy_with_replaced(idx, new_child);
+                let min_k = if new_children[idx].is_internal() {
+                    INTERNAL_MIN_KEYS
+                } else {
+                    LEAF_MIN_KEYS
+                };
+                if unsafe { new_children[idx].key_len() } < min_k {
+                    rebalance_child(ctx, &mut new_keys, &mut new_children, idx);
                 }
                 Some((
                     removed,
-                    NodeArc::internal(InternalNode {
-                        keys: new_keys,
-                        children: new_children,
-                    }),
+                    NodePtr::internal(
+                        ctx.write_epoch,
+                        InternalNode {
+                            keys: new_keys,
+                            children: new_children,
+                        },
+                    ),
                 ))
             }
         }
@@ -1086,6 +1527,7 @@ impl<K, V> NodeArc<K, V> {
 }
 
 fn insert_leaf_unique<K: Ord + Clone, V, const RETURN_OLD: bool>(
+    birth: u64,
     leaf: &mut LeafNode<K, V>,
     key: K,
     val: V,
@@ -1098,70 +1540,90 @@ fn insert_leaf_unique<K: Ord + Clone, V, const RETURN_OLD: bool>(
         Err(i) => {
             leaf.keys.insert(i, key);
             leaf.vals.insert(i, val);
-            if leaf.keys.len() <= MAX_KEYS {
+            if leaf.keys.len() <= LEAF_MAX_KEYS {
                 return InsertOutcome::Inserted;
             }
-            let mid = leaf.keys.len() / 2;
+            let mid = split_point(leaf.keys.len(), i, LEAF_MIN_KEYS);
             let right_keys = leaf.keys.split_off(mid);
             let right_vals = leaf.vals.split_off(mid);
             let sep = right_keys[0].clone();
-            let right = NodeArc::leaf(LeafNode {
-                keys: right_keys,
-                vals: right_vals,
-            });
+            let right = NodePtr::leaf(
+                birth,
+                LeafNode {
+                    keys: right_keys,
+                    vals: right_vals,
+                },
+            );
             InsertOutcome::Split(sep, right)
         }
     }
 }
 
 fn insert_internal_unique<K: Ord + Clone, V: Clone, const RETURN_OLD: bool>(
+    ctx: &mut WriteCtx<'_, K, V>,
     internal: &mut InternalNode<K, V>,
     key: K,
     val: V,
 ) -> InsertOutcome<K, V> {
     let idx = child_index(&internal.keys, &key);
-    match NodeArc::insert_arc::<RETURN_OLD>(&mut internal.children[idx], key, val) {
+    match NodePtr::insert_node::<RETURN_OLD>(ctx, &mut internal.children[idx], key, val) {
         InsertOutcome::Replaced(old) => InsertOutcome::Replaced(old),
         InsertOutcome::Inserted => InsertOutcome::Inserted,
         InsertOutcome::Split(sep, right) => {
             internal.keys.insert(idx, sep);
             internal.children.insert(idx + 1, right);
-            if internal.keys.len() <= MAX_KEYS {
+            if internal.keys.len() <= INTERNAL_MAX_KEYS {
                 return InsertOutcome::Inserted;
             }
-            let mid = internal.keys.len() / 2;
-            let right_keys = internal.keys.split_off(mid + 1);
-            let promoted = internal.keys.pop().expect("internal split has median key");
-            let right_children = internal.children.split_off(mid + 1);
-            let right = NodeArc::internal(InternalNode {
-                keys: right_keys,
-                children: right_children,
-            });
+            let mid = split_point(
+                internal.children.len(),
+                idx + 1,
+                INTERNAL_MIN_CHILDREN,
+            );
+            let right_children = internal.children.split_off(mid);
+            let mut right_keys = internal.keys.split_off(mid - 1);
+            let promoted = right_keys.remove(0);
+            let right = NodePtr::internal(
+                ctx.write_epoch,
+                InternalNode {
+                    keys: right_keys,
+                    children: right_children,
+                },
+            );
             InsertOutcome::Split(promoted, right)
         }
     }
 }
 
-/// Restores `MIN_KEYS` on `children[idx]` by borrowing from a neighbor or
-/// merging with one.
+/// Restores minimum occupancy on `children[idx]` by borrowing from a neighbor
+/// or merging with one.
 fn rebalance_child<K: Clone, V: Clone>(
-    keys: &mut InlineVec<K, KEY_CAP>,
-    children: &mut InlineVec<NodeArc<K, V>, CHILD_CAP>,
+    ctx: &mut WriteCtx<'_, K, V>,
+    keys: &mut InlineVec<K, INTERNAL_KEY_CAP>,
+    children: &mut InlineVec<NodePtr<K, V>, INTERNAL_CHILD_CAP>,
     idx: usize,
 ) {
+    let min_k = if children[idx].is_internal() {
+        INTERNAL_MIN_KEYS
+    } else {
+        LEAF_MIN_KEYS
+    };
+
     // 1. Try borrowing from the left sibling.
-    if idx > 0 && children[idx - 1].key_len() > MIN_KEYS {
+    if idx > 0 && unsafe { children[idx - 1].key_len() } > min_k {
         let (left_slice, right_slice) = children.split_at_mut(idx);
-        match (left_slice[idx - 1].make_mut(), right_slice[0].make_mut()) {
+        let left_mut = ctx.make_mut(&mut left_slice[idx - 1]);
+        let right_mut = ctx.make_mut(&mut right_slice[0]);
+        match (left_mut, right_mut) {
             (NodeBorrowMut::Leaf(left), NodeBorrowMut::Leaf(right)) => {
-                let k = left.keys.pop().expect("left sibling has > MIN_KEYS");
+                let k = left.keys.pop().expect("left sibling has > min_k");
                 let v = left.vals.pop().expect("left sibling values aligned");
                 right.keys.insert(0, k);
                 right.vals.insert(0, v);
                 keys[idx - 1] = right.keys[0].clone();
             }
             (NodeBorrowMut::Internal(left), NodeBorrowMut::Internal(right)) => {
-                let moved_k = left.keys.pop().expect("left internal sibling has > MIN_KEYS");
+                let moved_k = left.keys.pop().expect("left internal sibling has > min_k");
                 let moved_c = left.children.pop().expect("left internal children aligned");
                 let old_sep = mem::replace(&mut keys[idx - 1], moved_k);
                 right.keys.insert(0, old_sep);
@@ -1173,9 +1635,11 @@ fn rebalance_child<K: Clone, V: Clone>(
     }
 
     // 2. Try borrowing from the right sibling.
-    if idx + 1 < children.len() && children[idx + 1].key_len() > MIN_KEYS {
+    if idx + 1 < children.len() && unsafe { children[idx + 1].key_len() } > min_k {
         let (left_slice, right_slice) = children.split_at_mut(idx + 1);
-        match (left_slice[idx].make_mut(), right_slice[0].make_mut()) {
+        let left_mut = ctx.make_mut(&mut left_slice[idx]);
+        let right_mut = ctx.make_mut(&mut right_slice[0]);
+        match (left_mut, right_mut) {
             (NodeBorrowMut::Leaf(left), NodeBorrowMut::Leaf(right)) => {
                 let k = right.keys.remove(0);
                 let v = right.vals.remove(0);
@@ -1198,44 +1662,46 @@ fn rebalance_child<K: Clone, V: Clone>(
     // 3. Merge with a sibling.
     let left_idx = if idx > 0 { idx - 1 } else { idx };
     let sep = keys.remove(left_idx);
-    let right_arc = children.remove(left_idx + 1);
-    match children[left_idx].make_mut() {
-        NodeBorrowMut::Leaf(left) => match right_arc.try_unwrap_leaf() {
-            Ok(right) => {
+    let right_ptr = children.remove(left_idx + 1);
+    let left_mut = ctx.make_mut(&mut children[left_idx]);
+    match left_mut {
+        NodeBorrowMut::Leaf(left) => {
+            if ctx.is_unique(right_ptr) {
+                let right = unsafe { right_ptr.unwrap_leaf() };
                 left.keys.extend_owned(right.keys);
                 left.vals.extend_owned(right.vals);
-            }
-            Err(right_arc) => {
-                let NodeBorrow::Leaf(right) = right_arc.borrow() else {
+            } else {
+                let NodeBorrow::Leaf(right) = (unsafe { right_ptr.borrow() }) else {
                     unreachable!("all siblings share the same depth");
                 };
                 left.keys.extend_from_slice_cloned(&right.keys);
                 left.vals.extend_from_slice_cloned(&right.vals);
+                ctx.retire(right_ptr);
             }
-        },
-        NodeBorrowMut::Internal(left) => match right_arc.try_unwrap_internal() {
-            Ok(right) => {
+        }
+        NodeBorrowMut::Internal(left) => {
+            if ctx.is_unique(right_ptr) {
+                let right = unsafe { right_ptr.unwrap_internal() };
                 left.keys.push(sep);
                 left.keys.extend_owned(right.keys);
                 left.children.extend_owned(right.children);
-            }
-            Err(right_arc) => {
-                let NodeBorrow::Internal(right) = right_arc.borrow() else {
+            } else {
+                let NodeBorrow::Internal(right) = (unsafe { right_ptr.borrow() }) else {
                     unreachable!("all siblings share the same depth");
                 };
                 left.keys.push(sep);
                 left.keys.extend_from_slice_cloned(&right.keys);
                 left.children.extend_from_slice_cloned(&right.children);
+                ctx.retire(right_ptr);
             }
-        },
+        }
     }
 }
 
 /// Streaming bottom-up bulk builder for [`CowBTreeMap`].
 ///
 /// Accepts strictly ascending unique `(key, value)` pairs one by one and
-/// constructs a valid B+-tree using only O(height) temporary buffer memory
-/// (instead of buffering the entire table in a `Vec<(K, V)>`).
+/// constructs a valid B+-tree using only O(height) temporary buffer memory.
 pub struct BulkBuilder<K, V> {
     prev_leaf: Option<LeafNode<K, V>>,
     cur_leaf: LeafNode<K, V>,
@@ -1255,6 +1721,8 @@ impl<K, V> Default for BulkBuilder<K, V> {
 }
 
 impl<K, V> BulkBuilder<K, V> {
+    const BULK_BIRTH: u64 = 1;
+
     pub fn new() -> Self {
         BulkBuilder {
             prev_leaf: None,
@@ -1281,7 +1749,7 @@ impl<K, V> BulkBuilder<K, V> {
     where
         K: Clone,
     {
-        if self.cur_leaf.keys.len() == MAX_KEYS {
+        if self.cur_leaf.keys.len() == LEAF_MAX_KEYS {
             let full = mem::replace(
                 &mut self.cur_leaf,
                 LeafNode {
@@ -1291,7 +1759,7 @@ impl<K, V> BulkBuilder<K, V> {
             );
             if let Some(prev) = self.prev_leaf.replace(full) {
                 let first = prev.keys[0].clone();
-                self.push_to_level(0, first, NodeArc::leaf(prev));
+                self.push_to_level(0, first, NodePtr::leaf(Self::BULK_BIRTH, prev));
             }
         }
         self.cur_leaf.keys.push(key);
@@ -1299,7 +1767,7 @@ impl<K, V> BulkBuilder<K, V> {
         self.len += 1;
     }
 
-    fn push_to_level(&mut self, depth: usize, first_key: K, child: NodeArc<K, V>) {
+    fn push_to_level(&mut self, depth: usize, first_key: K, child: NodePtr<K, V>) {
         if self.levels.len() <= depth {
             self.levels.push(InternalLevel {
                 prev: None,
@@ -1309,11 +1777,15 @@ impl<K, V> BulkBuilder<K, V> {
         let cur_full = self.levels[depth]
             .cur
             .as_ref()
-            .is_some_and(|(_, n)| n.children.len() == MAX_CHILDREN);
+            .is_some_and(|(_, n)| n.children.len() == INTERNAL_MAX_CHILDREN);
         if cur_full {
             let full = self.levels[depth].cur.take().expect("cur existed");
             if let Some((prev_first, prev_node)) = self.levels[depth].prev.replace(full) {
-                self.push_to_level(depth + 1, prev_first, NodeArc::internal(prev_node));
+                self.push_to_level(
+                    depth + 1,
+                    prev_first,
+                    NodePtr::internal(Self::BULK_BIRTH, prev_node),
+                );
             }
         }
         let level = &mut self.levels[depth];
@@ -1344,26 +1816,43 @@ impl<K, V> BulkBuilder<K, V> {
             return CowBTreeMap::new();
         }
         if self.prev_leaf.is_none() && self.levels.is_empty() {
-            return CowBTreeMap {
-                root: Some(NodeArc::leaf(self.cur_leaf)),
-                len: self.len,
-            };
+            let cur_leaf = mem::replace(
+                &mut self.cur_leaf,
+                LeafNode {
+                    keys: InlineVec::new(),
+                    vals: InlineVec::new(),
+                },
+            );
+            let len = self.len;
+            self.len = 0;
+            return CowBTreeMap::from_root(
+                NodePtr::leaf(Self::BULK_BIRTH, cur_leaf),
+                len,
+                Self::BULK_BIRTH,
+            );
         }
         if let Some(mut prev) = self.prev_leaf.take() {
-            if self.cur_leaf.keys.len() < MIN_KEYS {
+            if self.cur_leaf.keys.len() < LEAF_MIN_KEYS {
                 let total = prev.keys.len() + self.cur_leaf.keys.len();
                 let left_len = total / 2;
                 let mut moved_k = prev.keys.split_off(left_len);
                 let mut moved_v = prev.vals.split_off(left_len);
-                moved_k.extend_owned(self.cur_leaf.keys);
-                moved_v.extend_owned(self.cur_leaf.vals);
+                let cur_leaf = mem::replace(
+                    &mut self.cur_leaf,
+                    LeafNode {
+                        keys: InlineVec::new(),
+                        vals: InlineVec::new(),
+                    },
+                );
+                moved_k.extend_owned(cur_leaf.keys);
+                moved_v.extend_owned(cur_leaf.vals);
                 self.cur_leaf = LeafNode {
                     keys: moved_k,
                     vals: moved_v,
                 };
             }
             let prev_first = prev.keys[0].clone();
-            self.push_to_level(0, prev_first, NodeArc::leaf(prev));
+            self.push_to_level(0, prev_first, NodePtr::leaf(Self::BULK_BIRTH, prev));
         }
         if !self.cur_leaf.keys.is_empty() {
             let cur_leaf = mem::replace(
@@ -1374,9 +1863,11 @@ impl<K, V> BulkBuilder<K, V> {
                 },
             );
             let cur_first = cur_leaf.keys[0].clone();
-            self.push_to_level(0, cur_first, NodeArc::leaf(cur_leaf));
+            self.push_to_level(0, cur_first, NodePtr::leaf(Self::BULK_BIRTH, cur_leaf));
         }
 
+        let len = self.len;
+        self.len = 0;
         let mut depth = 0;
         while depth < self.levels.len() {
             let prev = self.levels[depth].prev.take();
@@ -1384,16 +1875,21 @@ impl<K, V> BulkBuilder<K, V> {
             let is_top = depth + 1 == self.levels.len();
             match (prev, cur) {
                 (None, Some((_, node))) if is_top => {
-                    return CowBTreeMap {
-                        root: Some(NodeArc::internal(node)),
-                        len: self.len,
-                    };
+                    return CowBTreeMap::from_root(
+                        NodePtr::internal(Self::BULK_BIRTH, node),
+                        len,
+                        Self::BULK_BIRTH,
+                    );
                 }
                 (None, Some((first, node))) => {
-                    self.push_to_level(depth + 1, first, NodeArc::internal(node));
+                    self.push_to_level(
+                        depth + 1,
+                        first,
+                        NodePtr::internal(Self::BULK_BIRTH, node),
+                    );
                 }
                 (Some((prev_first, mut prev_node)), Some((mut cur_first, mut cur_node))) => {
-                    if cur_node.children.len() < MIN_CHILDREN {
+                    if cur_node.children.len() < INTERNAL_MIN_CHILDREN {
                         let total = prev_node.children.len() + cur_node.children.len();
                         let left_c = total / 2;
                         let mut moved_children = prev_node.children.split_off(left_c);
@@ -1408,23 +1904,54 @@ impl<K, V> BulkBuilder<K, V> {
                             children: moved_children,
                         };
                     }
-                    self.push_to_level(depth + 1, prev_first, NodeArc::internal(prev_node));
-                    self.push_to_level(depth + 1, cur_first, NodeArc::internal(cur_node));
+                    self.push_to_level(
+                        depth + 1,
+                        prev_first,
+                        NodePtr::internal(Self::BULK_BIRTH, prev_node),
+                    );
+                    self.push_to_level(
+                        depth + 1,
+                        cur_first,
+                        NodePtr::internal(Self::BULK_BIRTH, cur_node),
+                    );
                 }
                 (Some((prev_first, prev_node)), None) => {
                     if is_top {
-                        return CowBTreeMap {
-                            root: Some(NodeArc::internal(prev_node)),
-                            len: self.len,
-                        };
+                        return CowBTreeMap::from_root(
+                            NodePtr::internal(Self::BULK_BIRTH, prev_node),
+                            len,
+                            Self::BULK_BIRTH,
+                        );
                     }
-                    self.push_to_level(depth + 1, prev_first, NodeArc::internal(prev_node));
+                    self.push_to_level(
+                        depth + 1,
+                        prev_first,
+                        NodePtr::internal(Self::BULK_BIRTH, prev_node),
+                    );
                 }
                 (None, None) => break,
             }
             depth += 1;
         }
         CowBTreeMap::new()
+    }
+}
+
+impl<K, V> Drop for BulkBuilder<K, V> {
+    fn drop(&mut self) {
+        // Free any partially built subtrees if `BulkBuilder` is dropped before `finish()`.
+        for level in &mut self.levels {
+            if let Some((_, node)) = level.prev.take() {
+                for &child in node.children.deref() {
+                    unsafe { child.drop_recursive() };
+                }
+            }
+            if let Some((_, node)) = level.cur.take() {
+                for &child in node.children.deref() {
+                    unsafe { child.drop_recursive() };
+                }
+            }
+        }
     }
 }
 
@@ -1451,16 +1978,59 @@ fn bulk_chunk_sizes(total: usize, min: usize, max: usize) -> Vec<usize> {
     sizes
 }
 
-/// An ordered map backed by a Copy-on-Write B+-tree with separate leaf/internal
-/// inline node storage.
+/// An ordered map backed by an epoch-reclaimed Copy-on-Write B+-tree with
+/// separate leaf/internal inline node storage.
 pub(crate) struct CowBTreeMap<K, V> {
-    root: Option<NodeArc<K, V>>,
+    root: Option<NodePtr<K, V>>,
     len: usize,
+    epoch: Option<Arc<TreeEpoch<K, V>>>,
+    handle_id: u64,
+    /// Non-zero when this handle owns write rights at `write_epoch`.
+    /// Checked against `epoch.clone_epoch` for a lock-free in-batch fast path.
+    write_epoch: u64,
+    /// Snapshot epoch pinned by this handle when it is a read-only clone.
+    snap_epoch: u64,
+    /// Nodes replaced during `write_epoch`, flushed to `TreeEpoch` once a new
+    /// snapshot is taken.
+    local_retired: Vec<(u64, NodePtr<K, V>)>,
+    /// Writer-local recycled raw `NodeBox<LeafNode<K, V>>` pool.
+    local_free_leaves: Vec<NonNull<u8>>,
+    /// Writer-local recycled raw `NodeBox<InternalNode<K, V>>` pool.
+    local_free_internals: Vec<NonNull<u8>>,
 }
+
+// SAFETY: `local_free_leaves`/`local_free_internals` are uniquely owned raw
+// allocations moved only with `&mut self` or `self`.
+unsafe impl<K: Send + Sync, V: Send + Sync> Send for CowBTreeMap<K, V> {}
+unsafe impl<K: Send + Sync, V: Send + Sync> Sync for CowBTreeMap<K, V> {}
 
 impl<K, V> CowBTreeMap<K, V> {
     pub fn new() -> Self {
-        CowBTreeMap { root: None, len: 0 }
+        CowBTreeMap {
+            root: None,
+            len: 0,
+            epoch: None,
+            handle_id: 1,
+            write_epoch: 1,
+            snap_epoch: 0,
+            local_retired: Vec::new(),
+            local_free_leaves: Vec::new(),
+            local_free_internals: Vec::new(),
+        }
+    }
+
+    fn from_root(root: NodePtr<K, V>, len: usize, birth: u64) -> Self {
+        CowBTreeMap {
+            root: Some(root),
+            len,
+            epoch: Some(TreeEpoch::new(birth)),
+            handle_id: 1,
+            write_epoch: birth,
+            snap_epoch: 0,
+            local_retired: Vec::new(),
+            local_free_leaves: Vec::new(),
+            local_free_internals: Vec::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -1476,7 +2046,8 @@ impl<K, V> CowBTreeMap<K, V> {
     where
         K: Ord,
     {
-        self.root.as_ref()?.get(key)
+        let root = self.root?;
+        unsafe { root.get(key) }
     }
 
     #[inline]
@@ -1488,7 +2059,131 @@ impl<K, V> CowBTreeMap<K, V> {
     }
 
     pub fn last_key_value(&self) -> Option<(&K, &V)> {
-        self.root.as_ref()?.last_key_value()
+        let root = self.root?;
+        unsafe { root.last_key_value() }
+    }
+
+    /// Ensures this handle is the active writer at an epoch strictly greater
+    /// than `clone_epoch`.
+    ///
+    /// Fast path (all writes within a batch after the first): a single Acquire
+    /// load confirms `self.write_epoch > clone_epoch`, zero mutexes.
+    #[inline]
+    fn prepare_write(&mut self) -> u64
+    where
+        K: Clone,
+        V: Clone,
+    {
+        if let Some(ref ep) = self.epoch {
+            if self.write_epoch > ep.clone_epoch.load(Ordering::Acquire) {
+                return self.write_epoch;
+            }
+        } else {
+            self.epoch = Some(TreeEpoch::new(1));
+            self.handle_id = 1;
+            self.write_epoch = 1;
+            self.snap_epoch = 0;
+            return 1;
+        }
+        self.prepare_write_slow()
+    }
+
+    #[cold]
+    fn prepare_write_slow(&mut self) -> u64
+    where
+        K: Clone,
+        V: Clone,
+    {
+        let ep = self.epoch.as_ref().expect("epoch exists").clone();
+        let mut to_free = Vec::new();
+        let mut detach = false;
+        {
+            let mut inner = ep.lock_inner();
+            let cur_clone = ep.clone_epoch.load(Ordering::Relaxed);
+            let self_snap = inner
+                .pins
+                .iter()
+                .find_map(|&(hid, s)| (hid == self.handle_id).then_some(s))
+                .unwrap_or(self.snap_epoch);
+            if inner.writer_id == self.handle_id {
+                // We are still the writer, and one or more snapshots were taken
+                // since our last write. Flush any nodes retired in our previous
+                // epoch so snapshots can reclaim them once dropped.
+                if !self.local_retired.is_empty() {
+                    let nodes = mem::take(&mut self.local_retired);
+                    inner.retired.push(RetiredBatch {
+                        retire_epoch: self.write_epoch,
+                        nodes,
+                    });
+                }
+                // Pull recycled node boxes returned by the flusher once per batch.
+                if !inner.free_leaves.is_empty() && self.local_free_leaves.len() < POOL_CAP {
+                    let take = (POOL_CAP - self.local_free_leaves.len()).min(inner.free_leaves.len());
+                    let start = inner.free_leaves.len() - take;
+                    self.local_free_leaves.extend(inner.free_leaves.drain(start..));
+                }
+                if !inner.free_internals.is_empty() && self.local_free_internals.len() < POOL_CAP {
+                    let take = (POOL_CAP - self.local_free_internals.len()).min(inner.free_internals.len());
+                    let start = inner.free_internals.len() - take;
+                    self.local_free_internals.extend(inner.free_internals.drain(start..));
+                }
+                let next = cur_clone.max(inner.last_write_epoch) + 1;
+                inner.last_write_epoch = next;
+                self.write_epoch = next;
+            } else if inner.last_write_epoch <= self_snap {
+                // Linear handoff: no writes have happened since we were cloned
+                // (e.g. `let mut next = snap.clone(); next.insert(...)`), so we
+                // can safely take over the writer role in O(1) without copying!
+                let old_writer = inner.writer_id;
+                if old_writer != 0 {
+                    inner.pins.push((old_writer, self_snap));
+                } else {
+                    // Previous writer abandoned the exact same root we hold.
+                    inner.abandoned_root = None;
+                }
+                if let Some(pos) = inner.pins.iter().position(|&(id, _)| id == self.handle_id) {
+                    inner.pins.swap_remove(pos);
+                }
+                inner.writer_id = self.handle_id;
+                let next = cur_clone.max(inner.last_write_epoch) + 1;
+                inner.last_write_epoch = next;
+                self.write_epoch = next;
+                self.snap_epoch = 0;
+            } else {
+                // True branching: another timeline already mutated past our
+                // snapshot epoch. Deep-clone into an independent TreeEpoch.
+                detach = true;
+                if let Some(pos) = inner.pins.iter().position(|&(id, _)| id == self.handle_id) {
+                    inner.pins.swap_remove(pos);
+                }
+                if !self.local_retired.is_empty() {
+                    let nodes = mem::take(&mut self.local_retired);
+                    inner.retired.push(RetiredBatch {
+                        retire_epoch: self.write_epoch,
+                        nodes,
+                    });
+                }
+                TreeEpoch::collect_reclaimable(&mut inner, &mut to_free);
+            }
+        }
+        if detach {
+            let new_root = self.root.map(|r| unsafe { r.deep_clone(1) });
+            self.root = new_root;
+            self.epoch = Some(TreeEpoch::new(1));
+            self.handle_id = 1;
+            self.write_epoch = 1;
+            self.snap_epoch = 0;
+            // Old `ep` drops here after freeing any newly unpinned nodes.
+            for ptr in to_free {
+                unsafe { ptr.drop_shallow() };
+            }
+            drop(ep);
+            return 1;
+        }
+        for ptr in to_free {
+            unsafe { ptr.drop_shallow() };
+        }
+        self.write_epoch
     }
 
     #[cfg(test)]
@@ -1500,7 +2195,15 @@ impl<K, V> CowBTreeMap<K, V> {
         if !self.contains_key(key) {
             return None;
         }
-        self.root.as_mut()?.get_mut(key)
+        let write_epoch = self.prepare_write();
+        let root = self.root.as_mut()?;
+        let mut ctx = WriteCtx {
+            write_epoch,
+            retired: &mut self.local_retired,
+            free_leaves: &mut self.local_free_leaves,
+            free_internals: &mut self.local_free_internals,
+        };
+        NodePtr::get_mut(&mut ctx, root, key)
     }
 
     fn insert_inner<const RETURN_OLD: bool>(&mut self, key: K, value: V) -> Option<V>
@@ -1508,16 +2211,23 @@ impl<K, V> CowBTreeMap<K, V> {
         K: Ord + Clone,
         V: Clone,
     {
+        let write_epoch = self.prepare_write();
         let Some(root) = self.root.as_mut() else {
             let mut keys = InlineVec::new();
             keys.push(key);
             let mut vals = InlineVec::new();
             vals.push(value);
-            self.root = Some(NodeArc::leaf(LeafNode { keys, vals }));
+            self.root = Some(NodePtr::leaf(write_epoch, LeafNode { keys, vals }));
             self.len = 1;
             return None;
         };
-        match NodeArc::insert_arc::<RETURN_OLD>(root, key, value) {
+        let mut ctx = WriteCtx {
+            write_epoch,
+            retired: &mut self.local_retired,
+            free_leaves: &mut self.local_free_leaves,
+            free_internals: &mut self.local_free_internals,
+        };
+        match NodePtr::insert_node::<RETURN_OLD>(&mut ctx, root, key, value) {
             InsertOutcome::Replaced(old) => old,
             InsertOutcome::Inserted => {
                 self.len += 1;
@@ -1530,7 +2240,10 @@ impl<K, V> CowBTreeMap<K, V> {
                 let mut children = InlineVec::new();
                 children.push(left);
                 children.push(right);
-                self.root = Some(NodeArc::internal(InternalNode { keys, children }));
+                self.root = Some(NodePtr::internal(
+                    write_epoch,
+                    InternalNode { keys, children },
+                ));
                 self.len += 1;
                 None
             }
@@ -1560,19 +2273,33 @@ impl<K, V> CowBTreeMap<K, V> {
         K: Ord + Clone,
         V: Clone,
     {
+        self.root?;
+        let write_epoch = self.prepare_write();
         let root = self.root.as_mut()?;
-        let removed = NodeArc::remove_arc::<RETURN_OLD>(root, key)?;
+        let mut ctx = WriteCtx {
+            write_epoch,
+            retired: &mut self.local_retired,
+            free_leaves: &mut self.local_free_leaves,
+            free_internals: &mut self.local_free_internals,
+        };
+        let removed = NodePtr::remove_node::<RETURN_OLD>(&mut ctx, root, key)?;
         self.len -= 1;
         // Shrink root if it became empty or a single-child internal node.
-        let shrink = match self.root.as_ref().map(NodeArc::borrow) {
-            Some(NodeBorrow::Leaf(leaf)) if leaf.keys.is_empty() => Some(None),
-            Some(NodeBorrow::Internal(internal)) if internal.keys.is_empty() => {
+        let cur_root = self.root.expect("root existed");
+        let shrink = match unsafe { cur_root.borrow() } {
+            NodeBorrow::Leaf(leaf) if leaf.keys.is_empty() => Some(None),
+            NodeBorrow::Internal(internal) if internal.keys.is_empty() => {
                 debug_assert_eq!(internal.children.len(), 1);
-                Some(Some(internal.children[0].clone()))
+                Some(Some(internal.children[0]))
             }
             _ => None,
         };
         if let Some(new_root) = shrink {
+            if ctx.is_unique(cur_root) {
+                unsafe { cur_root.drop_shallow() };
+            } else {
+                ctx.retire(cur_root);
+            }
             self.root = new_root;
         }
         Some(removed)
@@ -1602,26 +2329,28 @@ impl<K, V> CowBTreeMap<K, V> {
     where
         K: Clone,
     {
+        const BIRTH: u64 = 1;
         let len = entries.len();
         if len == 0 {
             return CowBTreeMap::new();
         }
-        if len <= MAX_KEYS {
+        if len <= LEAF_MAX_KEYS {
             let mut keys = InlineVec::new();
             let mut vals = InlineVec::new();
             for (k, v) in entries {
                 keys.push(k);
                 vals.push(v);
             }
-            return CowBTreeMap {
-                root: Some(NodeArc::leaf(LeafNode { keys, vals })),
+            return CowBTreeMap::from_root(
+                NodePtr::leaf(BIRTH, LeafNode { keys, vals }),
                 len,
-            };
+                BIRTH,
+            );
         }
 
         let mut iter = entries.into_iter();
-        let leaf_sizes = bulk_chunk_sizes(len, MIN_KEYS, MAX_KEYS);
-        let mut level: Vec<(K, NodeArc<K, V>)> = Vec::with_capacity(leaf_sizes.len());
+        let leaf_sizes = bulk_chunk_sizes(len, LEAF_MIN_KEYS, LEAF_MAX_KEYS);
+        let mut level: Vec<(K, NodePtr<K, V>)> = Vec::with_capacity(leaf_sizes.len());
         for sz in leaf_sizes {
             let mut keys = InlineVec::new();
             let mut vals = InlineVec::new();
@@ -1631,11 +2360,11 @@ impl<K, V> CowBTreeMap<K, V> {
                 vals.push(v);
             }
             let first = keys[0].clone();
-            level.push((first, NodeArc::leaf(LeafNode { keys, vals })));
+            level.push((first, NodePtr::leaf(BIRTH, LeafNode { keys, vals })));
         }
 
         while level.len() > 1 {
-            if level.len() <= MAX_CHILDREN {
+            if level.len() <= INTERNAL_MAX_CHILDREN {
                 let mut children = InlineVec::new();
                 let mut keys = InlineVec::new();
                 let mut it = level.into_iter();
@@ -1645,13 +2374,15 @@ impl<K, V> CowBTreeMap<K, V> {
                     keys.push(sep);
                     children.push(child);
                 }
-                return CowBTreeMap {
-                    root: Some(NodeArc::internal(InternalNode { keys, children })),
+                return CowBTreeMap::from_root(
+                    NodePtr::internal(BIRTH, InternalNode { keys, children }),
                     len,
-                };
+                    BIRTH,
+                );
             }
 
-            let parent_sizes = bulk_chunk_sizes(level.len(), MIN_CHILDREN, MAX_CHILDREN);
+            let parent_sizes =
+                bulk_chunk_sizes(level.len(), INTERNAL_MIN_CHILDREN, INTERNAL_MAX_CHILDREN);
             let mut next_level = Vec::with_capacity(parent_sizes.len());
             let mut it = level.into_iter();
             for sz in parent_sizes {
@@ -1666,22 +2397,19 @@ impl<K, V> CowBTreeMap<K, V> {
                 }
                 next_level.push((
                     first_key,
-                    NodeArc::internal(InternalNode { keys, children }),
+                    NodePtr::internal(BIRTH, InternalNode { keys, children }),
                 ));
             }
             level = next_level;
         }
 
-        CowBTreeMap {
-            root: Some(level.pop().expect("level has root").1),
-            len,
-        }
+        CowBTreeMap::from_root(level.pop().expect("level has root").1, len, BIRTH)
     }
 
     /// Appends every entry from `right` in O(height) time.
     ///
     /// Precondition: every key in `right` is strictly greater than every key in `self`.
-    pub fn append_greater(&mut self, right: Self)
+    pub fn append_greater(&mut self, mut right: Self)
     where
         K: Clone,
         V: Clone,
@@ -1693,15 +2421,46 @@ impl<K, V> CowBTreeMap<K, V> {
             *self = right;
             return;
         }
+        let write_epoch = self.prepare_write();
+        let right_len = right.len;
+        // Take ownership of `right`'s root if it has no live snapshots;
+        // otherwise deep-clone its nodes into `write_epoch`.
+        let right_root = {
+            let can_steal = match &right.epoch {
+                None => true,
+                Some(ep) => {
+                    let inner = ep.lock_inner();
+                    inner.writer_id == right.handle_id
+                        && inner.pins.is_empty()
+                        && inner.retired.is_empty()
+                        && right.local_retired.is_empty()
+                }
+            };
+            if can_steal {
+                let r = right.root.take().expect("non-empty right");
+                right.len = 0;
+                r
+            } else {
+                let r = right.root.expect("non-empty right");
+                unsafe { r.deep_clone(write_epoch) }
+            }
+        };
         let left_root = self.root.take().expect("non-empty left");
-        let right_root = right.root.expect("non-empty right");
-        let sep = right_root.first_key().expect("non-empty right").clone();
-        let hl = left_root.height();
-        let hr = right_root.height();
+        let sep = unsafe { right_root.first_key() }
+            .expect("non-empty right")
+            .clone();
+        let hl = unsafe { left_root.height() };
+        let hr = unsafe { right_root.height() };
+        let mut ctx = WriteCtx {
+            write_epoch,
+            retired: &mut self.local_retired,
+            free_leaves: &mut self.local_free_leaves,
+            free_internals: &mut self.local_free_internals,
+        };
         let (merged, split) = if hl >= hr {
-            NodeArc::join_right(left_root, hl - hr, sep, right_root)
+            NodePtr::join_right(&mut ctx, left_root, hl - hr, sep, right_root)
         } else {
-            NodeArc::join_left(left_root, sep, right_root, hr - hl)
+            NodePtr::join_left(&mut ctx, left_root, sep, right_root, hr - hl)
         };
         self.root = Some(match split {
             None => merged,
@@ -1711,10 +2470,10 @@ impl<K, V> CowBTreeMap<K, V> {
                 let mut children = InlineVec::new();
                 children.push(merged);
                 children.push(extra);
-                NodeArc::internal(InternalNode { keys, children })
+                NodePtr::internal(write_epoch, InternalNode { keys, children })
             }
         });
-        self.len += right.len;
+        self.len += right_len;
     }
 
     pub fn iter(&self) -> Iter<'_, K, V> {
@@ -1725,7 +2484,7 @@ impl<K, V> CowBTreeMap<K, V> {
             leaf_idx: 0,
             remaining: self.len,
         };
-        if let Some(root) = &self.root {
+        if let Some(root) = self.root {
             iter.descend_left(root);
         }
         iter
@@ -1751,7 +2510,7 @@ impl<K, V> CowBTreeMap<K, V> {
             leaf_vals: &[],
             leaf_idx: 0,
         };
-        let Some(root) = &self.root else {
+        let Some(root) = self.root else {
             return iter;
         };
         match after {
@@ -1773,7 +2532,7 @@ impl<K, V> CowBTreeMap<K, V> {
             leaf_vals: &[],
             leaf_idx: 0,
         };
-        let Some(root) = &self.root else {
+        let Some(root) = self.root else {
             return iter;
         };
         iter.seek_first_ge(root, cmp);
@@ -1781,19 +2540,18 @@ impl<K, V> CowBTreeMap<K, V> {
     }
 
     /// Collects the raw pointer addresses of all nodes in this tree.
-    /// Useful for measuring structural sharing between CoW snapshots.
     #[cfg(test)]
     pub(crate) fn node_ptrs(&self) -> std::collections::HashSet<usize> {
-        fn walk<K, V>(node: &NodeArc<K, V>, out: &mut std::collections::HashSet<usize>) {
+        fn walk<K, V>(node: NodePtr<K, V>, out: &mut std::collections::HashSet<usize>) {
             out.insert(node.raw_addr());
-            if let NodeBorrow::Internal(internal) = node.borrow() {
-                for c in internal.children.deref() {
+            if let NodeBorrow::Internal(internal) = unsafe { node.borrow() } {
+                for &c in internal.children.deref() {
                     walk(c, out);
                 }
             }
         }
         let mut out = std::collections::HashSet::new();
-        if let Some(root) = &self.root {
+        if let Some(root) = self.root {
             walk(root, &mut out);
         }
         out
@@ -1804,24 +2562,32 @@ impl<K, V> CowBTreeMap<K, V> {
     where
         K: Ord + Debug,
     {
-        let Some(root) = &self.root else {
+        let Some(root) = self.root else {
             assert_eq!(self.len, 0);
             return;
         };
         fn verify<'a, K: Ord + Debug, V>(
-            node: &'a NodeArc<K, V>,
+            node: NodePtr<K, V>,
             is_root: bool,
             min_bound: Option<&'a K>,
             max_bound: Option<&'a K>,
         ) -> (usize, usize) {
-            match node.borrow() {
+            match unsafe { node.borrow() } {
                 NodeBorrow::Leaf(leaf) => {
                     assert_eq!(leaf.keys.len(), leaf.vals.len());
-                    assert!(leaf.keys.len() <= MAX_KEYS, "leaf overflow: {}", leaf.keys.len());
+                    assert!(
+                        leaf.keys.len() <= LEAF_MAX_KEYS,
+                        "leaf overflow: {}",
+                        leaf.keys.len()
+                    );
                     if is_root {
                         assert!(!leaf.keys.is_empty(), "empty root leaf");
                     } else {
-                        assert!(leaf.keys.len() >= MIN_KEYS, "leaf underflow: {}", leaf.keys.len());
+                        assert!(
+                            leaf.keys.len() >= LEAF_MIN_KEYS,
+                            "leaf underflow: {}",
+                            leaf.keys.len()
+                        );
                     }
                     for w in leaf.keys.windows(2) {
                         assert!(w[0] < w[1], "leaf keys not strictly sorted");
@@ -1837,7 +2603,7 @@ impl<K, V> CowBTreeMap<K, V> {
                 NodeBorrow::Internal(internal) => {
                     assert_eq!(internal.children.len(), internal.keys.len() + 1);
                     assert!(
-                        internal.keys.len() <= MAX_KEYS,
+                        internal.keys.len() <= INTERNAL_MAX_KEYS,
                         "internal overflow: {}",
                         internal.keys.len()
                     );
@@ -1845,7 +2611,7 @@ impl<K, V> CowBTreeMap<K, V> {
                         assert!(!internal.keys.is_empty(), "root internal with 0 keys");
                     } else {
                         assert!(
-                            internal.keys.len() >= MIN_KEYS,
+                            internal.keys.len() >= INTERNAL_MIN_KEYS,
                             "internal underflow: {}",
                             internal.keys.len()
                         );
@@ -1855,7 +2621,7 @@ impl<K, V> CowBTreeMap<K, V> {
                     }
                     let mut depth = None;
                     let mut count = 0;
-                    for (i, child) in internal.children.iter().enumerate() {
+                    for (i, &child) in internal.children.iter().enumerate() {
                         let lo = if i == 0 {
                             min_bound
                         } else {
@@ -1891,10 +2657,98 @@ impl<K, V> Default for CowBTreeMap<K, V> {
 
 impl<K, V> Clone for CowBTreeMap<K, V> {
     fn clone(&self) -> Self {
+        let Some(ref ep) = self.epoch else {
+            return CowBTreeMap::new();
+        };
+        let (handle_id, snap_epoch) = {
+            let mut inner = ep.lock_inner();
+            let id = inner.next_handle_id;
+            inner.next_handle_id += 1;
+            let snap_epoch = if inner.writer_id == self.handle_id {
+                let cur = ep.clone_epoch.load(Ordering::Relaxed);
+                let next = cur.max(inner.last_write_epoch);
+                if next != cur {
+                    ep.clone_epoch.store(next, Ordering::Release);
+                }
+                next
+            } else {
+                // Cloning an existing read-only snapshot preserves its exact
+                // snapshot epoch so nodes live at that epoch remain pinned.
+                inner
+                    .pins
+                    .iter()
+                    .find_map(|&(hid, s)| (hid == self.handle_id).then_some(s))
+                    .unwrap_or(self.snap_epoch)
+            };
+            inner.pins.push((id, snap_epoch));
+            (id, snap_epoch)
+        };
         CowBTreeMap {
-            root: self.root.clone(),
+            root: self.root,
             len: self.len,
+            epoch: Some(Arc::clone(ep)),
+            handle_id,
+            write_epoch: 0,
+            snap_epoch,
+            local_retired: Vec::new(),
+            local_free_leaves: Vec::new(),
+            local_free_internals: Vec::new(),
         }
+    }
+}
+
+impl<K, V> Drop for CowBTreeMap<K, V> {
+    fn drop(&mut self) {
+        for raw in self.local_free_leaves.drain(..) {
+            unsafe { NodePtr::<K, V>::dealloc_raw_leaf(raw) };
+        }
+        for raw in self.local_free_internals.drain(..) {
+            unsafe { NodePtr::<K, V>::dealloc_raw_internal(raw) };
+        }
+        let Some(ep) = self.epoch.take() else {
+            debug_assert!(self.root.is_none());
+            return;
+        };
+        let mut to_free = Vec::new();
+        let mut drop_root_now: Option<NodePtr<K, V>> = None;
+        let mut recycle = false;
+        {
+            let mut inner = ep.lock_inner();
+            if !self.local_retired.is_empty() {
+                let nodes = mem::take(&mut self.local_retired);
+                inner.retired.push(RetiredBatch {
+                    retire_epoch: self.write_epoch,
+                    nodes,
+                });
+            }
+            if inner.writer_id == self.handle_id {
+                inner.writer_id = 0;
+                if inner.pins.is_empty() {
+                    drop_root_now = self.root.take();
+                    TreeEpoch::collect_reclaimable(&mut inner, &mut to_free);
+                } else {
+                    inner.abandoned_root = self.root.take();
+                    TreeEpoch::collect_reclaimable(&mut inner, &mut to_free);
+                }
+            } else {
+                if let Some(pos) = inner.pins.iter().position(|&(id, _)| id == self.handle_id) {
+                    inner.pins.swap_remove(pos);
+                }
+                recycle = inner.writer_id != 0;
+                TreeEpoch::collect_reclaimable(&mut inner, &mut to_free);
+            }
+        }
+        if let Some(root) = drop_root_now {
+            unsafe { root.drop_recursive() };
+        }
+        if recycle && !to_free.is_empty() {
+            ep.recycle_nodes(to_free);
+        } else {
+            for ptr in to_free {
+                unsafe { ptr.drop_shallow() };
+            }
+        }
+        drop(ep);
     }
 }
 
@@ -1909,9 +2763,9 @@ impl<K: PartialEq, V: PartialEq> PartialEq for CowBTreeMap<K, V> {
         if self.len != other.len {
             return false;
         }
-        match (&self.root, &other.root) {
+        match (self.root, other.root) {
             (None, None) => true,
-            (Some(a), Some(b)) if NodeArc::ptr_eq(a, b) => true,
+            (Some(a), Some(b)) if NodePtr::ptr_eq(a, b) => true,
             _ => self.iter().eq(other.iter()),
         }
     }
@@ -1919,7 +2773,7 @@ impl<K: PartialEq, V: PartialEq> PartialEq for CowBTreeMap<K, V> {
 
 impl<K: Eq, V: Eq> Eq for CowBTreeMap<K, V> {}
 
-type StackFrame<'a, K, V> = (&'a [NodeArc<K, V>], usize);
+type StackFrame<'a, K, V> = (&'a [NodePtr<K, V>], usize);
 
 pub(crate) struct Iter<'a, K, V> {
     stack: InlineVec<StackFrame<'a, K, V>, MAX_STACK_DEPTH>,
@@ -1930,9 +2784,9 @@ pub(crate) struct Iter<'a, K, V> {
 }
 
 impl<'a, K, V> Iter<'a, K, V> {
-    fn descend_left(&mut self, mut node: &'a NodeArc<K, V>) {
+    fn descend_left(&mut self, mut node: NodePtr<K, V>) {
         loop {
-            match node.borrow() {
+            match unsafe { node.borrow() } {
                 NodeBorrow::Leaf(leaf) => {
                     self.leaf_keys = &leaf.keys;
                     self.leaf_vals = &leaf.vals;
@@ -1943,7 +2797,7 @@ impl<'a, K, V> Iter<'a, K, V> {
                     if internal.children.len() > 1 {
                         self.stack.push((&internal.children, 1));
                     }
-                    node = &internal.children[0];
+                    node = internal.children[0];
                 }
             }
         }
@@ -1965,7 +2819,7 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
             if idx + 1 < children.len() {
                 self.stack.push((children, idx + 1));
             }
-            self.descend_left(&children[idx]);
+            self.descend_left(children[idx]);
         }
     }
 
@@ -1985,9 +2839,9 @@ pub(crate) struct RangeAfter<'a, K, V> {
 }
 
 impl<'a, K, V> RangeAfter<'a, K, V> {
-    fn descend_left(&mut self, mut node: &'a NodeArc<K, V>) {
+    fn descend_left(&mut self, mut node: NodePtr<K, V>) {
         loop {
-            match node.borrow() {
+            match unsafe { node.borrow() } {
                 NodeBorrow::Leaf(leaf) => {
                     self.leaf_keys = &leaf.keys;
                     self.leaf_vals = &leaf.vals;
@@ -1998,18 +2852,18 @@ impl<'a, K, V> RangeAfter<'a, K, V> {
                     if internal.children.len() > 1 {
                         self.stack.push((&internal.children, 1));
                     }
-                    node = &internal.children[0];
+                    node = internal.children[0];
                 }
             }
         }
     }
 
-    fn seek_after(&mut self, mut node: &'a NodeArc<K, V>, bound: &K)
+    fn seek_after(&mut self, mut node: NodePtr<K, V>, bound: &K)
     where
         K: Ord,
     {
         loop {
-            match node.borrow() {
+            match unsafe { node.borrow() } {
                 NodeBorrow::Leaf(leaf) => {
                     let pos = match leaf.keys.binary_search(bound) {
                         Ok(i) => i + 1,
@@ -2025,18 +2879,18 @@ impl<'a, K, V> RangeAfter<'a, K, V> {
                     if idx + 1 < internal.children.len() {
                         self.stack.push((&internal.children, idx + 1));
                     }
-                    node = &internal.children[idx];
+                    node = internal.children[idx];
                 }
             }
         }
     }
 
-    fn seek_first_ge<F>(&mut self, mut node: &'a NodeArc<K, V>, cmp: F)
+    fn seek_first_ge<F>(&mut self, mut node: NodePtr<K, V>, cmp: F)
     where
         F: Fn(&K) -> CmpOrdering,
     {
         loop {
-            match node.borrow() {
+            match unsafe { node.borrow() } {
                 NodeBorrow::Leaf(leaf) => {
                     let pos = leaf.keys.partition_point(|k| cmp(k) == CmpOrdering::Less);
                     self.leaf_keys = &leaf.keys;
@@ -2051,7 +2905,7 @@ impl<'a, K, V> RangeAfter<'a, K, V> {
                     if idx + 1 < internal.children.len() {
                         self.stack.push((&internal.children, idx + 1));
                     }
-                    node = &internal.children[idx];
+                    node = internal.children[idx];
                 }
             }
         }
@@ -2072,7 +2926,7 @@ impl<'a, K, V> Iterator for RangeAfter<'a, K, V> {
             if idx + 1 < children.len() {
                 self.stack.push((children, idx + 1));
             }
-            self.descend_left(&children[idx]);
+            self.descend_left(children[idx]);
         }
     }
 }
@@ -2168,9 +3022,9 @@ mod tests {
             mem::size_of::<LeafNode<(u64, u64), ()>>()
                 < mem::size_of::<InternalNode<(u64, u64), ()>>()
         );
-        // Tagged `NodeArc` is a single pointer word.
+        // Tagged `NodePtr` is a single pointer word.
         assert_eq!(
-            mem::size_of::<NodeArc<u64, u64>>(),
+            mem::size_of::<NodePtr<u64, u64>>(),
             mem::size_of::<usize>()
         );
     }
@@ -2379,7 +3233,7 @@ mod tests {
                 assert_eq!(actual, expected, "left={left_n}, right={right_n}");
             }
         }
-        // Simulate loading 100 consecutive 4096-row chunks via BulkBuilder + append_greater.
+        // Simulate loading 25 consecutive 1024-row chunks via BulkBuilder + append_greater.
         let mut combined = CowBTreeMap::new();
         for c in 0..25u64 {
             let mut b = BulkBuilder::new();
@@ -2391,5 +3245,32 @@ mod tests {
         }
         combined.check_invariants();
         assert_eq!(combined.len(), 25 * 1024);
+    }
+
+    #[test]
+    fn branching_and_out_of_order_drops_are_safe() {
+        let mut root = CowBTreeMap::new();
+        for i in 0..1_000u64 {
+            root.insert(i, format!("v{i}"));
+        }
+        let s1 = root.clone();
+        for i in 0..100u64 {
+            root.insert(i, format!("a{i}"));
+        }
+        let mut b1 = s1.clone();
+        let mut b2 = s1.clone();
+        b1.insert(5, "b1".to_string());
+        b2.insert(5, "b2".to_string());
+        let s2 = root.clone();
+        drop(root); // writer drops before snapshots!
+        assert_eq!(s1.get(&5).map(String::as_str), Some("v5"));
+        assert_eq!(s2.get(&5).map(String::as_str), Some("a5"));
+        assert_eq!(b1.get(&5).map(String::as_str), Some("b1"));
+        assert_eq!(b2.get(&5).map(String::as_str), Some("b2"));
+        drop(s1);
+        drop(b1);
+        drop(b2);
+        s2.check_invariants();
+        drop(s2);
     }
 }
