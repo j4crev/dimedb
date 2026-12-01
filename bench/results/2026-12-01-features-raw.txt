@@ -1,0 +1,36 @@
+# 2026-12-01T06:28:09+00:00 dimedb core + feature benchmarks (5s each)
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+RESULT system=disk scenario=flush4k p50_us=2 p99_us=2
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=1 transfers_s=36716 p50_us=25 p99_us=55 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=16 transfers_s=605962 p50_us=22 p99_us=146 batch=4.3 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=64 transfers_s=830190 p50_us=62 p99_us=363 batch=4.1 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=256 transfers_s=669260 p50_us=366 p99_us=1185 batch=4.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=1000 transfers_s=553731 p50_us=1660 p99_us=4127 batch=3.6 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=10000 transfers_s=637532 p50_us=16142 p99_us=31428 batch=3.8 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=1 transfers_s=32611 p50_us=26 p99_us=78 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=16 transfers_s=47830 p50_us=323 p99_us=513 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=64 transfers_s=44182 p50_us=1309 p99_us=2293 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=256 transfers_s=45736 p50_us=5237 p99_us=8696 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=1000 transfers_s=44373 p50_us=20761 p99_us=32932 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=10000 transfers_s=42502 p50_us=234177 p99_us=304628 batch=1.0 verified=yes
+RESULT system=dimedb scenario=rush outstanding=10000 total_ms=3.5 winners=500 p50_us=1476 p99_us=2721 verified=yes
+RESULT system=dimedb scenario=rush outstanding=250 total_ms=7.6 winners=500 p50_us=174 p99_us=345 verified=yes
+RESULT system=dimedb scenario=reads-transfer accounts=1000000 read_p50_ns=349 read_p99_block_ns=726 transfers_s=347000 p50_us=702 p99_us=1446 verified=yes
+RESULT system=dimedb scenario=recover accounts=1000000 mode=one-log open_ms=451 files_ms=0 state_ms=16 id_files_ms=161 logs_ms=0 newest_log_ms=273 copy_ms=0 stop_ms=25 disk_mb=2128 rotations=1 inline_logs=1 slices=1 last_slice_ms=463 last_slice_mb=30 replay_logs=0 verified=yes
+RESULT system=dimedb scenario=recover accounts=1000000 mode=slices open_ms=447 files_ms=0 state_ms=92 id_files_ms=207 logs_ms=56 newest_log_ms=90 copy_ms=0 stop_ms=31 disk_mb=444 rotations=31 inline_logs=1 slices=31 last_slice_ms=22 last_slice_mb=7 replay_logs=3 verified=yes
+RESULT system=dimedb scenario=recover accounts=1000000 mode=window open_ms=416 files_ms=0 state_ms=68 id_files_ms=220 logs_ms=53 newest_log_ms=72 copy_ms=0 stop_ms=17 disk_mb=442 rotations=30 inline_logs=1 slices=30 last_slice_ms=22 last_slice_mb=7 replay_logs=3 verified=yes
+RESULT system=dimedb scenario=recover accounts=1000000 mode=closed open_ms=307 files_ms=0 state_ms=20 id_files_ms=273 logs_ms=0 newest_log_ms=12 copy_ms=0 stop_ms=150 disk_mb=189 rotations=31 inline_logs=1 slices=31 last_slice_ms=22 last_slice_mb=7 replay_logs=3 verified=yes
+RESULT system=dimedb scenario=recover accounts=1000000 mode=window-closed open_ms=402 files_ms=0 state_ms=22 id_files_ms=364 logs_ms=0 newest_log_ms=14 copy_ms=0 stop_ms=109 disk_mb=189 rotations=32 inline_logs=1 slices=32 last_slice_ms=23 last_slice_mb=7 replay_logs=3 verified=yes
+RESULT system=dimedb scenario=feed mode=baseline outstanding=64 transfers_s=905155 p50_us=59 p99_us=303 batch=4.3 verified=yes
+RESULT system=dimedb scenario=feed mode=feed outstanding=64 transfers_s=821638 p50_us=64 p99_us=306 batch=6.6 events=4828044 verified=yes
+RESULT system=dimedb-replication scenario=replication mode=standby-chan outstanding=64 transfers_s=846495 p50_us=62 p99_us=318 batch=4.2 applied_seq=106166 target_seq=5267046 promote_ms=26 verified=yes
+RESULT system=dimedb-replication scenario=replication mode=standby-tcp outstanding=64 transfers_s=878986 p50_us=58 p99_us=332 batch=4.1 applied_seq=67612 target_seq=5263570 promote_ms=36 verified=yes
+RESULT system=dimedb-replication scenario=replication mode=standby-backfill entries=20000 catchup_ms=30 promote_ms=129 verified=yes
+RESULT system=dimedb scenario=lookup mode=memory-hit ops_s=5414104 p50_ns=140 p99_ns=191 verified=yes
+RESULT system=dimedb scenario=lookup mode=miss ops_s=4620884 p50_us=0 p99_us=0 verified=yes
+RESULT system=dimedb scenario=lookup mode=writes-alone outstanding=64 transfers_s=559352 p50_us=59 p99_us=994 verified=yes
+RESULT system=dimedb scenario=lookup mode=writes-with-8-lookups outstanding=64 transfers_s=107505 p50_us=84 p99_us=9386 lookups_s=181983 verified=yes
+RESULT system=dimedb scenario=invariants mode=micro plain_ns=22.4 guarded_ns=24.1 overhead_ns=1.8 verified=yes
+RESULT system=dimedb scenario=invariants mode=e2e outstanding=64 plain_transfers_s=668781 plain_p50_us=86 plain_p99_us=373 guarded_transfers_s=640339 guarded_p50_us=90 guarded_p99_us=374 verified=yes
+RESULT system=dimedb scenario=limits mode=steady-bounded outstanding=64 transfers_s=777941 p50_us=62 p99_us=321 verified=yes
+RESULT system=dimedb scenario=limits mode=reject-too-many-ids ops_s=41251 p50_ns=22109 p99_ns=48860 verified=yes
