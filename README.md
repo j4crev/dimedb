@@ -50,12 +50,12 @@ in-process, and 10,000 over HTTP (server on 2 CPUs).
 
 | Shines when | Don't use it when |
 |---|---|
-| All data fits in memory (10M accounts peaked at 1.34 GiB of RAM and 1M at 401 MiB) | The dataset is, or will grow, larger than memory |
+| All data fits in memory (10M accounts peaked at 1.38 GiB of RAM and 1M at 658 MiB) | The dataset is, or will grow, larger than memory |
 | One process owns the state, or a small 3–5 node cluster runs [`dimedb-consensus`](docs/replication.md#raft-consensus--automatic-failover-dimedb-consensus) | Many independent writers must mutate files directly or scale writes horizontally past one leader |
 | Small writes are guarded by strict business rules (no overspending, expiring holds), each decided against the newest state | You need ad-hoc queries or SQL inside the engine (offline export to SQLite/JSONL and a live change feed are available instead) |
 | Clients retry and every `request_id` must apply at most once | Wire formats change without a clean close: a new `Program::VERSION` opens only [what the old one closed](docs/guarantees.md#changing-the-program) |
-| Concurrent writes share flushes (group commit): 109k–179k transfers/s in-process at 10M accounts (191k–285k/s at 1M, up to ~830k/s hot-pair), 85k–92k/s over HTTP | Writes arrive strictly one at a time, each waiting for `fsync` (~1,670–1,870/s in-process at 1M–10M accounts, ~1,480/s over HTTP) |
-| Reads are frequent (167k/s over HTTP; 3.30M/s lock-free JSON / 5.41M/s in-memory lookup) and tail latency matters (2.69 ms p99 / 900 µs p50 at 10k transfers/s over HTTP) | Cold-restarting a single large instance must be instant (reopening 10M accounts took 3.05 s, 1M took 1.66 s; use [`dimedb-wasm`](docs/schema-and-wasm.md#webassembly-rules-hot-swap-and-shadow-mode) for zero-restart rule deploys, [`dimedb-replication`](docs/replication.md) for warm cutovers, or [`dimedb-consensus`](docs/replication.md#raft-consensus--automatic-failover-dimedb-consensus) for automatic failover) |
+| Concurrent writes share flushes (group commit): 270k–393k transfers/s in-process at 10M accounts (380k–513k/s at 1M, up to ~632k/s hot-pair), 108k–125k/s over HTTP | Writes arrive strictly one at a time, each waiting for `fsync` (~3,070–3,670/s in-process at 1M–10M accounts, ~2,600/s over HTTP) |
+| Reads are frequent (165k/s over HTTP; 3.47M/s lock-free JSON / 6.54M/s in-memory lookup) and tail latency matters (1.73 ms p99 / 491 µs p50 at 10k transfers/s over HTTP) | Cold-restarting a single large instance must be instant (reopening 10M accounts took 4.67 s, 1M took 2.82 s; use [`dimedb-wasm`](docs/schema-and-wasm.md#webassembly-rules-hot-swap-and-shadow-mode) for zero-restart rule deploys, [`dimedb-replication`](docs/replication.md) for warm cutovers, or [`dimedb-consensus`](docs/replication.md#raft-consensus--automatic-failover-dimedb-consensus) for automatic failover) |
 | You want no separate database server to install, run, or operate | You need built-in TLS, HTTP/2, or auth (replication and consensus require a pre-shared `auth_token` off loopback and expect an encrypted private network or tunnel) |
 
 See [bench/README.md](bench/README.md) for the complete direct-scale, HTTP,
@@ -116,7 +116,7 @@ let account = db.get_json("accounts", &json!(account_id))?; // { "balance": 70, 
 ```
 
 - **Pure Rust (zero JSON / zero `dimedb-wasm`):** For maximum in-process
-  throughput (191k–285k transfers/s at 1M accounts, up to ~830k/s hot-pair),
+  throughput (380k–513k transfers/s at 1M accounts, up to ~632k/s hot-pair),
   add only `dimedb` and derive `#[derive(Tables, Encode, Decode)]` with
   `impl Program` directly in Rust
   ([docs/schema-and-wasm.md](docs/schema-and-wasm.md#three-ways-to-define-a-schema)).
