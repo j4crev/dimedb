@@ -4,8 +4,8 @@
 //! which rows of its [`table`]s to write. The database makes the writes. The
 //! types' encodings are derived with [`Encode`] and [`Decode`] (see [`wire`]),
 //! and the state's with [`Tables`]. One writer judges commands in
-//! order, changes are appended to a log, and readers see a second copy of the
-//! state that only ever holds changes already flushed.
+//! order, changes are appended to a log, and lock-free readers observe a
+//! published Copy-on-Write snapshot of flushed changes.
 //!
 //! # Calling it
 //!

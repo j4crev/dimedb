@@ -25,6 +25,7 @@ embedded with zero networking.
 |---|---|---|---|
 | Parts of reopening and housekeeping are still slow | Every release restarts the database, so this is time out of service | Speed up replaying and clearing the newest log; stop housekeeping reading the header of every needed ID file at each save | Done |
 | Delay with 10 million accounts is measured only in 5 s runs | A short run may miss rare, slow work | Runs long enough to meet several passes | Not started |
+| Full-pass slicing rewrites untouched cold rows at 50M–100M+ rows | At very large table sizes with hot working sets, copying `1 / pass_logs` of all rows per 64 MiB log creates avoidable write amplification | Leverage `CowBTreeMap` structural sharing (e.g. `dirty_seq` node tagging or `NodeArc` pointer diffing against the prior checkpoint) to checkpoint only mutated key ranges | Not started |
 
 ## Accepted, as rules for users
 
@@ -32,8 +33,9 @@ embedded with zero networking.
   price of applying each request once. Size the window for it.
   `Limits::max_request_ids` is the hard stop: new changes are refused while that
   many are held.
-- **Keep `read` closures short.** Reads and publishing share a lock, so a slow
-  read delays replies.
+- **Long-lived `read` closures pin a CoW snapshot.** Reads are lock-free and do
+  not block publishing or write replies, but holding a read open delays freeing
+  superseded B-tree nodes along mutated paths.
 - **Looking up an expired key is slow**: it reads every log. It should be rare;
   `Engine::lookup_async` bounds concurrent file searches with
   `Options::max_concurrent_lookups` (default 4).

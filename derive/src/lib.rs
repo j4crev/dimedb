@@ -473,9 +473,21 @@ fn tables(input: &DeriveInput) -> Result<Tokens> {
         let (field, ty, tag) = (t.field, t.ty, t.tag);
         quote!(#tag => <#ty as ::dimedb::table::Rows>::copy_rows(&self.#field, after, max, out),)
     });
+    let copy_stream_arms = tables.iter().map(|t| {
+        let (field, ty, tag) = (t.field, t.ty, t.tag);
+        quote!(#tag => <#ty as ::dimedb::table::Rows>::copy_rows_streaming(&self.#field, after, max_rows, chunk_rows, buf, emit),)
+    });
     let load_arms = tables.iter().map(|t| {
         let (field, ty, tag) = (t.field, t.ty, t.tag);
         quote!(#tag => <#ty as ::dimedb::table::Rows>::load_rows(&mut self.#field, count, input),)
+    });
+    let load_bulk_arms = tables.iter().map(|t| {
+        let (field, ty, tag) = (t.field, t.ty, t.tag);
+        quote!(#tag => <#ty as ::dimedb::table::Rows>::load_rows_bulk(&mut self.#field, count, input),)
+    });
+    let finish_bulk_stmts = tables.iter().map(|t| {
+        let (field, ty) = (t.field, t.ty);
+        quote!(<#ty as ::dimedb::table::Rows>::finish_bulk_load(&mut self.#field);)
     });
     let cmp_arms = tables.iter().map(|t| {
         let (ty, tag) = (t.ty, t.tag);
@@ -620,6 +632,21 @@ fn tables(input: &DeriveInput) -> Result<Tokens> {
                 }
             }
 
+            fn copy_rows_streaming(
+                &self,
+                table: u8,
+                after: ::std::option::Option<&[u8]>,
+                max_rows: u64,
+                chunk_rows: usize,
+                buf: &mut ::std::vec::Vec<u8>,
+                emit: &mut dyn ::std::ops::FnMut(usize, &[u8]) -> ::std::io::Result<()>,
+            ) -> ::std::io::Result<::std::option::Option<(u64, ::std::option::Option<::std::vec::Vec<u8>>, bool)>> {
+                match table {
+                    #(#copy_stream_arms)*
+                    _ => ::std::io::Result::Ok(::std::option::Option::None),
+                }
+            }
+
             fn load_rows(
                 &mut self,
                 table: u8,
@@ -630,6 +657,22 @@ fn tables(input: &DeriveInput) -> Result<Tokens> {
                     #(#load_arms)*
                     _ => ::std::option::Option::None,
                 }
+            }
+
+            fn load_rows_bulk(
+                &mut self,
+                table: u8,
+                count: u64,
+                input: &mut ::dimedb::wire::Reader<'_>,
+            ) -> ::std::option::Option<()> {
+                match table {
+                    #(#load_bulk_arms)*
+                    _ => ::std::option::Option::None,
+                }
+            }
+
+            fn finish_bulk_load(&mut self) {
+                #(#finish_bulk_stmts)*
             }
 
             fn key_cmp(

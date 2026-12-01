@@ -69,14 +69,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::marker::PhantomData;
-use std::ops::{ControlFlow, Range};
-use std::sync::{Arc, OnceLock};
+use std::ops::Range;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 use std::time::Instant;
 
 use crate::core::{Faults, Limits, key_time};
 use crate::disk::{Dir, Disk};
-use crate::log::{self, BLOCK, Entry, Log, MAX_BATCH, OpenError};
+use crate::log::{self, BLOCK, Log, MAX_BATCH, OpenError};
 use crate::program::{Program, Write};
 use crate::table::Tables;
 use crate::wire::{Reader, put_u32, put_u64, put_u128};
@@ -90,12 +90,22 @@ const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"dimeman1");
 const SCHEMA_MAGIC: u64 = u64::from_le_bytes(*b"dimesch1");
 /// The magic and the length of the body, in front of it.
 const SEALED_HEADER: usize = 16;
-const IDS_MAGIC: u64 = u64::from_le_bytes(*b"dimeids2");
+/// Sorted, 4 KiB block-indexed ID file format.
+const IDS_MAGIC: u64 = u64::from_le_bytes(*b"dimeids3");
+/// Earlier unindexed ID file format (read-only compatibility).
+const LEGACY_IDS_MAGIC_V2: u64 = u64::from_le_bytes(*b"dimeids2");
 /// Before the program's version.
 const OLD_IDS_MAGIC: u64 = u64::from_le_bytes(*b"dimeids1");
 /// magic, generation, oldest key, newest key, count, body length, program
 /// version, and a checksum of those
 const IDS_HEADER: usize = 7 * 8 + 4;
+/// Target block size (including trailing 4-byte block CRC) for `dimeids3`.
+const IDS_BLOCK_TARGET: usize = BLOCK;
+/// One `dimeids3` block-index entry: `first_id (16), last_id (16),
+/// block_offset (8), block_len (4), record_count (4)`.
+const IDS_INDEX_ENTRY: usize = 16 + 16 + 8 + 4 + 4;
+/// `dimeids3` trailer at end of body: `index_offset (8), num_blocks (4), index_crc (4)`.
+const IDS_TRAILER: usize = 8 + 4 + 4;
 const MANIFEST: &str = "manifest";
 pub const SCHEMA_FILE: &str = "schema";
 const SPARE: &str = "spare";
@@ -237,6 +247,18 @@ enum Group<R> {
         len: usize,
         max_seq: u64,
     },
+    /// Hot bucket incrementally compacting its shards (`0..next_shard` already
+    /// in `filter`, `next_shard..` still in `tables`) so demotion never stalls
+    /// the writer mutex for milliseconds on large buckets.
+    Demoting {
+        tables: Vec<Table<R>>,
+        next_shard: usize,
+        hot_count: usize,
+        cold_count: usize,
+        filter: BloomFilter,
+        overlay: HashMap<u128, Recorded<R>>,
+        overlay_max_seq: u64,
+    },
     /// Older durable bucket in the retry window: guarded by compact in-memory
     /// Bloom filters (~2 bytes/ID) backed by `ids-*` / `log-*` files on disk.
     Cold {
@@ -253,6 +275,12 @@ impl<R> Group<R> {
     fn len(&self) -> usize {
         match self {
             Group::Hot { len, .. } => *len,
+            Group::Demoting {
+                hot_count,
+                cold_count,
+                overlay,
+                ..
+            } => *hot_count + *cold_count + overlay.len(),
             Group::Cold { count, .. } => *count,
         }
     }
@@ -269,6 +297,29 @@ impl<R: Clone> Clone for Group<R> {
                 tables: tables.clone(),
                 len: *len,
                 max_seq: *max_seq,
+            },
+            Group::Demoting {
+                tables,
+                next_shard,
+                hot_count,
+                cold_count,
+                filter,
+                overlay,
+                overlay_max_seq,
+            } => Group::Demoting {
+                tables: tables.clone(),
+                next_shard: *next_shard,
+                hot_count: *hot_count,
+                cold_count: *cold_count,
+                filter: BloomFilter {
+                    blocks: filter.blocks.clone(),
+                    seed1: filter.seed1,
+                    seed2: filter.seed2,
+                    len: filter.len,
+                    capacity: filter.capacity,
+                },
+                overlay: overlay.clone(),
+                overlay_max_seq: *overlay_max_seq,
             },
             Group::Cold {
                 filters,
@@ -298,6 +349,8 @@ pub struct Ids<R> {
     groups: BTreeMap<u64, Group<R>>,
     /// Keys of currently `Hot` groups, for O(1) demotion checks.
     hot_groups: BTreeSet<u64>,
+    /// Key of the group currently in incremental `Group::Demoting`, if any.
+    demoting_group: Option<u64>,
     /// Keys of `Cold` groups with non-empty `overlay` maps.
     cold_overlays: BTreeSet<u64>,
     /// The span of time one group covers, if IDs expire.
@@ -336,6 +389,7 @@ impl<R: Clone> Clone for Ids<R> {
         Ids {
             groups: self.groups.clone(),
             hot_groups: self.hot_groups.clone(),
+            demoting_group: self.demoting_group,
             cold_overlays: self.cold_overlays.clone(),
             slice: self.slice,
             hot_window_ms: self.hot_window_ms,
@@ -380,6 +434,10 @@ impl<R> Ids<R> {
     const MAX_SLICE_MS: u64 = 2_000;
     /// Newest buckets kept hot in RAM before demoting to Bloom filters.
     const DEFAULT_HOT_WINDOW_MS: u64 = 5_000;
+    /// Maximum IDs hashed into a Bloom filter per incremental `demote_hot` call.
+    /// Small buckets finish in a single call (skipping empty shards cheaply),
+    /// while huge 400k-ID buckets are bounded to ~15 µs per call under lock.
+    const DEMOTE_IDS_PER_CALL: usize = 1024;
 
     fn new(window: Option<u64>) -> Self {
         let slice = window.map(|w| (w / Self::GROUPS).clamp(1, Self::MAX_SLICE_MS));
@@ -390,6 +448,7 @@ impl<R> Ids<R> {
         Ids {
             groups: BTreeMap::new(),
             hot_groups: BTreeSet::new(),
+            demoting_group: None,
             cold_overlays: BTreeSet::new(),
             slice,
             hot_window_ms,
@@ -405,6 +464,16 @@ impl<R> Ids<R> {
 
     pub(crate) fn cold_epoch(&self) -> u64 {
         self.cold_epoch
+    }
+
+    pub(crate) fn has_dying(&self) -> bool {
+        !self.dying.is_empty()
+    }
+
+    /// Transfers forgotten/demoted hash tables out so callers can deallocate
+    /// them off the writer mutex.
+    pub(crate) fn take_dying(&mut self) -> Vec<HashMap<u128, Recorded<R>>> {
+        std::mem::take(&mut self.dying)
     }
 
     #[cfg(test)]
@@ -427,16 +496,6 @@ impl<R> Ids<R> {
 
     fn hot_window_ms(&self) -> u64 {
         self.hot_window_ms
-    }
-
-    /// Exclusive upper timestamp bound of the bucket containing `id`.
-    fn group_end_time(&self, id: u128) -> u64 {
-        let Some(slice) = self.slice else {
-            return u64::MAX;
-        };
-        (key_time(id) / slice)
-            .saturating_add(1)
-            .saturating_mul(slice)
     }
 
     /// Tables in each hot group.
@@ -486,6 +545,29 @@ impl<R> Ids<R> {
                 Some(rec) => MemoryLookup::Found(rec),
                 None => MemoryLookup::Absent,
             },
+            Some(Group::Demoting {
+                tables,
+                next_shard,
+                filter,
+                overlay,
+                ..
+            }) => {
+                if !overlay.is_empty()
+                    && let Some(rec) = overlay.get(&id)
+                {
+                    return MemoryLookup::Found(rec);
+                }
+                if table >= *next_shard {
+                    return match tables[table].get(&id) {
+                        Some(rec) => MemoryLookup::Found(rec),
+                        None => MemoryLookup::Absent,
+                    };
+                }
+                if self.loader.is_none() || !filter.might_contain(id) {
+                    return MemoryLookup::Absent;
+                }
+                MemoryLookup::ColdHit
+            }
             Some(Group::Cold {
                 filters, overlay, ..
             }) => {
@@ -512,6 +594,29 @@ impl<R> Ids<R> {
         match self.groups.get(&group) {
             None => Ok(None),
             Some(Group::Hot { tables, .. }) => Ok(tables[table].get(&id).map(Cow::Borrowed)),
+            Some(Group::Demoting {
+                tables,
+                next_shard,
+                filter,
+                overlay,
+                ..
+            }) => {
+                if !overlay.is_empty()
+                    && let Some(rec) = overlay.get(&id)
+                {
+                    return Ok(Some(Cow::Borrowed(rec)));
+                }
+                if table >= *next_shard {
+                    return Ok(tables[table].get(&id).map(Cow::Borrowed));
+                }
+                if !filter.might_contain(id) {
+                    return Ok(None);
+                }
+                let Some(loader) = &self.loader else {
+                    return Ok(None);
+                };
+                Ok(loader(id)?.map(Cow::Owned))
+            }
             Some(Group::Cold {
                 filters, overlay, ..
             }) => {
@@ -557,6 +662,16 @@ impl<R> Ids<R> {
                     *max_seq = (*max_seq).max(seq);
                     if tables[table].insert(id, recorded).is_none() {
                         *len += 1;
+                        self.len += 1;
+                    }
+                }
+                Group::Demoting {
+                    overlay,
+                    overlay_max_seq,
+                    ..
+                } => {
+                    *overlay_max_seq = (*overlay_max_seq).max(seq);
+                    if overlay.insert(id, recorded).is_none() {
                         self.len += 1;
                     }
                 }
@@ -617,10 +732,10 @@ impl<R> Ids<R> {
                 *count += added;
                 self.len += added;
             }
-            Some(Group::Hot { .. }) => {
+            Some(Group::Hot { .. } | Group::Demoting { .. }) => {
                 // Only called for groups wholly older than `hot_cutoff`, which
                 // are never created as `Hot` during recovery.
-                unreachable!("insert_cold_keys called on a hot group");
+                unreachable!("insert_cold_keys called on a hot/demoting group");
             }
             None => {
                 self.groups.insert(
@@ -637,10 +752,87 @@ impl<R> Ids<R> {
         }
     }
 
+    /// Advances the currently demoting group until at least `max_ids` IDs have
+    /// been hashed into the Bloom filter (skipping empty shards in the same
+    /// call), finalizing it into `Group::Cold` once all shards are compacted.
+    fn step_demoting(&mut self, max_ids: usize) {
+        let Some(g) = self.demoting_group else {
+            return;
+        };
+        let finished = match self.groups.get_mut(&g) {
+            Some(Group::Demoting {
+                tables,
+                next_shard,
+                hot_count,
+                cold_count,
+                filter,
+                ..
+            }) => {
+                let mut hashed = 0usize;
+                let mut i = *next_shard;
+                while i < tables.len() {
+                    let moved = std::mem::take(&mut tables[i]);
+                    let n = moved.len();
+                    for &id in moved.keys() {
+                        filter.insert(id);
+                    }
+                    *hot_count = hot_count.saturating_sub(n);
+                    *cold_count += n;
+                    if moved.capacity() > 0 {
+                        self.dying.push(moved);
+                    }
+                    hashed += n;
+                    i += 1;
+                    if hashed >= max_ids {
+                        break;
+                    }
+                }
+                *next_shard = i;
+                self.cold_epoch = self.cold_epoch.wrapping_add(1);
+                i >= tables.len()
+            }
+            _ => {
+                self.demoting_group = None;
+                return;
+            }
+        };
+        if finished {
+            self.demoting_group = None;
+            if let Some(Group::Demoting {
+                cold_count,
+                filter,
+                overlay,
+                overlay_max_seq,
+                ..
+            }) = self.groups.remove(&g)
+            {
+                let has_overlay = !overlay.is_empty();
+                let count = cold_count + overlay.len();
+                self.groups.insert(
+                    g,
+                    Group::Cold {
+                        filters: vec![Arc::new(filter)],
+                        count,
+                        overlay,
+                        overlay_max_seq,
+                    },
+                );
+                if has_overlay {
+                    self.cold_overlays.insert(g);
+                }
+                self.cold_epoch = self.cold_epoch.wrapping_add(1);
+            }
+        }
+    }
+
     /// Demotes hot buckets wholly older than `now_ms - hot_window_ms` whose
     /// entries are already durable on disk (`max_seq <= durable_seq`) into
-    /// compact Bloom filters (~2 bytes/ID). Demotes at most `max_groups` hot
-    /// buckets per call to bound per-request work.
+    /// compact Bloom filters (~2 bytes/ID).
+    ///
+    /// When `max_groups == usize::MAX` (recovery / bulk compaction), finishes
+    /// all eligible buckets immediately; otherwise bounds per-call work to
+    /// `DEMOTE_IDS_PER_CALL` IDs so the writer mutex never stalls
+    /// for milliseconds on large buckets.
     pub fn demote_hot(&mut self, now_ms: u64, durable_seq: u64, max_groups: usize) {
         let Some(slice) = self.slice else {
             return;
@@ -648,105 +840,154 @@ impl<R> Ids<R> {
         if self.loader.is_none() {
             return;
         }
+        let bulk = max_groups == usize::MAX;
 
-        // First compact any cold-group overlays whose entries are now durable.
-        if !self.cold_overlays.is_empty() {
-            let ready: Vec<u64> = self
-                .cold_overlays
-                .iter()
-                .copied()
-                .filter(|g| {
-                    matches!(
-                        self.groups.get(g),
-                        Some(Group::Cold {
-                            overlay_max_seq, ..
-                        }) if *overlay_max_seq <= durable_seq
-                    )
-                })
-                .collect();
-            for g in ready {
-                let (s1, s2) = self.next_seeds();
-                if let Some(Group::Cold {
-                    filters,
-                    overlay,
-                    overlay_max_seq,
-                    ..
-                }) = self.groups.get_mut(&g)
-                {
-                    let extra = overlay.len();
-                    if extra > 0 {
-                        let reused = filters
-                            .last_mut()
-                            .and_then(Arc::get_mut)
-                            .filter(|f| f.has_room(extra));
-                        if let Some(filter) = reused {
-                            for &id in overlay.keys() {
-                                filter.insert(id);
-                            }
-                        } else {
-                            let mut filter = BloomFilter::with_capacity(extra, s1, s2);
-                            for &id in overlay.keys() {
-                                filter.insert(id);
-                            }
-                            filters.push(Arc::new(filter));
+        // First compact ready cold-group overlays without heap allocation.
+        while !self.cold_overlays.is_empty() {
+            let ready = self.cold_overlays.iter().copied().find(|g| {
+                matches!(
+                    self.groups.get(g),
+                    Some(Group::Cold {
+                        overlay_max_seq, ..
+                    }) if *overlay_max_seq <= durable_seq
+                )
+            });
+            let Some(g) = ready else {
+                break;
+            };
+            let (s1, s2) = self.next_seeds();
+            if let Some(Group::Cold {
+                filters,
+                overlay,
+                overlay_max_seq,
+                ..
+            }) = self.groups.get_mut(&g)
+            {
+                let extra = overlay.len();
+                if extra > 0 {
+                    let reused = filters
+                        .last_mut()
+                        .and_then(Arc::get_mut)
+                        .filter(|f| f.has_room(extra));
+                    if let Some(filter) = reused {
+                        for &id in overlay.keys() {
+                            filter.insert(id);
                         }
-                        let old = std::mem::take(overlay);
-                        if old.capacity() > 0 {
-                            self.dying.push(old);
+                    } else {
+                        let mut filter = BloomFilter::with_capacity(extra, s1, s2);
+                        for &id in overlay.keys() {
+                            filter.insert(id);
                         }
+                        filters.push(Arc::new(filter));
                     }
-                    *overlay_max_seq = 0;
-                    self.cold_epoch = self.cold_epoch.wrapping_add(1);
+                    let old = std::mem::take(overlay);
+                    if old.capacity() > 0 {
+                        self.dying.push(old);
+                    }
                 }
-                self.cold_overlays.remove(&g);
+                *overlay_max_seq = 0;
+                self.cold_epoch = self.cold_epoch.wrapping_add(1);
             }
-        }
-
-        if max_groups == 0 || self.hot_groups.is_empty() {
-            self.dying.pop();
-            return;
-        }
-        let hot_cutoff = now_ms.saturating_sub(self.hot_window_ms);
-        let mut to_demote = Vec::new();
-        for &g in &self.hot_groups {
-            let end = g.saturating_add(1).saturating_mul(slice);
-            if end > hot_cutoff {
+            self.cold_overlays.remove(&g);
+            if !bulk {
                 break;
             }
-            if let Some(Group::Hot { max_seq, .. }) = self.groups.get(&g)
-                && *max_seq <= durable_seq
-            {
-                to_demote.push(g);
-                if to_demote.len() >= max_groups {
+        }
+
+        if max_groups == 0 {
+            if self.dying.len() > 512 {
+                self.dying.pop();
+            }
+            return;
+        }
+
+        if bulk {
+            self.step_demoting(usize::MAX);
+            let hot_cutoff = now_ms.saturating_sub(self.hot_window_ms);
+            loop {
+                let next = self.hot_groups.iter().copied().find(|&g| {
+                    let end = g.saturating_add(1).saturating_mul(slice);
+                    end <= hot_cutoff
+                        && matches!(
+                            self.groups.get(&g),
+                            Some(Group::Hot { max_seq, .. }) if *max_seq <= durable_seq
+                        )
+                });
+                let Some(g) = next else {
+                    break;
+                };
+                let (s1, s2) = self.next_seeds();
+                self.hot_groups.remove(&g);
+                if let Some(Group::Hot { tables, len, .. }) = self.groups.remove(&g) {
+                    let mut filter = BloomFilter::with_capacity(len, s1, s2);
+                    for table in &tables {
+                        for &id in table.keys() {
+                            filter.insert(id);
+                        }
+                    }
+                    self.groups.insert(
+                        g,
+                        Group::Cold {
+                            filters: vec![Arc::new(filter)],
+                            count: len,
+                            overlay: HashMap::new(),
+                            overlay_max_seq: 0,
+                        },
+                    );
+                    self.dying
+                        .extend(tables.into_iter().filter(|t| t.capacity() > 0));
+                    self.cold_epoch = self.cold_epoch.wrapping_add(1);
+                }
+            }
+            self.dying.clear();
+            return;
+        }
+
+        // Incremental path: advance active demotion, or start one new eligible group.
+        if self.demoting_group.is_some() {
+            self.step_demoting(Self::DEMOTE_IDS_PER_CALL);
+        } else if !self.hot_groups.is_empty() {
+            let hot_cutoff = now_ms.saturating_sub(self.hot_window_ms);
+            let mut candidate = None;
+            for &g in &self.hot_groups {
+                let end = g.saturating_add(1).saturating_mul(slice);
+                if end > hot_cutoff {
+                    break;
+                }
+                if let Some(Group::Hot { max_seq, .. }) = self.groups.get(&g)
+                    && *max_seq <= durable_seq
+                {
+                    candidate = Some(g);
                     break;
                 }
             }
-        }
-        for g in to_demote {
-            let (s1, s2) = self.next_seeds();
-            self.hot_groups.remove(&g);
-            if let Some(Group::Hot { tables, len, .. }) = self.groups.remove(&g) {
-                let mut filter = BloomFilter::with_capacity(len, s1, s2);
-                for table in &tables {
-                    for &id in table.keys() {
-                        filter.insert(id);
-                    }
+            if let Some(g) = candidate {
+                let (s1, s2) = self.next_seeds();
+                self.hot_groups.remove(&g);
+                if let Some(Group::Hot { tables, len, .. }) = self.groups.remove(&g) {
+                    let filter = BloomFilter::with_capacity(len, s1, s2);
+                    self.groups.insert(
+                        g,
+                        Group::Demoting {
+                            tables,
+                            next_shard: 0,
+                            hot_count: len,
+                            cold_count: 0,
+                            filter,
+                            overlay: HashMap::new(),
+                            overlay_max_seq: 0,
+                        },
+                    );
+                    self.demoting_group = Some(g);
+                    self.step_demoting(Self::DEMOTE_IDS_PER_CALL);
                 }
-                self.groups.insert(
-                    g,
-                    Group::Cold {
-                        filters: vec![Arc::new(filter)],
-                        count: len,
-                        overlay: HashMap::new(),
-                        overlay_max_seq: 0,
-                    },
-                );
-                self.dying
-                    .extend(tables.into_iter().filter(|t| t.capacity() > 0));
-                self.cold_epoch = self.cold_epoch.wrapping_add(1);
             }
         }
-        self.dying.pop();
+        // Keep `dying` bounded for direct `Writer` callers that do not drain it
+        // off-lock via `take_dying`.
+        if self.dying.len() > 512 {
+            self.dying.pop();
+        }
     }
 
     /// Inserts every ID that `read` hands to the function it is given, with
@@ -867,6 +1108,9 @@ impl<R> Ids<R> {
             .values()
             .map(|g| match g {
                 Group::Hot { len, .. } => *len,
+                Group::Demoting {
+                    hot_count, overlay, ..
+                } => *hot_count + overlay.len(),
                 Group::Cold { overlay, .. } => overlay.len(),
             })
             .sum()
@@ -878,6 +1122,7 @@ impl<R> Ids<R> {
             .values()
             .map(|g| match g {
                 Group::Hot { .. } => 0,
+                Group::Demoting { cold_count, .. } => *cold_count,
                 Group::Cold { count, overlay, .. } => count.saturating_sub(overlay.len()),
             })
             .sum()
@@ -889,6 +1134,7 @@ impl<R> Ids<R> {
             .values()
             .map(|g| match g {
                 Group::Hot { .. } => 0,
+                Group::Demoting { filter, .. } => filter.bytes(),
                 Group::Cold { filters, .. } => filters.iter().map(|f| f.bytes()).sum(),
             })
             .sum()
@@ -918,6 +1164,23 @@ impl<R> Ids<R> {
                     self.dying
                         .extend(tables.into_iter().filter(|t| t.capacity() > 0));
                 }
+                Group::Demoting {
+                    tables,
+                    hot_count,
+                    cold_count,
+                    overlay,
+                    ..
+                } => {
+                    if self.demoting_group == Some(group_key) {
+                        self.demoting_group = None;
+                    }
+                    self.len -= hot_count + cold_count + overlay.len();
+                    self.dying
+                        .extend(tables.into_iter().filter(|t| t.capacity() > 0));
+                    if overlay.capacity() > 0 {
+                        self.dying.push(overlay);
+                    }
+                }
                 Group::Cold { count, overlay, .. } => {
                     self.cold_overlays.remove(&group_key);
                     self.len -= count;
@@ -927,7 +1190,9 @@ impl<R> Ids<R> {
                 }
             }
         }
-        self.dying.pop();
+        if self.dying.len() > 512 {
+            self.dying.pop();
+        }
     }
 
     #[cfg(test)]
@@ -936,6 +1201,14 @@ impl<R> Ids<R> {
             Group::Hot { tables, .. } => tables
                 .iter()
                 .flat_map(HashMap::iter)
+                .collect::<Vec<_>>()
+                .into_iter(),
+            Group::Demoting {
+                tables, overlay, ..
+            } => tables
+                .iter()
+                .flat_map(HashMap::iter)
+                .chain(overlay.iter())
                 .collect::<Vec<_>>()
                 .into_iter(),
             Group::Cold { overlay, .. } => overlay.iter().collect::<Vec<_>>().into_iter(),
@@ -1267,34 +1540,175 @@ fn read_manifest<D: Dir>(dir: &D) -> Result<Option<Manifest>, OpenError> {
     Ok(Some(manifest))
 }
 
-/// Writes a file under another name, flushes it as it goes, and gives it
-/// `name`. The name is not yet sure to last.
+/// Buffer size for streaming sealed/ID file writes.
+const STREAM_BUF: usize = 256 << 10;
+/// Read chunk size for streaming `slice-*` files during recovery.
+const SLICE_READ_BUF: usize = 1 << 20;
+/// Static zero buffer used when `Disk::zero_range` is unsupported.
+static ZEROS: [u8; 64 << 10] = [0u8; 64 << 10];
+
+/// Streams a header-prefixed, CRC32C-sealed, block-padded file straight to disk
+/// without double-buffering the whole file in RAM. Holds block 0 until the
+/// header is finalized so every `write_at` is strictly `BLOCK`-aligned in both
+/// offset and length. Throttles writeback with non-blocking `flush_range_async`
+/// every `FLUSH_EVERY` bytes and issues a single `fdatasync` before `rename`.
+struct StreamDisk<F> {
+    file: F,
+    header_len: usize,
+    first_block: [u8; BLOCK],
+    first_len: usize,
+    first_ready: bool,
+    buf: Vec<u8>,
+    file_pos: u64,
+    flushed_async: u64,
+    body_len: u64,
+    body_crc: u32,
+}
+
+impl<F: Disk> StreamDisk<F> {
+    fn new(file: F, header_len: usize) -> Self {
+        debug_assert!(header_len < BLOCK);
+        StreamDisk {
+            file,
+            header_len,
+            first_block: [0u8; BLOCK],
+            first_len: header_len,
+            first_ready: false,
+            buf: Vec::with_capacity(STREAM_BUF),
+            file_pos: BLOCK as u64,
+            flushed_async: BLOCK as u64,
+            body_len: 0,
+            body_crc: 0,
+        }
+    }
+
+    fn flush_aligned(&mut self) -> io::Result<()> {
+        let aligned = self.buf.len() / BLOCK * BLOCK;
+        if aligned == 0 {
+            return Ok(());
+        }
+        self.file.write_at(self.file_pos, &self.buf[..aligned])?;
+        self.file_pos += aligned as u64;
+        let rem = self.buf.len() - aligned;
+        if rem > 0 {
+            self.buf.copy_within(aligned.., 0);
+        }
+        self.buf.truncate(rem);
+        if self.file_pos - self.flushed_async >= FLUSH_EVERY as u64 {
+            self.file
+                .flush_range_async(self.flushed_async, self.file_pos - self.flushed_async);
+            self.flushed_async = self.file_pos;
+        }
+        Ok(())
+    }
+
+    fn write_body(&mut self, mut data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.body_crc = crc32c::crc32c_append(self.body_crc, data);
+        self.body_len += data.len() as u64;
+        if !self.first_ready {
+            let room = BLOCK - self.first_len;
+            let take = room.min(data.len());
+            self.first_block[self.first_len..self.first_len + take]
+                .copy_from_slice(&data[..take]);
+            self.first_len += take;
+            data = &data[take..];
+            if self.first_len == BLOCK {
+                self.first_ready = true;
+            }
+        }
+        if !data.is_empty() {
+            self.buf.extend_from_slice(data);
+            if self.buf.len() >= STREAM_BUF {
+                self.flush_aligned()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_with_header(mut self, header: &[u8], flush: bool) -> io::Result<(u64, u32)> {
+        debug_assert_eq!(header.len(), self.header_len);
+        self.first_block[..self.header_len].copy_from_slice(header);
+        let head_crc = crc32c::crc32c(header);
+        let full_crc = crc32c::crc32c_combine(head_crc, self.body_crc, self.body_len as usize);
+        let crc_bytes = full_crc.to_le_bytes();
+        let mut rem_crc = &crc_bytes[..];
+        if !self.first_ready {
+            let room = BLOCK - self.first_len;
+            let take = room.min(rem_crc.len());
+            self.first_block[self.first_len..self.first_len + take]
+                .copy_from_slice(&rem_crc[..take]);
+            self.first_len += take;
+            rem_crc = &rem_crc[take..];
+            if self.first_len == BLOCK {
+                self.first_ready = true;
+            }
+        }
+        if !rem_crc.is_empty() {
+            self.buf.extend_from_slice(rem_crc);
+        }
+        if !self.buf.is_empty() {
+            let padded = self.buf.len().next_multiple_of(BLOCK);
+            self.buf.resize(padded, 0);
+            self.file.write_at(self.file_pos, &self.buf)?;
+            self.file_pos += padded as u64;
+        }
+        self.file.write_at(0, &self.first_block)?;
+        let total_len = self.file_pos;
+        debug_assert_eq!(
+            total_len,
+            (self.header_len as u64 + self.body_len + 4).next_multiple_of(BLOCK as u64)
+        );
+        if flush {
+            self.file.flush()?;
+            if total_len >= FLUSH_EVERY as u64 {
+                self.file.advise_dontneed(0, total_len);
+            }
+        }
+        Ok((total_len, full_crc))
+    }
+
+    fn finish_sealed<D: Dir<File = F>>(
+        self,
+        dir: &D,
+        magic: u64,
+        tmp: &str,
+        name: &str,
+        flush: bool,
+    ) -> io::Result<(u64, u32)> {
+        let mut header = [0u8; SEALED_HEADER];
+        header[..8].copy_from_slice(&magic.to_le_bytes());
+        header[8..16].copy_from_slice(&self.body_len.to_le_bytes());
+        let res = self.finish_with_header(&header, flush)?;
+        dir.rename(tmp, name)?;
+        Ok(res)
+    }
+}
+
+/// Writes a file under another name, throttling writeback asynchronously every
+/// `FLUSH_EVERY` bytes with a single final `fdatasync`, and gives it `name`.
+/// The name is not yet sure to last.
 fn write_file<D: Dir>(dir: &D, tmp: &str, name: &str, bytes: &[u8], flush: bool) -> io::Result<()> {
     let mut file = dir.create(tmp)?;
     for (i, part) in bytes.chunks(FLUSH_EVERY).enumerate() {
-        file.write_at((i * FLUSH_EVERY) as u64, part)?;
-        if flush {
-            file.flush()?;
+        let off = (i * FLUSH_EVERY) as u64;
+        file.write_at(off, part)?;
+        if flush && bytes.len() > FLUSH_EVERY {
+            file.flush_range_async(off, part.len() as u64);
+        }
+    }
+    if flush {
+        file.flush()?;
+        if bytes.len() >= FLUSH_EVERY {
+            file.advise_dontneed(0, bytes.len() as u64);
         }
     }
     dir.rename(tmp, name)
 }
 
-/// A request ID and what it was answered, as ID files hold them.
-fn put_record<P: Program>(
-    out: &mut Vec<u8>,
-    id: u128,
-    command_hash: u128,
-    seq: u64,
-    reply: &P::Reply,
-) {
-    put_u128(out, id);
-    put_u128(out, command_hash);
-    put_u64(out, seq);
-    reply.encode(out);
-}
-
-/// A record written by version `version` of the program.
+/// A record written by version `version` of the program (legacy `dimeids2`).
 fn read_record<P: Program>(r: &mut Reader<'_>, version: u32) -> Option<(u128, Recorded<P::Reply>)> {
     let id = r.u128()?;
     let recorded = Recorded {
@@ -1307,6 +1721,16 @@ fn read_record<P: Program>(r: &mut Reader<'_>, version: u32) -> Option<(u128, Re
         },
     };
     Some((id, recorded))
+}
+
+fn decode_reply_exact<P: Program>(raw: &[u8], version: u32) -> Option<P::Reply> {
+    let mut r = Reader::new(raw);
+    let reply = if version == P::runtime_version() {
+        P::Reply::decode(&mut r)?
+    } else {
+        P::upgrade_reply(version, &mut r)?
+    };
+    r.is_empty().then_some(reply)
 }
 
 /// `what` was written by an earlier version, and the program cannot read it.
@@ -1344,10 +1768,19 @@ fn check_window(made_with: u64, window: Option<u64>) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// The request IDs of one log, and their replies, as an ID file.
+struct IdRecordMeta {
+    id: u128,
+    command_hash: u128,
+    seq: u64,
+    reply_start: usize,
+    reply_len: u32,
+}
+
+/// The request IDs of one log, and their replies, as a sorted 4 KiB
+/// block-indexed `dimeids3` ID file.
 struct IdFile {
-    body: Vec<u8>,
-    count: u64,
+    records: Vec<IdRecordMeta>,
+    replies: Vec<u8>,
     oldest: u64,
     newest: u64,
 }
@@ -1355,105 +1788,206 @@ struct IdFile {
 impl IdFile {
     fn new() -> Self {
         IdFile {
-            body: Vec::new(),
-            count: 0,
+            records: Vec::new(),
+            replies: Vec::new(),
             oldest: u64::MAX,
             newest: 0,
         }
     }
 
-    fn push<P: Program>(&mut self, entry: &Entry<P>) {
-        let id = entry.request_id;
-        put_record::<P>(
-            &mut self.body,
+    fn push_raw(&mut self, id: u128, command_hash: u128, seq: u64, raw_reply: &[u8]) {
+        let reply_start = self.replies.len();
+        self.replies.extend_from_slice(raw_reply);
+        self.records.push(IdRecordMeta {
             id,
-            entry.command_hash,
-            entry.seq,
-            &entry.reply,
-        );
-        self.count += 1;
+            command_hash,
+            seq,
+            reply_start,
+            reply_len: raw_reply.len() as u32,
+        });
         let time = key_time(id);
         self.oldest = self.oldest.min(time);
         self.newest = self.newest.max(time);
     }
 
-    /// The file for these records, as `version` of the program encoded them.
-    fn encode(&self, generation: u64, version: u32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(IDS_HEADER + self.body.len() + 4);
-        put_u64(&mut out, IDS_MAGIC);
-        put_u64(&mut out, generation);
-        put_u64(&mut out, self.oldest);
-        put_u64(&mut out, self.newest);
-        put_u64(&mut out, self.count);
-        put_u64(&mut out, self.body.len() as u64);
-        put_u64(&mut out, u64::from(version));
-        let crc = crc32c::crc32c(&out);
-        put_u32(&mut out, crc);
-        out.extend_from_slice(&self.body);
-        let crc = crc32c::crc32c(&out);
-        put_u32(&mut out, crc);
-        // Whole blocks, as every write is.
-        out.resize(out.len().next_multiple_of(BLOCK), 0);
-        out
+    /// Streams all records sorted by `request_id` into 4 KiB CRC-protected
+    /// blocks followed by a compact block-index footer (`dimeids3`) directly to
+    /// `file` via [`StreamDisk`], without double-buffering the whole file in RAM.
+    fn write_to<F: Disk>(
+        &mut self,
+        file: F,
+        generation: u64,
+        version: u32,
+        flush: bool,
+    ) -> io::Result<()> {
+        self.records.sort_unstable_by_key(|r| (r.id, r.seq));
+        let mut stream = StreamDisk::new(file, IDS_HEADER);
+        let mut block: Vec<u8> = Vec::with_capacity(IDS_BLOCK_TARGET);
+        let mut index: Vec<(u128, u128, u64, u32, u32)> = Vec::new();
+        let mut block_offset = IDS_HEADER as u64;
+        let mut first_id = 0u128;
+        let mut last_id = 0u128;
+        let mut record_count = 0u32;
+
+        for rec in &self.records {
+            let rec_bytes = 16 + 16 + 8 + 4 + rec.reply_len as usize;
+            if record_count > 0 && block.len() + rec_bytes + 4 > IDS_BLOCK_TARGET {
+                let block_crc = crc32c::crc32c(&block);
+                put_u32(&mut block, block_crc);
+                let block_len = block.len() as u32;
+                stream.write_body(&block)?;
+                index.push((first_id, last_id, block_offset, block_len, record_count));
+                block_offset += u64::from(block_len);
+                block.clear();
+                record_count = 0;
+            }
+            if record_count == 0 {
+                first_id = rec.id;
+            }
+            last_id = rec.id;
+            record_count += 1;
+            put_u128(&mut block, rec.id);
+            put_u128(&mut block, rec.command_hash);
+            put_u64(&mut block, rec.seq);
+            put_u32(&mut block, rec.reply_len);
+            let reply = &self.replies[rec.reply_start..rec.reply_start + rec.reply_len as usize];
+            block.extend_from_slice(reply);
+        }
+        if record_count > 0 {
+            let block_crc = crc32c::crc32c(&block);
+            put_u32(&mut block, block_crc);
+            let block_len = block.len() as u32;
+            stream.write_body(&block)?;
+            index.push((first_id, last_id, block_offset, block_len, record_count));
+            block_offset += u64::from(block_len);
+        }
+
+        let index_offset = block_offset;
+        let mut index_bytes = Vec::with_capacity(index.len() * IDS_INDEX_ENTRY + IDS_TRAILER);
+        for &(first, last, offset, len, count) in &index {
+            put_u128(&mut index_bytes, first);
+            put_u128(&mut index_bytes, last);
+            put_u64(&mut index_bytes, offset);
+            put_u32(&mut index_bytes, len);
+            put_u32(&mut index_bytes, count);
+        }
+        let index_crc = crc32c::crc32c(&index_bytes);
+        put_u64(&mut index_bytes, index_offset);
+        put_u32(&mut index_bytes, index.len() as u32);
+        put_u32(&mut index_bytes, index_crc);
+        stream.write_body(&index_bytes)?;
+
+        let mut head = Vec::with_capacity(IDS_HEADER);
+        put_u64(&mut head, IDS_MAGIC);
+        put_u64(&mut head, generation);
+        put_u64(&mut head, self.oldest);
+        put_u64(&mut head, self.newest);
+        put_u64(&mut head, self.records.len() as u64);
+        put_u64(&mut head, stream.body_len);
+        put_u64(&mut head, u64::from(version));
+        let head_crc = crc32c::crc32c(&head);
+        put_u32(&mut head, head_crc);
+        let _ = stream.finish_with_header(&head, flush)?;
+        Ok(())
     }
 }
 
 fn write_id_file<P: Program, D: Dir>(
     dir: &D,
     generation: u64,
-    ids: &IdFile,
+    ids: &mut IdFile,
     faults: Faults,
 ) -> io::Result<()> {
-    let mut file = dir.create("ids.tmp")?;
-    file.write_at(0, &ids.encode(generation, P::runtime_version()))?;
-    if !faults.id_file_no_flush {
-        file.flush()?;
-    }
+    let file = dir.create("ids.tmp")?;
+    ids.write_to(file, generation, P::runtime_version(), !faults.id_file_no_flush)?;
     dir.rename("ids.tmp", &ids_name(generation))
 }
 
-/// When the oldest and newest request IDs in an ID file were made.
-fn id_file_range<D: Dir>(dir: &D, generation: u64) -> Result<(u64, u64), OpenError> {
-    let mut file = dir.open(&ids_name(generation))?;
+struct IdHeader {
+    indexed: bool,
+    oldest: u64,
+    newest: u64,
+    count: u64,
+    body_len: u64,
+    version: u32,
+    file_len: u64,
+}
+
+fn parse_id_header(head: &[u8], generation: u64, file_len: u64) -> Result<IdHeader, OpenError> {
     let damaged = || OpenError::Corrupt(format!("ID file {generation} is damaged"));
-    if file.len()? < IDS_HEADER as u64 {
+    if head.len() < IDS_HEADER {
         return Err(damaged());
     }
-    let mut head = [0; IDS_HEADER];
-    file.read_at(0, &mut head)?;
-    let mut r = Reader::new(&head);
+    let mut r = Reader::new(&head[..IDS_HEADER]);
     let (magic, g, oldest, newest) = (r.u64(), r.u64(), r.u64(), r.u64());
-    let (_count, _len, _version, crc) = (r.u64(), r.u64(), r.u64(), r.u32());
+    let (count, body_len, version, crc) = (r.u64(), r.u64(), r.u64(), r.u32());
     if magic == Some(OLD_IDS_MAGIC) {
         return Err(OpenError::Corrupt(
             "it was made by an earlier version of dimeDB".into(),
         ));
     }
-    if magic != Some(IDS_MAGIC)
-        || g != Some(generation)
-        || crc != Some(crc32c::crc32c(&head[..IDS_HEADER - 4]))
-    {
+    let indexed = match magic {
+        Some(m) if m == IDS_MAGIC => true,
+        Some(m) if m == LEGACY_IDS_MAGIC_V2 => false,
+        _ => return Err(damaged()),
+    };
+    let (Some(oldest), Some(newest), Some(count), Some(body_len), Some(Ok(version))) = (
+        oldest,
+        newest,
+        count,
+        body_len,
+        version.map(u32::try_from),
+    ) else {
+        return Err(damaged());
+    };
+    if g != Some(generation) || crc != Some(crc32c::crc32c(&head[..IDS_HEADER - 4])) {
         return Err(damaged());
     }
-    Ok((oldest.unwrap_or(0), newest.unwrap_or(0)))
+    Ok(IdHeader {
+        indexed,
+        oldest,
+        newest,
+        count,
+        body_len,
+        version,
+        file_len,
+    })
 }
 
-/// Hands every record in an ID file to `each`.
-fn read_id_file<P: Program, D: Dir>(
+fn read_id_header_from_file(
+    file: &mut impl Disk,
+    generation: u64,
+) -> Result<IdHeader, OpenError> {
+    let damaged = || OpenError::Corrupt(format!("ID file {generation} is damaged"));
+    let file_len = file.len()?;
+    if file_len < IDS_HEADER as u64 {
+        return Err(damaged());
+    }
+    let mut head = [0u8; IDS_HEADER];
+    file.read_at(0, &mut head)?;
+    parse_id_header(&head, generation, file_len)
+}
+
+/// When the oldest and newest request IDs in an ID file were made.
+fn id_file_range<D: Dir>(dir: &D, generation: u64) -> Result<(u64, u64), OpenError> {
+    let mut file = dir.open(&ids_name(generation))?;
+    let head = read_id_header_from_file(&mut file, generation)?;
+    Ok((head.oldest, head.newest))
+}
+
+/// Hands every record in an ID file to `each`, skipping `P::Reply` decoding
+/// on `dimeids3` files whenever `version == P::runtime_version()` and
+/// `need_reply(id)` is false.
+fn read_id_file_with<P: Program, D: Dir>(
     dir: &D,
     generation: u64,
-    mut each: impl FnMut(u128, Recorded<P::Reply>),
+    mut need_reply: impl FnMut(u128) -> bool,
+    mut each: impl FnMut(u128, Option<Recorded<P::Reply>>),
 ) -> Result<(), OpenError> {
     let damaged = || OpenError::Corrupt(format!("ID file {generation} is damaged"));
     let bytes = read_whole(&mut dir.open(&ids_name(generation))?)?;
-    let mut r = Reader::new(&bytes);
-    let (magic, g, _oldest, _newest) = (r.u64(), r.u64(), r.u64(), r.u64());
-    let (count, len, version, _) = (r.u64(), r.u64(), r.u64(), r.u32());
-    let (Some(count), Some(len), Some(Ok(version))) = (count, len, version.map(u32::try_from))
-    else {
-        return Err(damaged());
-    };
-    let end = usize::try_from(len)
+    let head = parse_id_header(&bytes, generation, bytes.len() as u64)?;
+    let end = usize::try_from(head.body_len)
         .ok()
         .and_then(|len| IDS_HEADER.checked_add(len))
         .filter(|&end| end.checked_add(4).is_some_and(|total| total <= bytes.len()))
@@ -1462,30 +1996,104 @@ fn read_id_file<P: Program, D: Dir>(
     let expected_len = end
         .checked_add(4)
         .and_then(|n| n.checked_next_multiple_of(BLOCK));
-    if magic != Some(IDS_MAGIC)
-        || g != Some(generation)
-        || crc != Some(crc32c::crc32c(&bytes[..end]))
-        || expected_len != Some(bytes.len())
-    {
+    if crc != Some(crc32c::crc32c(&bytes[..end])) || expected_len != Some(bytes.len()) {
         return Err(damaged());
     }
-    if version > P::runtime_version() {
-        return Err(later::<P>(&format!("ID file {generation}"), version));
+    if head.version > P::runtime_version() {
+        return Err(later::<P>(&format!("ID file {generation}"), head.version));
     }
     let unreadable = || {
-        if version == P::runtime_version() {
+        if head.version == P::runtime_version() {
             damaged()
         } else {
-            cannot_read::<P>("replies", version)
+            cannot_read::<P>("replies", head.version)
         }
     };
-    let mut r = Reader::new(&bytes[IDS_HEADER..end]);
-    for _ in 0..count {
-        let (id, recorded) = read_record::<P>(&mut r, version).ok_or_else(unreadable)?;
-        each(id, recorded);
+    if !head.indexed {
+        let mut r = Reader::new(&bytes[IDS_HEADER..end]);
+        for _ in 0..head.count {
+            let (id, recorded) = read_record::<P>(&mut r, head.version).ok_or_else(unreadable)?;
+            each(id, Some(recorded));
+        }
+        if !r.is_empty() {
+            return Err(unreadable());
+        }
+        return Ok(());
     }
-    if !r.is_empty() {
-        return Err(unreadable());
+
+    if end < IDS_HEADER + IDS_TRAILER {
+        return Err(damaged());
+    }
+    let trailer_at = end - IDS_TRAILER;
+    let mut tr = Reader::new(&bytes[trailer_at..end]);
+    let (Some(index_offset), Some(num_blocks), Some(index_crc)) = (tr.u64(), tr.u32(), tr.u32())
+    else {
+        return Err(damaged());
+    };
+    let index_start = usize::try_from(index_offset).map_err(|_| damaged())?;
+    let index_len = (num_blocks as usize)
+        .checked_mul(IDS_INDEX_ENTRY)
+        .ok_or_else(damaged)?;
+    if index_start < IDS_HEADER || index_start.checked_add(index_len) != Some(trailer_at) {
+        return Err(damaged());
+    }
+    if crc32c::crc32c(&bytes[index_start..trailer_at]) != index_crc {
+        return Err(damaged());
+    }
+    let must_decode = head.version != P::runtime_version();
+    let mut ir = Reader::new(&bytes[index_start..trailer_at]);
+    let mut expected_block_start = IDS_HEADER;
+    let mut seen = 0u64;
+    for _ in 0..num_blocks {
+        let (Some(_first_id), Some(_last_id), Some(block_off), Some(block_len), Some(rec_count)) =
+            (ir.u128(), ir.u128(), ir.u64(), ir.u32(), ir.u32())
+        else {
+            return Err(damaged());
+        };
+        let b_start = usize::try_from(block_off).map_err(|_| damaged())?;
+        let b_len = block_len as usize;
+        if b_start != expected_block_start || b_len < 4 {
+            return Err(damaged());
+        }
+        let b_end = b_start.checked_add(b_len).ok_or_else(damaged)?;
+        if b_end > index_start {
+            return Err(damaged());
+        }
+        let payload_end = b_end - 4;
+        // Full-file `file_crc` already verified `bytes[..end]`, covering every
+        // block payload and its trailing `block_crc`; skip redundant per-block
+        // CRC recomputation on startup recovery.
+        let mut br = Reader::new(&bytes[b_start..payload_end]);
+        for _ in 0..rec_count {
+            let (Some(id), Some(command_hash), Some(seq), Some(reply_len)) =
+                (br.u128(), br.u128(), br.u64(), br.u32())
+            else {
+                return Err(damaged());
+            };
+            let raw_reply = br.take(reply_len as usize).ok_or_else(damaged)?;
+            seen += 1;
+            if must_decode || need_reply(id) {
+                let reply =
+                    decode_reply_exact::<P>(raw_reply, head.version).ok_or_else(unreadable)?;
+                each(
+                    id,
+                    Some(Recorded {
+                        command_hash,
+                        seq,
+                        reply,
+                    }),
+                );
+            } else {
+                each(id, None);
+            }
+        }
+        if !br.is_empty() {
+            return Err(damaged());
+        }
+        expected_block_start = b_end;
+    }
+    if expected_block_start != index_start || seen != head.count {
+        return Err(damaged());
     }
     Ok(())
 }
@@ -1497,6 +2105,117 @@ pub(crate) struct Image<P: Program> {
     /// The last change included.
     pub seq: u64,
     pub now_ms: u64,
+}
+
+/// Bounded streaming reader for `slice-*` files that verifies the running
+/// CRC32C against both the file's trailing checksum and the manifest's `crc`
+/// without buffering the entire slice file in RAM.
+fn load_slice_streaming<P: Program, D: Dir>(
+    dir: &D,
+    file: &StateFile,
+    state: &mut P::State,
+) -> Result<(), OpenError> {
+    let name = file.name();
+    let damaged = || OpenError::Corrupt(format!("{name} is damaged"));
+    let mut disk = match dir.open(&name) {
+        Ok(found) => found,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(OpenError::Corrupt(format!("{name} is missing")));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let file_len = disk.len()?;
+    if file_len != file.len || file_len < (SEALED_HEADER + 4) as u64 {
+        return Err(damaged());
+    }
+    let mut head = [0u8; SEALED_HEADER];
+    disk.read_at(0, &mut head)?;
+    let mut hr = Reader::new(&head);
+    let (Some(magic), Some(body_len)) = (hr.u64(), hr.u64()) else {
+        return Err(damaged());
+    };
+    if magic != STATE_MAGIC {
+        return Err(damaged());
+    }
+    let body_end = body_len
+        .checked_add(SEALED_HEADER as u64)
+        .filter(|&end| {
+            end.checked_add(4)
+                .and_then(|n| n.checked_next_multiple_of(BLOCK as u64))
+                == Some(file_len)
+        })
+        .ok_or_else(damaged)?;
+
+    let mut crc = crc32c::crc32c(&head);
+    let mut buf: Vec<u8> = Vec::with_capacity(SLICE_READ_BUF.min(body_len as usize).max(4096));
+    let mut pos = 0usize;
+    let mut file_off = SEALED_HEADER as u64;
+
+    let ensure = |disk: &mut D::File,
+                  buf: &mut Vec<u8>,
+                  pos: &mut usize,
+                  file_off: &mut u64,
+                  crc: &mut u32,
+                  need: usize|
+     -> Result<bool, OpenError> {
+        let avail = buf.len() - *pos;
+        if avail >= need {
+            return Ok(true);
+        }
+        let left_in_file = (body_end - *file_off) as usize;
+        if avail + left_in_file < need {
+            return Ok(false);
+        }
+        if *pos > 0 {
+            buf.copy_within(*pos.., 0);
+            buf.truncate(avail);
+            *pos = 0;
+        }
+        let target_cap = need.max(SLICE_READ_BUF).min(avail + left_in_file);
+        let to_read = (target_cap - avail).min(left_in_file);
+        let old_len = buf.len();
+        buf.resize(old_len + to_read, 0);
+        disk.read_at(*file_off, &mut buf[old_len..])?;
+        *crc = crc32c::crc32c_append(*crc, &buf[old_len..]);
+        *file_off += to_read as u64;
+        Ok(true)
+    };
+
+    while (buf.len() - pos) > 0 || file_off < body_end {
+        if !ensure(&mut disk, &mut buf, &mut pos, &mut file_off, &mut crc, 17)? {
+            return Err(damaged());
+        }
+        let mut ch = Reader::new(&buf[pos..pos + 17]);
+        let (Some(table), Some(rows), Some(chunk_len)) = (ch.u8(), ch.u64(), ch.u64()) else {
+            return Err(damaged());
+        };
+        pos += 17;
+        let chunk_len_usize = usize::try_from(chunk_len).map_err(|_| damaged())?;
+        if !ensure(
+            &mut disk,
+            &mut buf,
+            &mut pos,
+            &mut file_off,
+            &mut crc,
+            chunk_len_usize,
+        )? {
+            return Err(damaged());
+        }
+        let mut chunk = Reader::new(&buf[pos..pos + chunk_len_usize]);
+        state
+            .load_rows_bulk(table, rows, &mut chunk)
+            .filter(|_| chunk.is_empty())
+            .ok_or_else(damaged)?;
+        pos += chunk_len_usize;
+    }
+
+    let mut crc_bytes = [0u8; 4];
+    disk.read_at(body_end, &mut crc_bytes)?;
+    let stored_crc = u32::from_le_bytes(crc_bytes);
+    if stored_crc != crc || stored_crc != file.crc {
+        return Err(damaged());
+    }
+    Ok(())
 }
 
 /// Puts the rows of the state files a manifest lists into `state`, which must be
@@ -1516,9 +2235,8 @@ fn load_state<P: Program, D: Dir>(
         return Err(not_closed(&file.name(), file.version));
     }
     // A whole state replaces what is there, so it goes first.
-    let wholes = manifest.files.iter().filter(|f| f.whole);
-    let slices = manifest.files.iter().filter(|f| !f.whole);
-    for file in wholes.chain(slices) {
+    let mut loaded_slices = false;
+    for file in manifest.files.iter().filter(|f| f.whole) {
         let name = file.name();
         let damaged = || OpenError::Corrupt(format!("{name} is damaged"));
         let bytes = match dir.open(&name) {
@@ -1533,34 +2251,27 @@ fn load_state<P: Program, D: Dir>(
             .filter(|&(_, crc)| crc == file.crc && bytes.len() as u64 == file.len)
             .ok_or_else(damaged)?;
         let mut r = Reader::new(body);
-        if file.whole {
-            let read = if file.version == P::runtime_version() {
-                P::State::decode(&mut r)
-            } else {
-                P::upgrade_state(file.version, &mut r)
-            };
-            *state = read.filter(|_| r.is_empty()).ok_or_else(|| {
-                if file.version == P::runtime_version() {
-                    damaged()
-                } else {
-                    cannot_read::<P>("state", file.version)
-                }
-            })?;
+        let read = if file.version == P::runtime_version() {
+            P::State::decode(&mut r)
         } else {
-            while !r.is_empty() {
-                load_chunk(state, &mut r).ok_or_else(damaged)?;
+            P::upgrade_state(file.version, &mut r)
+        };
+        *state = read.filter(|_| r.is_empty()).ok_or_else(|| {
+            if file.version == P::runtime_version() {
+                damaged()
+            } else {
+                cannot_read::<P>("state", file.version)
             }
-        }
+        })?;
+    }
+    for file in manifest.files.iter().filter(|f| !f.whole) {
+        load_slice_streaming::<P, D>(dir, file, state)?;
+        loaded_slices = true;
+    }
+    if loaded_slices {
+        state.finish_bulk_load();
     }
     Ok(())
-}
-
-/// One chunk of a slice: the table, how many rows, how many bytes, the rows.
-fn load_chunk<S: Tables>(state: &mut S, r: &mut Reader<'_>) -> Option<()> {
-    let (table, rows, len) = (r.u8()?, r.u64()?, r.u64()?);
-    let mut chunk = Reader::new(r.take(usize::try_from(len).ok()?)?);
-    state.load_rows(table, rows, &mut chunk)?;
-    chunk.is_empty().then_some(())
 }
 
 /// Makes the writes held, in the order of their rows, which is easier on the
@@ -1581,90 +2292,243 @@ fn read_whole(file: &mut impl Disk) -> Result<Vec<u8>, OpenError> {
     Ok(bytes)
 }
 
-/// Searches one ID file for `request_id` after verifying its header range and
-/// checksum. Returns `Ok(None)` if the file was removed concurrently or its
-/// key-time range does not cover `time`.
-fn find_in_id_file<P: Program, D: Dir>(
+/// Searches one ID file for `request_id`, opening the file at most once and
+/// reading/CRC-checking only the single matching 4 KiB block on `dimeids3`.
+/// When `range_known` is true, the caller already checked `cache` and confirmed
+/// `time` falls within this file's cached `(oldest, newest)` range.
+fn find_in_id_file_cached<P: Program, D: Dir>(
     dir: &D,
     generation: u64,
     time: u64,
     request_id: u128,
+    cache: Option<&RwLock<IdFileCache>>,
+    range_known: bool,
 ) -> Result<Option<Recorded<P::Reply>>, OpenError> {
-    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
-    let (oldest, newest) = match id_file_range(dir, generation) {
-        Ok(range) => range,
-        Err(OpenError::Io(e)) if gone(&e) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if time < oldest || time > newest {
-        return Ok(None);
+    let mut cached = range_known;
+    if !cached
+        && let Some((oldest, newest)) = cache
+            .and_then(|c| c.read().ok())
+            .and_then(|c| c.ranges.get(&generation).copied())
+    {
+        cached = true;
+        if time < oldest || time > newest {
+            return Ok(None);
+        }
     }
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     let damaged = || OpenError::Corrupt(format!("ID file {generation} is damaged"));
     let mut file = match dir.open(&ids_name(generation)) {
         Ok(file) => file,
         Err(e) if gone(&e) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let bytes = match read_whole(&mut file) {
-        Ok(bytes) => bytes,
+    let head = match read_id_header_from_file(&mut file, generation) {
+        Ok(h) => h,
         Err(OpenError::Io(e)) if gone(&e) => return Ok(None),
         Err(e) => return Err(e),
     };
-    let mut r = Reader::new(&bytes);
-    let (magic, g, _oldest, _newest) = (r.u64(), r.u64(), r.u64(), r.u64());
-    let (count, len, version, _) = (r.u64(), r.u64(), r.u64(), r.u32());
-    let (Some(count), Some(len), Some(Ok(version))) = (count, len, version.map(u32::try_from))
+    if !cached
+        && let Some(c) = cache
+        && let Ok(mut guard) = c.write()
+    {
+        guard.ranges.insert(generation, (head.oldest, head.newest));
+    }
+    if time < head.oldest || time > head.newest || head.count == 0 {
+        return Ok(None);
+    }
+    let end = head
+        .body_len
+        .checked_add(IDS_HEADER as u64)
+        .filter(|&end| end.checked_add(4).is_some_and(|total| total <= head.file_len))
+        .ok_or_else(damaged)?;
+    let expected_len = end
+        .checked_add(4)
+        .and_then(|n| n.checked_next_multiple_of(BLOCK as u64));
+    if expected_len != Some(head.file_len) {
+        return Err(damaged());
+    }
+    if head.version > P::runtime_version() {
+        return Err(later::<P>(&format!("ID file {generation}"), head.version));
+    }
+    let unreadable = || {
+        if head.version == P::runtime_version() {
+            damaged()
+        } else {
+            cannot_read::<P>("replies", head.version)
+        }
+    };
+
+    if !head.indexed {
+        // Legacy `dimeids2` fallback on the already-open file handle.
+        let bytes = match read_whole(&mut file) {
+            Ok(bytes) => bytes,
+            Err(OpenError::Io(e)) if gone(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let end_usize = usize::try_from(end).map_err(|_| damaged())?;
+        if bytes.len() as u64 != head.file_len {
+            return Err(damaged());
+        }
+        let crc = Reader::new(&bytes[end_usize..]).u32();
+        if crc != Some(crc32c::crc32c(&bytes[..end_usize])) {
+            return Err(damaged());
+        }
+        let mut r = Reader::new(&bytes[IDS_HEADER..end_usize]);
+        for _ in 0..head.count {
+            let (id, recorded) = read_record::<P>(&mut r, head.version).ok_or_else(unreadable)?;
+            if id == request_id {
+                return Ok(Some(recorded));
+            }
+        }
+        if !r.is_empty() {
+            return Err(unreadable());
+        }
+        return Ok(None);
+    }
+
+    // Indexed `dimeids3`: read 16-byte trailer + CRC-verified block index,
+    // binary-search for the single 4 KiB block covering `request_id`, and
+    // read/CRC only that one block.
+    if end < (IDS_HEADER + IDS_TRAILER) as u64 {
+        return Err(damaged());
+    }
+    let trailer_at = end - IDS_TRAILER as u64;
+    let mut trailer = [0u8; IDS_TRAILER];
+    match file.read_at(trailer_at, &mut trailer) {
+        Ok(()) => {}
+        Err(e) if gone(&e) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let mut tr = Reader::new(&trailer);
+    let (Some(index_offset), Some(num_blocks), Some(index_crc)) = (tr.u64(), tr.u32(), tr.u32())
     else {
         return Err(damaged());
     };
-    let end = usize::try_from(len)
-        .ok()
-        .and_then(|len| IDS_HEADER.checked_add(len))
-        .filter(|&end| end.checked_add(4).is_some_and(|total| total <= bytes.len()))
+    let index_len = (num_blocks as u64)
+        .checked_mul(IDS_INDEX_ENTRY as u64)
         .ok_or_else(damaged)?;
-    let crc = Reader::new(&bytes[end..]).u32();
-    let expected_len = end
-        .checked_add(4)
-        .and_then(|n| n.checked_next_multiple_of(BLOCK));
-    if magic != Some(IDS_MAGIC)
-        || g != Some(generation)
-        || crc != Some(crc32c::crc32c(&bytes[..end]))
-        || expected_len != Some(bytes.len())
+    if index_offset < IDS_HEADER as u64 || index_offset.checked_add(index_len) != Some(trailer_at) {
+        return Err(damaged());
+    }
+    if num_blocks == 0 {
+        return Ok(None);
+    }
+    let index_len_usize = usize::try_from(index_len).map_err(|_| damaged())?;
+    let mut index_buf = vec![0u8; index_len_usize];
+    match file.read_at(index_offset, &mut index_buf) {
+        Ok(()) => {}
+        Err(e) if gone(&e) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    if crc32c::crc32c(&index_buf) != index_crc {
+        return Err(damaged());
+    }
+
+    let mut lo = 0usize;
+    let mut hi = num_blocks as usize;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let off = mid * IDS_INDEX_ENTRY;
+        let last_id = u128::from_le_bytes(index_buf[off + 16..off + 32].try_into().unwrap());
+        if last_id < request_id {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == num_blocks as usize {
+        return Ok(None);
+    }
+    let off = lo * IDS_INDEX_ENTRY;
+    let mut er = Reader::new(&index_buf[off..off + IDS_INDEX_ENTRY]);
+    let (Some(first_id), Some(_last_id), Some(block_off), Some(block_len), Some(rec_count)) =
+        (er.u128(), er.u128(), er.u64(), er.u32(), er.u32())
+    else {
+        return Err(damaged());
+    };
+    if request_id < first_id {
+        return Ok(None);
+    }
+    let b_len = block_len as usize;
+    if b_len < 4
+        || block_off < IDS_HEADER as u64
+        || block_off
+            .checked_add(u64::from(block_len))
+            .is_none_or(|b_end| b_end > index_offset)
     {
         return Err(damaged());
     }
-    if version > P::runtime_version() {
-        return Err(later::<P>(&format!("ID file {generation}"), version));
+    let mut block = vec![0u8; b_len];
+    match file.read_at(block_off, &mut block) {
+        Ok(()) => {}
+        Err(e) if gone(&e) => return Ok(None),
+        Err(e) => return Err(e.into()),
     }
-    let unreadable = || {
-        if version == P::runtime_version() {
-            damaged()
-        } else {
-            cannot_read::<P>("replies", version)
-        }
-    };
-    let mut r = Reader::new(&bytes[IDS_HEADER..end]);
-    for _ in 0..count {
-        let (id, recorded) = read_record::<P>(&mut r, version).ok_or_else(unreadable)?;
+    let payload_end = b_len - 4;
+    let stored_crc = Reader::new(&block[payload_end..])
+        .u32()
+        .ok_or_else(damaged)?;
+    if crc32c::crc32c(&block[..payload_end]) != stored_crc {
+        return Err(damaged());
+    }
+    let mut br = Reader::new(&block[..payload_end]);
+    for _ in 0..rec_count {
+        let (Some(id), Some(command_hash), Some(seq), Some(reply_len)) =
+            (br.u128(), br.u128(), br.u64(), br.u32())
+        else {
+            return Err(damaged());
+        };
+        let raw_reply = br.take(reply_len as usize).ok_or_else(damaged)?;
         if id == request_id {
-            return Ok(Some(recorded));
+            let reply =
+                decode_reply_exact::<P>(raw_reply, head.version).ok_or_else(unreadable)?;
+            return Ok(Some(Recorded {
+                command_hash,
+                seq,
+                reply,
+            }));
+        }
+        if id > request_id {
+            return Ok(None);
         }
     }
-    if !r.is_empty() {
-        return Err(unreadable());
+    if !br.is_empty() {
+        return Err(damaged());
     }
     Ok(None)
 }
 
-/// Like [`find`], returning the full [`Recorded`] entry (`command_hash`, `seq`,
-/// and `reply`). Searches compact `ids-*` files whose key-time range covers
-/// `request_id` first, and only scans `log-*` files that do not yet have an
-/// `ids-*` file.
-pub fn find_recorded<P: Program, D: Dir>(
+/// Like [`find_recorded`], reusing a shared [`IdFileCache`] to skip `dir.list()`
+/// and out-of-range `ids-*` files on cached cold hits.
+pub fn find_recorded_with_cache<P: Program, D: Dir>(
     dir: &D,
     request_id: u128,
     faults: Faults,
+    cache: Option<&RwLock<IdFileCache>>,
 ) -> Result<Option<Recorded<P::Reply>>, OpenError> {
+    let time = key_time(request_id);
+    // Fast path: check cached `ids-*` files whose `(oldest, newest)` range covers
+    // `time` directly without calling `dir.list()` (avoiding directory-inode
+    // contention with concurrent log rotation and pruning). Since `ids-*` files
+    // are immutable once created, a verified hit here is authoritative; misses
+    // fall through to the full directory scan below.
+    let mut already_checked: Vec<u64> = Vec::new();
+    if let Some(c) = cache
+        && let Ok(guard) = c.read()
+    {
+        for (&g, &(oldest, newest)) in guard.ranges.iter().rev() {
+            if time >= oldest && time <= newest {
+                already_checked.push(g);
+            }
+        }
+    }
+    for &g in &already_checked {
+        if let Some(found) = find_in_id_file_cached::<P, D>(dir, g, time, request_id, cache, true)?
+        {
+            return Ok(Some(found));
+        }
+    }
+
     let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     // Snapshot log generations BEFORE listing `ids-*`: any log pruned before
     // this point already has a durable `ids-*` file visible in step 2.
@@ -1683,9 +2547,31 @@ pub fn find_recorded<P: Program, D: Dir>(
     id_files.sort_unstable();
     let checked_ids: HashSet<u64> = id_files.iter().copied().collect();
 
-    let time = key_time(request_id);
-    for &g in id_files.iter().rev() {
-        if let Some(found) = find_in_id_file::<P, D>(dir, g, time, request_id)? {
+    // Filter remaining `id_files` under a single read lock.
+    let candidates: Vec<(u64, bool)> = if let Some(c) = cache
+        && let Ok(guard) = c.read()
+    {
+        id_files
+            .iter()
+            .rev()
+            .filter(|&&g| !already_checked.contains(&g))
+            .filter_map(|&g| match guard.ranges.get(&g).copied() {
+                Some((oldest, newest)) => (time >= oldest && time <= newest).then_some((g, true)),
+                None => Some((g, false)),
+            })
+            .collect()
+    } else {
+        id_files
+            .iter()
+            .rev()
+            .filter(|&&g| !already_checked.contains(&g))
+            .map(|&g| (g, false))
+            .collect()
+    };
+    for (g, range_known) in candidates {
+        if let Some(found) =
+            find_in_id_file_cached::<P, D>(dir, g, time, request_id, cache, range_known)?
+        {
             return Ok(Some(found));
         }
     }
@@ -1699,28 +2585,28 @@ pub fn find_recorded<P: Program, D: Dir>(
         let file = match dir.open(&log_name(g)) {
             Ok(file) => file,
             Err(e) if gone(&e) => {
-                if let Some(found) = find_in_id_file::<P, D>(dir, g, time, request_id)? {
+                if let Some(found) =
+                    find_in_id_file_cached::<P, D>(dir, g, time, request_id, cache, false)?
+                {
                     return Ok(Some(found));
                 }
                 continue;
             }
             Err(e) => return Err(e.into()),
         };
-        match Log::scan_until::<P, _>(file, faults, g, |entry| {
-            if entry.request_id == request_id {
-                ControlFlow::Break(Recorded {
-                    command_hash: entry.command_hash,
-                    seq: entry.seq,
-                    reply: entry.reply,
-                })
-            } else {
-                ControlFlow::Continue(())
+        match Log::find_request_id::<P>(file, faults, g, request_id) {
+            Ok(Some((command_hash, seq, reply))) => {
+                return Ok(Some(Recorded {
+                    command_hash,
+                    seq,
+                    reply,
+                }));
             }
-        }) {
-            Ok(Some(found)) => return Ok(Some(found)),
             Ok(None) => {}
             Err(OpenError::Io(e)) if gone(&e) => {
-                if let Some(found) = find_in_id_file::<P, D>(dir, g, time, request_id)? {
+                if let Some(found) =
+                    find_in_id_file_cached::<P, D>(dir, g, time, request_id, cache, false)?
+                {
                     return Ok(Some(found));
                 }
             }
@@ -1728,6 +2614,18 @@ pub fn find_recorded<P: Program, D: Dir>(
         }
     }
     Ok(None)
+}
+
+/// Like [`find`], returning the full [`Recorded`] entry (`command_hash`, `seq`,
+/// and `reply`). Searches compact `ids-*` files whose key-time range covers
+/// `request_id` first, and only scans `log-*` files that do not yet have an
+/// `ids-*` file.
+pub fn find_recorded<P: Program, D: Dir>(
+    dir: &D,
+    request_id: u128,
+    faults: Faults,
+) -> Result<Option<Recorded<P::Reply>>, OpenError> {
+    find_recorded_with_cache::<P, D>(dir, request_id, faults, None)
 }
 
 /// Where a request ID was recorded, and its reply, if a log or ID file holds
@@ -1768,21 +2666,38 @@ pub fn disk_use<D: Dir>(dir: &D) -> io::Result<u64> {
     Ok(total)
 }
 
-/// Fills a new file with zeros, so that later flushes change no file metadata,
-/// puts `header` at the front, and flushes it.
-fn zeroed<D: Dir>(dir: &D, name: &str, len: u64, header: &[u8]) -> io::Result<D::File> {
-    let mut file = dir.create(name)?;
-    let zeros = vec![0u8; (1 << 20).min(len as usize)];
-    let mut at = 0;
-    while at < len {
-        let n = (len - at).min(zeros.len() as u64) as usize;
-        file.write_at(at, &zeros[..n])?;
-        at += n as u64;
+/// Zeroes `[0..len)` of an open file, using `Disk::zero_range`
+/// (`fallocate(FALLOC_FL_ZERO_RANGE)` on Linux) when supported and falling back
+/// to writing from the static `ZEROS` buffer with async writeback throttling.
+fn zero_file_in_place<F: Disk>(file: &mut F, len: u64, header: &[u8]) -> io::Result<()> {
+    if !file.zero_range(0, len)? {
+        let mut at = 0u64;
+        let mut flushed_async = 0u64;
+        while at < len {
+            let n = (len - at).min(ZEROS.len() as u64) as usize;
+            file.write_at(at, &ZEROS[..n])?;
+            at += n as u64;
+            if at - flushed_async >= FLUSH_EVERY as u64 {
+                file.flush_range_async(flushed_async, at - flushed_async);
+                flushed_async = at;
+            }
+        }
     }
     if !header.is_empty() {
         file.write_at(0, header)?;
     }
     file.flush()?;
+    if len >= FLUSH_EVERY as u64 {
+        file.advise_dontneed(0, len);
+    }
+    Ok(())
+}
+
+/// Fills a new file with zeros, so that later flushes change no file metadata,
+/// puts `header` at the front, and flushes it.
+fn zeroed<D: Dir>(dir: &D, name: &str, len: u64, header: &[u8]) -> io::Result<D::File> {
+    let mut file = dir.create(name)?;
+    zero_file_in_place(&mut file, len, header)?;
     Ok(file)
 }
 
@@ -1805,6 +2720,9 @@ pub struct Store<D: Dir> {
     /// The newest time on disk, which recovery will start from.
     stored_ms: u64,
     opening: OpenTimes,
+    /// Shared `(oldest, newest)` range cache for `ids-*` files, pre-warmed
+    /// during recovery and shared between `house_loop` and cold lookups.
+    id_cache: Arc<RwLock<IdFileCache>>,
 }
 
 /// Where the time went in opening a database, in microseconds. Only measured
@@ -1935,13 +2853,15 @@ pub(crate) fn open_with_scope<P: Program, D: Dir + Clone + Send + Sync + 'static
         verify_schema::<P>(stored, &current)?;
     }
     let manifest = read_manifest(&dir)?;
+    let id_cache = Arc::new(RwLock::new(IdFileCache::default()));
     let mut ids = Ids::new(window);
     {
         let dir = dir.clone();
         let scope = scope.clone();
+        let id_cache = id_cache.clone();
         ids.set_loader(Arc::new(move |id| {
             let _g = scope.as_ref().map(|f| f());
-            find_recorded::<P, D>(&dir, id, faults)
+            find_recorded_with_cache::<P, D>(&dir, id, faults, Some(&id_cache))
         }));
     }
     let mut image = Image::<P> {
@@ -1989,31 +2909,52 @@ pub(crate) fn open_with_scope<P: Program, D: Dir + Clone + Send + Sync + 'static
     if let Some(m) = &manifest {
         let present: HashSet<u64> = names.iter().filter_map(|n| generation(n, "ids-")).collect();
         let horizon = image.ids.horizon();
+        let forget_ids = faults.forget_ids;
         if let Some(s) = image.ids.slice {
             let hot_cutoff = m.now_ms.saturating_sub(image.ids.hot_window_ms());
             // Stream ID files: buckets wholly older than `hot_cutoff` are loaded
             // directly into compact cold Bloom filters (~2 bytes/ID) without ever
-            // allocating hot `HashMap` entries; newer buckets go into hot RAM.
+            // allocating hot `HashMap` entries or decoding cold `P::Reply` values.
             let mut hot_records: Vec<(u128, Recorded<P::Reply>)> = Vec::new();
             for g in m.ids_from..from {
                 if !present.contains(&g) {
                     return Err(OpenError::Corrupt(format!("ID file {g} is missing")));
                 }
+                if faults.skip_id_files {
+                    continue;
+                }
+                let range = id_file_range(&dir, g)?;
+                if let Ok(mut guard) = id_cache.write() {
+                    guard.insert(g, range);
+                }
                 // Older ones are only there to be looked up.
-                if faults.skip_id_files || id_file_range(&dir, g)?.1 < horizon {
+                if range.1 < horizon {
                     continue;
                 }
                 let mut cold_buckets: BTreeMap<u64, Vec<u128>> = BTreeMap::new();
-                read_id_file::<P, D>(&dir, g, |id, recorded| {
-                    if faults.forget_ids || image.ids.past(id) {
-                        return;
-                    }
-                    if image.ids.group_end_time(id) <= hot_cutoff {
-                        cold_buckets.entry(key_time(id) / s).or_default().push(id);
-                    } else {
-                        hot_records.push((id, recorded));
-                    }
-                })?;
+                read_id_file_with::<P, D>(
+                    &dir,
+                    g,
+                    |id| {
+                        !forget_ids
+                            && key_time(id) >= horizon
+                            && (key_time(id) / s)
+                                .saturating_add(1)
+                                .saturating_mul(s)
+                                > hot_cutoff
+                    },
+                    |id, recorded| {
+                        if forget_ids || key_time(id) < horizon {
+                            return;
+                        }
+                        let group_end = (key_time(id) / s).saturating_add(1).saturating_mul(s);
+                        if group_end <= hot_cutoff {
+                            cold_buckets.entry(key_time(id) / s).or_default().push(id);
+                        } else if let Some(recorded) = recorded {
+                            hot_records.push((id, recorded));
+                        }
+                    },
+                )?;
                 for (group, keys) in cold_buckets {
                     image.ids.insert_cold_keys(group, &keys);
                 }
@@ -2033,17 +2974,34 @@ pub(crate) fn open_with_scope<P: Program, D: Dir + Clone + Send + Sync + 'static
                         if !present.contains(&g) {
                             return Err(OpenError::Corrupt(format!("ID file {g} is missing")));
                         }
-                        if faults.skip_id_files || id_file_range(&dir, g)?.1 < horizon {
+                        if faults.skip_id_files {
                             continue;
                         }
-                        read_id_file::<P, D>(&dir, g, |id, recorded| {
-                            if !faults.forget_ids {
-                                insert(id, recorded);
-                            }
-                        })?;
+                        let range = id_file_range(&dir, g)?;
+                        if let Ok(mut guard) = id_cache.write() {
+                            guard.insert(g, range);
+                        }
+                        if range.1 < horizon {
+                            continue;
+                        }
+                        read_id_file_with::<P, D>(
+                            &dir,
+                            g,
+                            |_| !forget_ids,
+                            |id, recorded| {
+                                if !forget_ids
+                                    && let Some(recorded) = recorded
+                                {
+                                    insert(id, recorded);
+                                }
+                            },
+                        )?;
                     }
                     Ok(())
                 })?;
+        }
+        if let Ok(mut guard) = id_cache.write() {
+            guard.min_kept = m.ids_from;
         }
     }
     times.id_files_us = micros(at);
@@ -2171,6 +3129,7 @@ pub(crate) fn open_with_scope<P: Program, D: Dir + Clone + Send + Sync + 'static
             kept_from,
             stored_ms: image.now_ms,
             opening: times,
+            id_cache,
         },
         image,
     })
@@ -2258,6 +3217,10 @@ impl<D: Dir> Store<D> {
         self.kept_from
     }
 
+    pub(crate) fn id_cache(&self) -> Arc<RwLock<IdFileCache>> {
+        self.id_cache.clone()
+    }
+
     /// Writes one batch, judged by times up to `time_ms`, and flushes it,
     /// starting a new log first if need be.
     pub fn append(
@@ -2274,6 +3237,29 @@ impl<D: Dir> Store<D> {
             self.rotate(first_seq)?;
         }
         self.log.append(first_seq, count, payload, time_ms)?;
+        self.stored_ms = self.stored_ms.max(time_ms);
+        Ok(())
+    }
+
+    /// Like [`Self::append`], stamping the frame header and padding directly
+    /// into `frame` (which already holds `FRAME_HEADER` reserved leading bytes
+    /// followed by the payload) to avoid copying the payload into `Log::frame_buf`.
+    pub(crate) fn append_in_place(
+        &mut self,
+        first_seq: u64,
+        count: u32,
+        frame: &mut Vec<u8>,
+        time_ms: u64,
+    ) -> io::Result<()> {
+        if self.is_poisoned() {
+            return Err(io::Error::other("an earlier write or flush failed"));
+        }
+        let payload_len = frame.len().saturating_sub(log::FRAME_HEADER);
+        if !self.log.fits(payload_len) {
+            self.rotate(first_seq)?;
+        }
+        self.log
+            .append_in_place(first_seq, count, frame, time_ms)?;
         self.stored_ms = self.stored_ms.max(time_ms);
         Ok(())
     }
@@ -2346,57 +3332,76 @@ pub struct Built {
     pub kept_from: u64,
 }
 
-/// Cached newest-ID timestamps for `ids-*` files, keyed by log generation.
-/// Kept by the housekeeper so it does not re-read the header of every retained
-/// ID file on each save.
-#[derive(Debug, Default)]
+/// Cached `(oldest, newest)` key-time ranges for `ids-*` files, keyed by log
+/// generation. Shared between the housekeeper and cold lookup paths so neither
+/// re-reads the header of every retained ID file.
+#[derive(Debug, Default, Clone)]
 pub struct IdFileCache {
-    newest: BTreeMap<u64, u64>,
+    ranges: BTreeMap<u64, (u64, u64)>,
+    min_kept: u64,
 }
 
-/// The ID files of these logs, each with when its newest ID was made.
+impl IdFileCache {
+    pub(crate) fn insert(&mut self, generation: u64, range: (u64, u64)) {
+        self.ranges.insert(generation, range);
+    }
+
+    pub(crate) fn merge_from(&mut self, other: &IdFileCache) {
+        for (&g, &range) in &other.ranges {
+            self.ranges.insert(g, range);
+        }
+        if other.min_kept > self.min_kept {
+            self.min_kept = other.min_kept;
+            self.ranges.retain(|&g, _| g >= self.min_kept);
+        }
+    }
+}
+
+/// The ID files of these logs, each with `(generation, oldest, newest)`.
 fn id_file_ranges<D: Dir>(
     dir: &D,
     logs: Range<u64>,
     mut cache: Option<&mut IdFileCache>,
-) -> Result<Vec<(u64, u64)>, OpenError> {
+) -> Result<Vec<(u64, u64, u64)>, OpenError> {
     let mut out = Vec::with_capacity((logs.end - logs.start) as usize);
     for g in logs {
-        let newest = if let Some(cached) = cache.as_ref().and_then(|c| c.newest.get(&g).copied()) {
-            cached
-        } else {
-            let newest = id_file_range(dir, g)?.1;
-            if let Some(c) = cache.as_deref_mut() {
-                c.newest.insert(g, newest);
-            }
-            newest
-        };
-        out.push((g, newest));
+        let (oldest, newest) =
+            if let Some(cached) = cache.as_ref().and_then(|c| c.ranges.get(&g).copied()) {
+                cached
+            } else {
+                let range = id_file_range(dir, g)?;
+                if let Some(c) = cache.as_deref_mut() {
+                    c.ranges.insert(g, range);
+                }
+                range
+            };
+        out.push((g, oldest, newest));
     }
     Ok(out)
 }
 
 /// Reads the closed logs `logs`, which follow change `seq`, and writes each
-/// one's ID file, noting it in `files`. Returns the last change in them, having
-/// checked that the next log starts where they end, and the newest time their
-/// frames record.
+/// one's ID file, noting `(generation, oldest, newest)` in `files`. Uses
+/// [`Log::scan_ids`] so `dimedb03` logs avoid decoding `Write<P>` or `P::Reply`.
 fn read_closed_logs<P: Program, D: Dir>(
     dir: &D,
     logs: Range<u64>,
     mut seq: u64,
     faults: Faults,
-    files: &mut Vec<(u64, u64)>,
+    files: &mut Vec<(u64, u64, u64)>,
 ) -> Result<(u64, u64), OpenError> {
     let mut time_ms = 0;
     for g in logs.clone() {
         let file = dir.open(&log_name(g))?;
         let mut ids = IdFile::new();
-        let (log, next) =
-            Log::open::<P>(file, faults, g, seq + 1, false, |entry| ids.push(&entry))?;
+        let (next, log_time) =
+            Log::scan_ids::<P>(file, faults, g, seq + 1, |entry_seq, req_id, cmd_hash, reply| {
+                ids.push_raw(req_id, cmd_hash, entry_seq, reply);
+            })?;
         seq = next - 1;
-        time_ms = time_ms.max(log.time_ms());
-        write_id_file::<P, D>(dir, g, &ids, faults)?;
-        files.push((g, ids.newest));
+        time_ms = time_ms.max(log_time);
+        write_id_file::<P, D>(dir, g, &mut ids, faults)?;
+        files.push((g, ids.oldest, ids.newest));
     }
     // The next log says where it starts. If the closed logs do not reach that
     // far, something is lost, and they must not be removed.
@@ -2424,8 +3429,8 @@ fn take_in<P: Program, D: Dir>(
     mut cache: Option<&mut IdFileCache>,
 ) -> Result<Manifest, OpenError> {
     let window = limits.retry_window_ms;
-    // With a window, the ID files it may rely on, and when the newest ID in each
-    // was made.
+    // With a window, the ID files it may rely on, and when the oldest/newest ID
+    // in each was made.
     let mut files = match window {
         Some(_) => id_file_ranges(dir, last.ids_from..last.generation, cache.as_deref_mut())?,
         None => Vec::new(),
@@ -2434,8 +3439,8 @@ fn take_in<P: Program, D: Dir>(
     let logs = last.generation..up_to;
     let (seq, time_ms) = read_closed_logs::<P, D>(dir, logs, last.seq, faults, &mut files)?;
     if let Some(c) = cache.as_deref_mut() {
-        for &(g, newest) in &files[existing..] {
-            c.newest.insert(g, newest);
+        for &(g, oldest, newest) in &files[existing..] {
+            c.ranges.insert(g, (oldest, newest));
         }
     }
     let now_ms = last.now_ms.max(time_ms);
@@ -2472,10 +3477,11 @@ fn take_in<P: Program, D: Dir>(
     let needed = kept_from.min(horizon);
     next.ids_from = files
         .iter()
-        .find(|&&(_, newest)| newest >= needed)
-        .map_or(up_to, |&(g, _)| g);
+        .find(|&&(_, _, newest)| newest >= needed)
+        .map_or(up_to, |&(g, _, _)| g);
     if let Some(c) = cache {
-        c.newest.retain(|&g, _| g >= next.ids_from);
+        c.min_kept = next.ids_from;
+        c.ranges.retain(|&g, _| g >= next.ids_from);
     }
     next.window = window;
     next.horizon = horizon;
@@ -2494,7 +3500,7 @@ fn write_manifest<D: Dir>(dir: &D, manifest: &Manifest, faults: Faults) -> Resul
     let flush = !faults.manifest_no_flush;
     write_file(dir, "manifest.tmp", MANIFEST, &bytes, flush)?;
     if faults.prune_early {
-        remove_unneeded(dir, faults, &mut |_| {})?;
+        remove_unneeded(dir, None, faults, &mut |_| {})?;
     }
     dir.sync()?;
     Ok(())
@@ -2685,6 +3691,111 @@ impl<P: Program> Slicer<P> {
         self.done
     }
 
+    /// Streams the step's rows directly from an immutable `state` snapshot to
+    /// `slice.tmp` -> `slice-{generation}` using a single B-tree cursor per
+    /// table and running CRC32C (zero `self.parts` buffering, zero per-chunk
+    /// root re-seeking). Returns `Some((len, crc))` if a slice file was written,
+    /// or `None` for a refresh-only step.
+    pub fn stream_snapshot<D: Dir>(
+        &mut self,
+        dir: &D,
+        state: &P::State,
+        seq: u64,
+    ) -> Result<Option<(u64, u32)>, OpenError> {
+        if self.done {
+            return Ok(None);
+        }
+        let tags = P::State::TAGS;
+        let mut wanted = *self.wanted.get_or_insert_with(|| {
+            self.seq = seq;
+            let rows: u64 = tags.iter().map(|&t| state.rows_in(t) as u64).sum();
+            self.total = rows;
+            if self.all {
+                return u64::MAX;
+            }
+            let logs = self.generation - self.last.generation;
+            let share = (u128::from(rows) * u128::from(logs))
+                .div_ceil(u128::from(self.policy.pass_logs.max(1)));
+            let grown = rows.saturating_sub(self.last.rows);
+            let share = u64::try_from(share).unwrap_or(u64::MAX);
+            share.saturating_add(grown).min(rows).max(1)
+        });
+        if self.faults.slice_last_seq {
+            self.seq = seq;
+        }
+        let mut writer = StreamDisk::new(dir.create("slice.tmp")?, SEALED_HEADER);
+        let mut row_buf: Vec<u8> = Vec::new();
+        let chunk_rows = self.policy.chunk_rows.max(1);
+        let round = tags.len() + usize::from(!self.all);
+
+        while !self.done {
+            let table = self.cursor.table;
+            let mut emitted_any = false;
+            let mut table_rows = 0u64;
+            let mut chunks_added = 0u64;
+            let (rows, last, end) = state
+                .copy_rows_streaming(
+                    table,
+                    self.cursor.after.as_deref(),
+                    wanted,
+                    chunk_rows,
+                    &mut row_buf,
+                    &mut |in_chunk, bytes| {
+                        let mut hdr = [0u8; 17];
+                        hdr[0] = table;
+                        hdr[1..9].copy_from_slice(&(in_chunk as u64).to_le_bytes());
+                        hdr[9..17].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+                        writer.write_body(&hdr)?;
+                        writer.write_body(bytes)?;
+                        emitted_any = true;
+                        table_rows += in_chunk as u64;
+                        chunks_added += 1;
+                        Ok(())
+                    },
+                )?
+                .expect("the cursor is in a table, at one of its keys");
+            debug_assert_eq!(rows, table_rows);
+            if !emitted_any {
+                let mut hdr = [0u8; 17];
+                hdr[0] = table;
+                writer.write_body(&hdr)?;
+                chunks_added += 1;
+            }
+            self.rows += rows;
+            self.chunks += chunks_added;
+
+            let pass = self.cursor.pass;
+            let upto = last.clone().filter(|_| !end);
+            match self.pieces.last_mut() {
+                Some(piece) if piece.pass == pass && piece.table == table => piece.upto = upto,
+                _ => self.pieces.push(Piece { pass, table, upto }),
+            }
+            if end {
+                self.ends += 1;
+                self.bound = None;
+                match tags.iter().find(|&&t| t > table) {
+                    Some(&next) => self.cursor.table = next,
+                    None => {
+                        self.cursor.pass += 1;
+                        self.cursor.begun = self.generation;
+                        self.cursor.table = tags[0];
+                    }
+                }
+                self.cursor.after = None;
+            } else {
+                self.cursor.after = last;
+            }
+            wanted = wanted.saturating_sub(rows);
+            self.wanted = Some(wanted);
+            self.done = wanted == 0 || self.ends >= round;
+        }
+
+        let flush = !self.faults.snapshot_no_flush;
+        let name = slice_name(self.generation);
+        let (len, crc) = writer.finish_sealed(dir, STATE_MAGIC, "slice.tmp", &name, flush)?;
+        Ok(Some((len, crc)))
+    }
+
     /// Writes the rows copied, the ID files of the logs closed since the last
     /// step, and the manifest that lists them. `limits` must be those the
     /// database was opened with, and `times` from its writer.
@@ -2701,6 +3812,29 @@ impl<P: Program> Slicer<P> {
     pub fn finish_with_cache<D: Dir>(
         self,
         dir: &D,
+        limits: &Limits,
+        times: Times,
+        id_cache: Option<&mut IdFileCache>,
+    ) -> Result<Built, OpenError> {
+        self.finish_inner(dir, None, limits, times, id_cache)
+    }
+
+    /// Finishes a step whose rows were already streamed by [`Self::stream_snapshot`].
+    pub fn finish_streamed_with_cache<D: Dir>(
+        self,
+        dir: &D,
+        streamed: Option<(u64, u32)>,
+        limits: &Limits,
+        times: Times,
+        id_cache: Option<&mut IdFileCache>,
+    ) -> Result<Built, OpenError> {
+        self.finish_inner(dir, streamed, limits, times, id_cache)
+    }
+
+    fn finish_inner<D: Dir>(
+        self,
+        dir: &D,
+        streamed: Option<(u64, u32)>,
         limits: &Limits,
         times: Times,
         id_cache: Option<&mut IdFileCache>,
@@ -2722,18 +3856,19 @@ impl<P: Program> Slicer<P> {
             next.version = self.last.version;
             next.tags = self.last.tags.clone();
         } else {
-            let mut bytes = sealed(STATE_MAGIC);
-            let len: usize = self.parts.iter().map(Vec::len).sum();
-            // Room for the checksum and the padding too.
-            bytes.reserve_exact(len + 2 * BLOCK);
-            // Each chunk is freed once it is in.
-            for part in self.parts {
-                bytes.extend_from_slice(&part);
-            }
-            let crc = seal(&mut bytes);
-            let flush = !faults.snapshot_no_flush;
-            let name = slice_name(self.generation);
-            write_file(dir, "slice.tmp", &name, &bytes, flush)?;
+            let (slice_len, crc) = match streamed {
+                Some(already) => already,
+                None => {
+                    let flush = !faults.snapshot_no_flush;
+                    let name = slice_name(self.generation);
+                    let mut writer = StreamDisk::new(dir.create("slice.tmp")?, SEALED_HEADER);
+                    // Stream each chunk directly to `slice.tmp` without double-buffering.
+                    for part in self.parts {
+                        writer.write_body(&part)?;
+                    }
+                    writer.finish_sealed(dir, STATE_MAGIC, "slice.tmp", &name, flush)?
+                }
+            };
             if self.all {
                 next.files.clear();
             }
@@ -2752,13 +3887,13 @@ impl<P: Program> Slicer<P> {
                 whole: false,
                 generation: self.generation,
                 version: P::runtime_version(),
-                len: bytes.len() as u64,
+                len: slice_len,
                 crc,
                 seq: self.seq,
                 from_log: self.generation,
                 pieces: self.pieces,
             });
-            built.bytes = bytes.len() as u64;
+            built.bytes = slice_len;
             built.rows = self.rows;
             built.chunks = self.chunks;
         }
@@ -3150,15 +4285,28 @@ fn finish<B: Dir>(to: &B, mut file: B::File, name: &str, faults: Faults) -> io::
 /// found it there. Before removing anything, tells `note` from when the
 /// manifest keeps request IDs on record.
 pub fn prune<D: Dir>(dir: &D, faults: Faults, note: &mut dyn FnMut(u64)) -> Result<(), OpenError> {
-    if remove_unneeded(dir, faults, note)? {
+    prune_with_recycle(dir, None, faults, note)
+}
+
+/// Like [`prune`], optionally recycling one unneeded `log-*` file of size
+/// `recycle_log_size` into `spare` (reusing its allocated extents) when `spare`
+/// is missing.
+pub fn prune_with_recycle<D: Dir>(
+    dir: &D,
+    recycle_log_size: Option<u64>,
+    faults: Faults,
+    note: &mut dyn FnMut(u64),
+) -> Result<(), OpenError> {
+    if remove_unneeded(dir, recycle_log_size.map(whole_blocks), faults, note)? {
         dir.sync()?;
     }
     Ok(())
 }
 
-/// [`prune`] without the sync. Says whether anything was removed.
+/// [`prune`] without the sync. Says whether anything was removed or recycled.
 fn remove_unneeded<D: Dir>(
     dir: &D,
+    recycle_log_size: Option<u64>,
     faults: Faults,
     note: &mut dyn FnMut(u64),
 ) -> Result<bool, OpenError> {
@@ -3174,24 +4322,55 @@ fn remove_unneeded<D: Dir>(
     };
     let from = manifest.logs_from();
     let listed: HashSet<String> = manifest.files.iter().map(StateFile::name).collect();
-    let mut removed = false;
-    for name in dir.list()? {
+    let names = dir.list()?;
+    let mut need_spare = if let Some(want_size) = recycle_log_size {
+        match dir.open(SPARE) {
+            Ok(mut f) => f.len()? != want_size,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        false
+    };
+    let mut changed = false;
+    for name in names {
         let state = generation(&name, "slice-").or_else(|| generation(&name, "whole-"));
-        let unneeded = if state.is_some() {
-            !listed.contains(&name)
+        if state.is_some() {
+            if !listed.contains(&name) {
+                dir.remove(&name)?;
+                changed = true;
+            }
         } else if let Some(g) = generation(&name, "log-") {
-            g < from
-        } else if let Some(g) = generation(&name, "ids-") {
-            g < ids_from
-        } else {
-            false
-        };
-        if unneeded {
+            if g < from {
+                if need_spare
+                    && let Some(want_size) = recycle_log_size
+                    && let Ok(mut f) = dir.open(&name)
+                    && f.len().ok() == Some(want_size)
+                {
+                    drop(f);
+                    // Recycle the pre-allocated log file into `spare.tmp`,
+                    // zero in place (O(1) via `FALLOC_FL_ZERO_RANGE` on Linux),
+                    // flush, and rename to `spare`.
+                    dir.rename(&name, "spare.tmp")?;
+                    let mut recycled = dir.open("spare.tmp")?;
+                    zero_file_in_place(&mut recycled, want_size, &[])?;
+                    drop(recycled);
+                    dir.rename("spare.tmp", SPARE)?;
+                    need_spare = false;
+                    changed = true;
+                } else {
+                    dir.remove(&name)?;
+                    changed = true;
+                }
+            }
+        } else if let Some(g) = generation(&name, "ids-")
+            && g < ids_from
+        {
             dir.remove(&name)?;
-            removed = true;
+            changed = true;
         }
     }
-    Ok(removed)
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -3392,5 +4571,176 @@ mod tests {
         assert_eq!(ids.len(), 0);
         assert_eq!(ids.cold_len(), 0);
         assert_eq!(ids.bloom_bytes(), 0);
+    }
+
+    #[test]
+    fn dimeids3_block_index_lookup_cache_and_corruption_detection() {
+        use crate::app::{App, Reply};
+        use crate::disk::FileDir;
+
+        let path = std::env::temp_dir().join(format!(
+            "dimedb-test-dimeids3-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let dir = FileDir::open(&path).unwrap();
+        let id_of = |t: u64, n: u64| (u128::from(t) << 80) | u128::from(n);
+        let mut id_file = IdFile::new();
+        const N: u64 = 3_000;
+        // Insert out of order so sorting + multi-block splitting is exercised.
+        let mut raw_reply = Vec::new();
+        for i in (0..N).rev() {
+            let t = 10_000 + (i / 10);
+            let req = id_of(t, i * 2);
+            raw_reply.clear();
+            Reply::Balance(i).encode(&mut raw_reply);
+            id_file.push_raw(req, u128::from(i) * 13, i + 1, &raw_reply);
+        }
+        write_id_file::<App, _>(&dir, 0, &mut id_file, Faults::default()).unwrap();
+
+        let cache = RwLock::new(IdFileCache::default());
+        // Verify exact hits across first, middle, block-boundary, and last IDs.
+        for i in [0, 1, 50, 77, 511, 512, 1499, 2500, N - 2, N - 1] {
+            let req = id_of(10_000 + (i / 10), i * 2);
+            let got = find_recorded_with_cache::<App, _>(&dir, req, Faults::default(), Some(&cache))
+                .unwrap()
+                .expect("record must exist");
+            assert_eq!(got.seq, i + 1);
+            assert_eq!(got.command_hash, u128::from(i) * 13);
+            assert_eq!(got.reply, Reply::Balance(i));
+        }
+        // Cache should now hold generation 0's exact range.
+        assert_eq!(
+            cache.read().unwrap().ranges.get(&0).copied(),
+            Some((10_000, 10_000 + ((N - 1) / 10)))
+        );
+
+        // Verify misses: before range, after range, and odd gaps inside blocks.
+        for miss in [
+            id_of(9_999, 1),
+            id_of(20_000, 1),
+            id_of(10_000, 1),
+            id_of(10_150, 3001),
+        ] {
+            assert!(
+                find_recorded_with_cache::<App, _>(&dir, miss, Faults::default(), Some(&cache))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // Flip one byte inside the first data block: lookup in that block must report Corrupt.
+        let id_path = path.join(ids_name(0));
+        let mut bytes = std::fs::read(&id_path).unwrap();
+        let orig = bytes.clone();
+        bytes[IDS_HEADER + 10] ^= 0x01;
+        std::fs::write(&id_path, &bytes).unwrap();
+        let first_req = id_of(10_000, 0);
+        assert!(matches!(
+            find_recorded_with_cache::<App, _>(&dir, first_req, Faults::default(), Some(&cache)),
+            Err(OpenError::Corrupt(_))
+        ));
+
+        // Restore and flip one byte inside the block index: lookup must report Corrupt.
+        let mut bytes = orig;
+        let head = parse_id_header(&bytes, 0, bytes.len() as u64).unwrap();
+        let end = IDS_HEADER + head.body_len as usize;
+        bytes[end - IDS_TRAILER - 4] ^= 0x80;
+        std::fs::write(&id_path, &bytes).unwrap();
+        assert!(matches!(
+            find_recorded_with_cache::<App, _>(&dir, first_req, Faults::default(), Some(&cache)),
+            Err(OpenError::Corrupt(_))
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn dimeids2_legacy_id_file_still_reads_and_searches() {
+        use crate::app::{App, Reply};
+        use crate::disk::FileDir;
+
+        let path = std::env::temp_dir().join(format!(
+            "dimedb-test-dimeids2-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let dir = FileDir::open(&path).unwrap();
+        let req = (12_345u128 << 80) | 99;
+        let mut body = Vec::new();
+        put_u128(&mut body, req);
+        put_u128(&mut body, 0xABCD);
+        put_u64(&mut body, 42);
+        Reply::Balance(777).encode(&mut body);
+
+        let mut out = Vec::new();
+        put_u64(&mut out, LEGACY_IDS_MAGIC_V2);
+        put_u64(&mut out, 0);
+        put_u64(&mut out, 12_345);
+        put_u64(&mut out, 12_345);
+        put_u64(&mut out, 1);
+        put_u64(&mut out, body.len() as u64);
+        put_u64(&mut out, u64::from(App::runtime_version()));
+        let head_crc = crc32c::crc32c(&out);
+        put_u32(&mut out, head_crc);
+        out.extend_from_slice(&body);
+        let file_crc = crc32c::crc32c(&out);
+        put_u32(&mut out, file_crc);
+        out.resize(out.len().next_multiple_of(BLOCK), 0);
+        std::fs::write(path.join(ids_name(0)), &out).unwrap();
+
+        let mut read_count = 0;
+        read_id_file_with::<App, _>(&dir, 0, |_| true, |id, rec| {
+            let rec = rec.unwrap();
+            assert_eq!(id, req);
+            assert_eq!(rec.seq, 42);
+            assert_eq!(rec.reply, Reply::Balance(777));
+            read_count += 1;
+        })
+        .unwrap();
+        assert_eq!(read_count, 1);
+
+        let found = find_recorded::<App, _>(&dir, req, Faults::default())
+            .unwrap()
+            .expect("legacy dimeids2 lookup must succeed");
+        assert_eq!(found.seq, 42);
+        assert_eq!(found.reply, Reply::Balance(777));
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn stream_disk_matches_sealed_across_block_boundaries() {
+        use crate::disk::FileDir;
+
+        let path = std::env::temp_dir().join(format!(
+            "dimedb-test-stream-disk-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let dir = FileDir::open(&path).unwrap();
+
+        // Exercise empty, sub-block, exact-block CRC split (4076, 4078, 4080),
+        // and multi-block (> STREAM_BUF) payloads.
+        for body_len in [0usize, 1, 17, 4075, 4076, 4077, 4078, 4080, 4081, 10_000, 300_000] {
+            let body: Vec<u8> = (0..body_len).map(|i| (i * 31 + 7) as u8).collect();
+            let mut expected = sealed(STATE_MAGIC);
+            expected.extend_from_slice(&body);
+            let expected_crc = seal(&mut expected);
+
+            let mut stream = StreamDisk::new(dir.create("s.tmp").unwrap(), SEALED_HEADER);
+            for chunk in body.chunks(777) {
+                stream.write_body(chunk).unwrap();
+            }
+            let (len, crc) = stream
+                .finish_sealed(&dir, STATE_MAGIC, "s.tmp", "s.out", true)
+                .unwrap();
+            assert_eq!(len, expected.len() as u64, "len mismatch at {body_len}");
+            assert_eq!(crc, expected_crc, "crc mismatch at {body_len}");
+            let actual = std::fs::read(path.join("s.out")).unwrap();
+            assert_eq!(actual, expected, "bytes mismatch at {body_len}");
+        }
+        let _ = std::fs::remove_dir_all(&path);
     }
 }

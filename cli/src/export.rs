@@ -256,6 +256,10 @@ fn reconstruct_snapshot(
                 let _now_ms = r.u64().ok_or("truncated entry now_ms")?;
                 let _req_id = r.u128().ok_or("truncated entry request_id")?;
                 let _cmd_hash = r.u128().ok_or("truncated entry cmd_hash")?;
+                if frame.framed {
+                    let _changes_bytes = r.u32().ok_or("truncated entry changes_bytes")?;
+                    let _reply_bytes = r.u32().ok_or("truncated entry reply_bytes")?;
+                }
                 let change_count = r.u32().ok_or("truncated change count")?;
                 let apply = seq > raw.cover_seq;
                 for _ in 0..change_count {
@@ -425,6 +429,10 @@ pub fn export_feed_jsonl(
                 let now_ms = r.u64().ok_or("truncated entry now_ms")?;
                 let req_id = r.u128().ok_or("truncated entry request_id")?;
                 let _cmd_hash = r.u128().ok_or("truncated entry cmd_hash")?;
+                if frame.framed {
+                    let _changes_bytes = r.u32().ok_or("truncated entry changes_bytes")?;
+                    let _reply_bytes = r.u32().ok_or("truncated entry reply_bytes")?;
+                }
                 let change_count = r.u32().ok_or("truncated change count")?;
                 let mut changes_json = Vec::with_capacity(change_count as usize);
                 for _ in 0..change_count {
