@@ -35,7 +35,6 @@
 //! rows, does: raise [`crate::Program::VERSION`].
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::fmt::{self, Debug};
 use std::marker::PhantomData;
 use std::ops;
@@ -97,6 +96,10 @@ impl<K: Decode, V: Decode> Decode for Row<K, V> {
 pub trait IndexBy<V> {
     type Key: Ord + Clone + Debug + Send + Sync + Encode + Decode + 'static;
 
+    /// False for [`NoIndex`] so tables without secondary indexes skip cloning
+    /// overwritten values on Copy-on-Write updates and skip index bookkeeping.
+    const HAS_INDEX: bool = true;
+
     /// The key a row is found under, if any.
     fn key(row: &V) -> Option<Self::Key>;
 }
@@ -108,6 +111,8 @@ pub struct NoIndex;
 impl<V> IndexBy<V> for NoIndex {
     type Key = ();
 
+    const HAS_INDEX: bool = false;
+
     fn key(_: &V) -> Option<()> {
         None
     }
@@ -116,10 +121,12 @@ impl<V> IndexBy<V> for NoIndex {
 /// Rows of `V` by key `K`, in key order, and found by `I` too.
 ///
 /// Backed by an `Arc`-node Copy-on-Write B+-tree: cloning a table is O(1) and
-/// shares all untouched nodes in RAM until a path is mutated.
+/// shares all untouched nodes in RAM until a path is mutated. Secondary indexes
+/// are stored as a flat composite `CowBTreeSet<(I::Key, K)>` rather than a
+/// nested tree of sets.
 pub struct Table<K, V, I: IndexBy<V> = NoIndex> {
     rows: CowBTreeMap<K, V>,
-    index: CowBTreeMap<I::Key, CowBTreeSet<K>>,
+    index: CowBTreeSet<(I::Key, K)>,
     by: PhantomData<fn() -> I>,
 }
 
@@ -127,7 +134,7 @@ impl<K: Ord + Clone, V, I: IndexBy<V>> Table<K, V, I> {
     pub fn new() -> Self {
         Table {
             rows: CowBTreeMap::new(),
-            index: CowBTreeMap::new(),
+            index: CowBTreeSet::new(),
             by: PhantomData,
         }
     }
@@ -167,12 +174,11 @@ impl<K: Ord + Clone, V, I: IndexBy<V>> Table<K, V, I> {
     }
 
     /// The rows the index files under `key`, in key order.
-    pub fn find(&self, key: &I::Key) -> impl Iterator<Item = (&K, &V)> {
+    pub fn find<'a>(&'a self, key: &'a I::Key) -> impl Iterator<Item = (&'a K, &'a V)> {
         self.index
-            .get(key)
-            .into_iter()
-            .flat_map(|keys| keys.iter())
-            .map(|k| (k, self.rows.get(k).expect("indexed row missing")))
+            .range_by(move |(ik, _)| ik.cmp(key))
+            .take_while(move |(ik, _)| ik == key)
+            .map(|(_, k)| (k, self.rows.get(k).expect("indexed row missing")))
     }
 
     /// Puts a row in place of any with its key. A running database changes
@@ -181,19 +187,21 @@ impl<K: Ord + Clone, V, I: IndexBy<V>> Table<K, V, I> {
     where
         V: Clone,
     {
-        let filed = I::key(&value);
-        let copy = filed.as_ref().map(|_| key.clone());
-        if let Some(old) = self.rows.insert(key.clone(), value) {
-            self.unindex(&key, &old);
+        if !I::HAS_INDEX {
+            self.rows.insert_discard(key, value);
+            return;
         }
-        if let (Some(filed), Some(key)) = (filed, copy) {
-            if let Some(keys) = self.index.get_mut(&filed) {
-                keys.insert(key);
-            } else {
-                let mut set = CowBTreeSet::new();
-                set.insert(key);
-                self.index.insert(filed, set);
-            }
+        let new_filed = I::key(&value);
+        let old = self.rows.insert(key.clone(), value);
+        let old_filed = old.as_ref().and_then(I::key);
+        if old_filed == new_filed {
+            return;
+        }
+        if let Some(old_ik) = old_filed {
+            self.index.remove(&(old_ik, key.clone()));
+        }
+        if let Some(new_ik) = new_filed {
+            self.index.insert((new_ik, key));
         }
     }
 
@@ -202,8 +210,14 @@ impl<K: Ord + Clone, V, I: IndexBy<V>> Table<K, V, I> {
     where
         V: Clone,
     {
-        if let Some(old) = self.rows.remove(key) {
-            self.unindex(key, &old);
+        if !I::HAS_INDEX {
+            self.rows.remove_discard(key);
+            return;
+        }
+        if let Some(old) = self.rows.remove(key)
+            && let Some(old_ik) = I::key(&old)
+        {
+            self.index.remove(&(old_ik, key.clone()));
         }
     }
 
@@ -215,17 +229,6 @@ impl<K: Ord + Clone, V, I: IndexBy<V>> Table<K, V, I> {
         match row {
             Row::Put(key, value) => self.put(key.clone(), value.clone()),
             Row::Delete(key) => self.delete(key),
-        }
-    }
-
-    fn unindex(&mut self, key: &K, old: &V) {
-        if let Some(filed) = I::key(old)
-            && let Some(keys) = self.index.get_mut(&filed)
-        {
-            keys.remove(key);
-            if keys.is_empty() {
-                self.index.remove(&filed);
-            }
         }
     }
 }
@@ -303,17 +306,18 @@ impl<K: Decode + Ord + Clone, V: Decode, I: IndexBy<V>> Decode for Table<K, V, I
         }
         // Rows in key order bulk-load the CoW tree in one pass.
         let rows = CowBTreeMap::from_sorted_vec(sorted);
-        let mut by_key: BTreeMap<I::Key, Vec<K>> = BTreeMap::new();
-        for (key, value) in rows.iter() {
-            if let Some(filed) = I::key(value) {
-                by_key.entry(filed).or_default().push(key.clone());
+        let index = if I::HAS_INDEX {
+            let mut index_entries: Vec<(I::Key, K)> = Vec::new();
+            for (key, value) in rows.iter() {
+                if let Some(filed) = I::key(value) {
+                    index_entries.push((filed, key.clone()));
+                }
             }
-        }
-        let index_entries: Vec<(I::Key, CowBTreeSet<K>)> = by_key
-            .into_iter()
-            .map(|(ik, keys)| (ik, CowBTreeSet::from_sorted_vec(keys)))
-            .collect();
-        let index = CowBTreeMap::from_sorted_vec(index_entries);
+            index_entries.sort();
+            CowBTreeSet::from_sorted_vec(index_entries)
+        } else {
+            CowBTreeSet::new()
+        };
         Some(Table {
             rows,
             index,
