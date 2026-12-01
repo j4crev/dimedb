@@ -1660,15 +1660,17 @@ fn chores<P: Program, D: Dir>(
     )?;
     if let Some(mut slicer) = slicer {
         // Clone one `Arc<Snapshot<P>>` in nanoseconds for a zero-pause,
-        // single-instant snapshot with no lock contention.
+        // single-instant snapshot with no lock contention, then stream its
+        // rows straight to `slice.tmp` via a single B-tree cursor per table.
         let at = Instant::now();
         let snap = shared.published.snapshot();
         let us = at.elapsed().as_micros() as u64;
         shared.max_chunk_us.fetch_max(us, Ordering::Relaxed);
-        while !slicer.step(&snap.state, snap.seq) {}
+        let streamed = slicer.stream_snapshot(dir, &snap.state, snap.seq)?;
         drop(snap);
         let times = times(shared)?;
-        let built = slicer.finish_with_cache(dir, &options.limits, times, Some(id_cache))?;
+        let built =
+            slicer.finish_streamed_with_cache(dir, streamed, &options.limits, times, Some(id_cache))?;
         shared
             .id_cache
             .write()
@@ -1689,7 +1691,7 @@ fn chores<P: Program, D: Dir>(
         shared.slices.fetch_add(1, Ordering::Relaxed);
     }
     // Either just made, or found when the directory was synced on opening.
-    prune(dir, shared)?;
+    prune_with_recycle(dir, Some(options.log_size), shared)?;
 
     let used = store::disk_use(dir)?;
     shared.disk_bytes.store(used, Ordering::Relaxed);
@@ -1755,7 +1757,17 @@ fn times<P: Program>(shared: &Shared<P>) -> Result<Times, OpenError> {
 
 /// Removes what the manifest makes unnecessary.
 fn prune<P: Program, D: Dir>(dir: &D, shared: &Shared<P>) -> Result<(), OpenError> {
-    store::prune(dir, Faults::default(), &mut |kept_from| {
+    prune_with_recycle(dir, None, shared)
+}
+
+/// Removes what the manifest makes unnecessary, optionally recycling one
+/// unneeded log into `spare`.
+fn prune_with_recycle<P: Program, D: Dir>(
+    dir: &D,
+    recycle_log_size: Option<u64>,
+    shared: &Shared<P>,
+) -> Result<(), OpenError> {
+    store::prune_with_recycle(dir, recycle_log_size, Faults::default(), &mut |kept_from| {
         shared.kept_from.fetch_max(kept_from, Ordering::SeqCst);
     })
 }

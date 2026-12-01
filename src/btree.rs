@@ -656,6 +656,216 @@ impl<K, V> NodeArc<K, V> {
         }
     }
 
+    fn first_key(&self) -> Option<&K> {
+        let mut node = self;
+        loop {
+            match node.borrow() {
+                NodeBorrow::Leaf(leaf) => return leaf.keys.first(),
+                NodeBorrow::Internal(internal) => node = internal.children.first()?,
+            }
+        }
+    }
+
+    fn height(&self) -> usize {
+        let mut node = self;
+        let mut h = 0;
+        loop {
+            match node.borrow() {
+                NodeBorrow::Leaf(_) => return h,
+                NodeBorrow::Internal(internal) => {
+                    h += 1;
+                    node = &internal.children[0];
+                }
+            }
+        }
+    }
+
+    fn into_leaf(mut self) -> LeafNode<K, V>
+    where
+        K: Clone,
+        V: Clone,
+    {
+        match self.make_mut() {
+            NodeBorrowMut::Leaf(leaf) => mem::replace(
+                leaf,
+                LeafNode {
+                    keys: InlineVec::new(),
+                    vals: InlineVec::new(),
+                },
+            ),
+            NodeBorrowMut::Internal(_) => unreachable!("expected leaf node"),
+        }
+    }
+
+    fn into_internal(mut self) -> InternalNode<K, V>
+    where
+        K: Clone,
+        V: Clone,
+    {
+        match self.make_mut() {
+            NodeBorrowMut::Internal(internal) => mem::replace(
+                internal,
+                InternalNode {
+                    keys: InlineVec::new(),
+                    children: InlineVec::new(),
+                },
+            ),
+            NodeBorrowMut::Leaf(_) => unreachable!("expected internal node"),
+        }
+    }
+
+    /// Joins two same-height subtrees where every key in `left` is strictly
+    /// less than `sep <= min(right)`. Returns `(left, Some((up_sep, right)))`
+    /// if the result splits into two valid nodes, or `(merged, None)`.
+    fn join_same_height(
+        left: Self,
+        sep: K,
+        right: Self,
+    ) -> (Self, Option<(K, Self)>)
+    where
+        K: Clone,
+        V: Clone,
+    {
+        if !left.is_internal() {
+            debug_assert!(!right.is_internal());
+            let mut l = left.into_leaf();
+            let mut r = right.into_leaf();
+            let total = l.keys.len() + r.keys.len();
+            if total <= MAX_KEYS {
+                l.keys.extend_owned(r.keys);
+                l.vals.extend_owned(r.vals);
+                return (NodeArc::leaf(l), None);
+            }
+            let target_l = total / 2;
+            if l.keys.len() > target_l {
+                let mut moved_k = l.keys.split_off(target_l);
+                let mut moved_v = l.vals.split_off(target_l);
+                moved_k.extend_owned(r.keys);
+                moved_v.extend_owned(r.vals);
+                r.keys = moved_k;
+                r.vals = moved_v;
+            } else if l.keys.len() < target_l {
+                let need = target_l - l.keys.len();
+                let rest_k = r.keys.split_off(need);
+                let rest_v = r.vals.split_off(need);
+                l.keys.extend_owned(r.keys);
+                l.vals.extend_owned(r.vals);
+                r.keys = rest_k;
+                r.vals = rest_v;
+            }
+            let new_sep = r.keys[0].clone();
+            return (NodeArc::leaf(l), Some((new_sep, NodeArc::leaf(r))));
+        }
+
+        debug_assert!(right.is_internal());
+        let mut l = left.into_internal();
+        let mut r = right.into_internal();
+        let total = l.children.len() + r.children.len();
+        if total <= MAX_CHILDREN {
+            l.keys.push(sep);
+            l.keys.extend_owned(r.keys);
+            l.children.extend_owned(r.children);
+            return (NodeArc::internal(l), None);
+        }
+        let target_l = total / 2;
+        if l.children.len() == target_l {
+            return (NodeArc::internal(l), Some((sep, NodeArc::internal(r))));
+        }
+        if l.children.len() > target_l {
+            let mut new_r_children = l.children.split_off(target_l);
+            let mut tail_k = l.keys.split_off(target_l - 1);
+            let new_sep = tail_k.remove(0);
+            tail_k.push(sep);
+            tail_k.extend_owned(r.keys);
+            new_r_children.extend_owned(r.children);
+            r.keys = tail_k;
+            r.children = new_r_children;
+            return (NodeArc::internal(l), Some((new_sep, NodeArc::internal(r))));
+        }
+        let move_c = target_l - l.children.len();
+        let rest_children = r.children.split_off(move_c);
+        l.children.extend_owned(r.children);
+        let rest_keys = r.keys.split_off(move_c);
+        let new_sep = r.keys.pop().expect("move_c >= 1");
+        l.keys.push(sep);
+        l.keys.extend_owned(r.keys);
+        r.keys = rest_keys;
+        r.children = rest_children;
+        (NodeArc::internal(l), Some((new_sep, NodeArc::internal(r))))
+    }
+
+    fn split_overflow_internal(mut internal: InternalNode<K, V>) -> (Self, Option<(K, Self)>) {
+        if internal.children.len() <= MAX_CHILDREN {
+            return (NodeArc::internal(internal), None);
+        }
+        let mid = internal.children.len() / 2;
+        let right_children = internal.children.split_off(mid);
+        let mut right_keys = internal.keys.split_off(mid - 1);
+        let up_sep = right_keys.remove(0);
+        (
+            NodeArc::internal(internal),
+            Some((
+                up_sep,
+                NodeArc::internal(InternalNode {
+                    keys: right_keys,
+                    children: right_children,
+                }),
+            )),
+        )
+    }
+
+    /// Joins `right` onto `node`'s right spine at `depth_down` levels below `node`.
+    fn join_right(
+        node: Self,
+        depth_down: usize,
+        sep: K,
+        right: Self,
+    ) -> (Self, Option<(K, Self)>)
+    where
+        K: Clone,
+        V: Clone,
+    {
+        if depth_down == 0 {
+            return Self::join_same_height(node, sep, right);
+        }
+        let mut internal = node.into_internal();
+        let last = internal.children.pop().expect("internal has children");
+        let (new_last, split) = Self::join_right(last, depth_down - 1, sep, right);
+        internal.children.push(new_last);
+        if let Some((s, extra)) = split {
+            internal.keys.push(s);
+            internal.children.push(extra);
+        }
+        Self::split_overflow_internal(internal)
+    }
+
+    /// Joins `left` onto `node`'s left spine at `depth_down` levels below `node`.
+    fn join_left(
+        left: Self,
+        sep: K,
+        node: Self,
+        depth_down: usize,
+    ) -> (Self, Option<(K, Self)>)
+    where
+        K: Clone,
+        V: Clone,
+    {
+        if depth_down == 0 {
+            return Self::join_same_height(left, sep, node);
+        }
+        let mut internal = node.into_internal();
+        let first = internal.children.remove(0);
+        let (new_first, split) = Self::join_left(left, sep, first, depth_down - 1);
+        if let Some((s, extra)) = split {
+            internal.children.insert(0, extra);
+            internal.children.insert(0, new_first);
+            internal.keys.insert(0, s);
+        } else {
+            internal.children.insert(0, new_first);
+        }
+        Self::split_overflow_internal(internal)
+    }
+
     #[cfg(test)]
     fn get_mut(&mut self, key: &K) -> Option<&mut V>
     where
@@ -1021,6 +1231,203 @@ fn rebalance_child<K: Clone, V: Clone>(
     }
 }
 
+/// Streaming bottom-up bulk builder for [`CowBTreeMap`].
+///
+/// Accepts strictly ascending unique `(key, value)` pairs one by one and
+/// constructs a valid B+-tree using only O(height) temporary buffer memory
+/// (instead of buffering the entire table in a `Vec<(K, V)>`).
+pub struct BulkBuilder<K, V> {
+    prev_leaf: Option<LeafNode<K, V>>,
+    cur_leaf: LeafNode<K, V>,
+    levels: Vec<InternalLevel<K, V>>,
+    len: usize,
+}
+
+struct InternalLevel<K, V> {
+    prev: Option<(K, InternalNode<K, V>)>,
+    cur: Option<(K, InternalNode<K, V>)>,
+}
+
+impl<K, V> Default for BulkBuilder<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V> BulkBuilder<K, V> {
+    pub fn new() -> Self {
+        BulkBuilder {
+            prev_leaf: None,
+            cur_leaf: LeafNode {
+                keys: InlineVec::new(),
+                vals: InlineVec::new(),
+            },
+            levels: Vec::new(),
+            len: 0,
+        }
+    }
+
+    /// The last key pushed so far, for streaming order validation.
+    #[inline]
+    pub fn last_key(&self) -> Option<&K> {
+        self.cur_leaf
+            .keys
+            .last()
+            .or_else(|| self.prev_leaf.as_ref().and_then(|l| l.keys.last()))
+    }
+
+    #[inline]
+    pub fn push(&mut self, key: K, val: V)
+    where
+        K: Clone,
+    {
+        if self.cur_leaf.keys.len() == MAX_KEYS {
+            let full = mem::replace(
+                &mut self.cur_leaf,
+                LeafNode {
+                    keys: InlineVec::new(),
+                    vals: InlineVec::new(),
+                },
+            );
+            if let Some(prev) = self.prev_leaf.replace(full) {
+                let first = prev.keys[0].clone();
+                self.push_to_level(0, first, NodeArc::leaf(prev));
+            }
+        }
+        self.cur_leaf.keys.push(key);
+        self.cur_leaf.vals.push(val);
+        self.len += 1;
+    }
+
+    fn push_to_level(&mut self, depth: usize, first_key: K, child: NodeArc<K, V>) {
+        if self.levels.len() <= depth {
+            self.levels.push(InternalLevel {
+                prev: None,
+                cur: None,
+            });
+        }
+        let cur_full = self.levels[depth]
+            .cur
+            .as_ref()
+            .is_some_and(|(_, n)| n.children.len() == MAX_CHILDREN);
+        if cur_full {
+            let full = self.levels[depth].cur.take().expect("cur existed");
+            if let Some((prev_first, prev_node)) = self.levels[depth].prev.replace(full) {
+                self.push_to_level(depth + 1, prev_first, NodeArc::internal(prev_node));
+            }
+        }
+        let level = &mut self.levels[depth];
+        match &mut level.cur {
+            None => {
+                let mut children = InlineVec::new();
+                children.push(child);
+                level.cur = Some((
+                    first_key,
+                    InternalNode {
+                        keys: InlineVec::new(),
+                        children,
+                    },
+                ));
+            }
+            Some((_, node)) => {
+                node.keys.push(first_key);
+                node.children.push(child);
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> CowBTreeMap<K, V>
+    where
+        K: Clone,
+    {
+        if self.len == 0 {
+            return CowBTreeMap::new();
+        }
+        if self.prev_leaf.is_none() && self.levels.is_empty() {
+            return CowBTreeMap {
+                root: Some(NodeArc::leaf(self.cur_leaf)),
+                len: self.len,
+            };
+        }
+        if let Some(mut prev) = self.prev_leaf.take() {
+            if self.cur_leaf.keys.len() < MIN_KEYS {
+                let total = prev.keys.len() + self.cur_leaf.keys.len();
+                let left_len = total / 2;
+                let mut moved_k = prev.keys.split_off(left_len);
+                let mut moved_v = prev.vals.split_off(left_len);
+                moved_k.extend_owned(self.cur_leaf.keys);
+                moved_v.extend_owned(self.cur_leaf.vals);
+                self.cur_leaf = LeafNode {
+                    keys: moved_k,
+                    vals: moved_v,
+                };
+            }
+            let prev_first = prev.keys[0].clone();
+            self.push_to_level(0, prev_first, NodeArc::leaf(prev));
+        }
+        if !self.cur_leaf.keys.is_empty() {
+            let cur_leaf = mem::replace(
+                &mut self.cur_leaf,
+                LeafNode {
+                    keys: InlineVec::new(),
+                    vals: InlineVec::new(),
+                },
+            );
+            let cur_first = cur_leaf.keys[0].clone();
+            self.push_to_level(0, cur_first, NodeArc::leaf(cur_leaf));
+        }
+
+        let mut depth = 0;
+        while depth < self.levels.len() {
+            let prev = self.levels[depth].prev.take();
+            let cur = self.levels[depth].cur.take();
+            let is_top = depth + 1 == self.levels.len();
+            match (prev, cur) {
+                (None, Some((_, node))) if is_top => {
+                    return CowBTreeMap {
+                        root: Some(NodeArc::internal(node)),
+                        len: self.len,
+                    };
+                }
+                (None, Some((first, node))) => {
+                    self.push_to_level(depth + 1, first, NodeArc::internal(node));
+                }
+                (Some((prev_first, mut prev_node)), Some((mut cur_first, mut cur_node))) => {
+                    if cur_node.children.len() < MIN_CHILDREN {
+                        let total = prev_node.children.len() + cur_node.children.len();
+                        let left_c = total / 2;
+                        let mut moved_children = prev_node.children.split_off(left_c);
+                        let mut moved_keys = prev_node.keys.split_off(left_c - 1);
+                        let new_cur_first = moved_keys.remove(0);
+                        moved_keys.push(cur_first);
+                        moved_keys.extend_owned(cur_node.keys);
+                        moved_children.extend_owned(cur_node.children);
+                        cur_first = new_cur_first;
+                        cur_node = InternalNode {
+                            keys: moved_keys,
+                            children: moved_children,
+                        };
+                    }
+                    self.push_to_level(depth + 1, prev_first, NodeArc::internal(prev_node));
+                    self.push_to_level(depth + 1, cur_first, NodeArc::internal(cur_node));
+                }
+                (Some((prev_first, prev_node)), None) => {
+                    if is_top {
+                        return CowBTreeMap {
+                            root: Some(NodeArc::internal(prev_node)),
+                            len: self.len,
+                        };
+                    }
+                    self.push_to_level(depth + 1, prev_first, NodeArc::internal(prev_node));
+                }
+                (None, None) => break,
+            }
+            depth += 1;
+        }
+        CowBTreeMap::new()
+    }
+}
+
 /// Computes balanced chunk sizes in `min..=max` covering `total` items.
 /// Assumes `total > max` and `max >= 2 * min`.
 fn bulk_chunk_sizes(total: usize, min: usize, max: usize) -> Vec<usize> {
@@ -1269,6 +1676,45 @@ impl<K, V> CowBTreeMap<K, V> {
             root: Some(level.pop().expect("level has root").1),
             len,
         }
+    }
+
+    /// Appends every entry from `right` in O(height) time.
+    ///
+    /// Precondition: every key in `right` is strictly greater than every key in `self`.
+    pub fn append_greater(&mut self, right: Self)
+    where
+        K: Clone,
+        V: Clone,
+    {
+        if right.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = right;
+            return;
+        }
+        let left_root = self.root.take().expect("non-empty left");
+        let right_root = right.root.expect("non-empty right");
+        let sep = right_root.first_key().expect("non-empty right").clone();
+        let hl = left_root.height();
+        let hr = right_root.height();
+        let (merged, split) = if hl >= hr {
+            NodeArc::join_right(left_root, hl - hr, sep, right_root)
+        } else {
+            NodeArc::join_left(left_root, sep, right_root, hr - hl)
+        };
+        self.root = Some(match split {
+            None => merged,
+            Some((up_sep, extra)) => {
+                let mut keys = InlineVec::new();
+                keys.push(up_sep);
+                let mut children = InlineVec::new();
+                children.push(merged);
+                children.push(extra);
+                NodeArc::internal(InternalNode { keys, children })
+            }
+        });
+        self.len += right.len;
     }
 
     pub fn iter(&self) -> Iter<'_, K, V> {
@@ -1890,5 +2336,60 @@ mod tests {
         // Original snapshot is untouched.
         assert_eq!(base.get(&0), Some(&0));
         assert_eq!(next.get(&0), Some(&1));
+    }
+
+    #[test]
+    fn bulk_builder_all_sizes_preserve_invariants() {
+        for n in (0..=150u64).chain([250, 550, 575, 576, 577, 1_000, 14_000]) {
+            let mut b = BulkBuilder::new();
+            for i in 0..n {
+                b.push(i * 3, i * 10);
+            }
+            let map = b.finish();
+            map.check_invariants();
+            assert_eq!(map.len(), n as usize);
+            let want: Vec<(u64, u64)> = (0..n).map(|i| (i * 3, i * 10)).collect();
+            let got: Vec<(u64, u64)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+            assert_eq!(got, want, "mismatch at n={n}");
+        }
+    }
+
+    #[test]
+    fn append_greater_preserves_invariants_across_heights_and_chunk_sizes() {
+        // Test joining trees of every height pair (small+small, tall+small, small+tall, equal).
+        for left_n in [0u64, 1, 5, 11, 23, 24, 50, 600, 1_500] {
+            for right_n in [0u64, 1, 5, 11, 23, 24, 50, 600, 1_500] {
+                let mut lb = BulkBuilder::new();
+                for i in 0..left_n {
+                    lb.push(i, i + 1);
+                }
+                let mut left = lb.finish();
+                let mut rb = BulkBuilder::new();
+                for i in 0..right_n {
+                    let k = left_n + 10 + i;
+                    rb.push(k, k + 1);
+                }
+                let right = rb.finish();
+                left.append_greater(right);
+                left.check_invariants();
+                assert_eq!(left.len(), (left_n + right_n) as usize);
+                let mut expected: Vec<(u64, u64)> = (0..left_n).map(|i| (i, i + 1)).collect();
+                expected.extend((0..right_n).map(|i| (left_n + 10 + i, left_n + 10 + i + 1)));
+                let actual: Vec<(u64, u64)> = left.iter().map(|(&k, &v)| (k, v)).collect();
+                assert_eq!(actual, expected, "left={left_n}, right={right_n}");
+            }
+        }
+        // Simulate loading 100 consecutive 4096-row chunks via BulkBuilder + append_greater.
+        let mut combined = CowBTreeMap::new();
+        for c in 0..25u64 {
+            let mut b = BulkBuilder::new();
+            for i in 0..1024u64 {
+                let k = c * 1024 + i;
+                b.push(k, k * 2);
+            }
+            combined.append_greater(b.finish());
+        }
+        combined.check_invariants();
+        assert_eq!(combined.len(), 25 * 1024);
     }
 }

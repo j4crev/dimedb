@@ -36,10 +36,11 @@
 
 use std::cmp::Ordering;
 use std::fmt::{self, Debug};
+use std::io;
 use std::marker::PhantomData;
 use std::ops;
 
-use crate::btree::{CowBTreeMap, CowBTreeSet};
+use crate::btree::{BulkBuilder, CowBTreeMap, CowBTreeSet};
 use crate::wire::{self, Decode, Encode, Reader};
 
 /// A write to one row: the whole new row, or its removal. Either replaces
@@ -249,6 +250,80 @@ impl<K, V, I: IndexBy<V>> Clone for Table<K, V, I> {
     }
 }
 
+impl<K, V, I> Table<K, V, I>
+where
+    K: Ord + Clone + Decode,
+    V: Clone + Decode,
+    I: IndexBy<V>,
+{
+    fn load_rows_inner<const UPDATE_INDEX: bool>(
+        &mut self,
+        count: u64,
+        input: &mut Reader<'_>,
+    ) -> Option<()> {
+        if count == 0 {
+            return Some(());
+        }
+        let first_key = K::decode(input)?;
+        let first_val = V::decode(input)?;
+        let strictly_greater = self
+            .rows
+            .last_key_value()
+            .is_none_or(|(last, _)| *last < first_key);
+        if strictly_greater {
+            let mut builder = BulkBuilder::new();
+            if UPDATE_INDEX && I::HAS_INDEX
+                && let Some(filed) = I::key(&first_val)
+            {
+                self.index.insert((filed, first_key.clone()));
+            }
+            builder.push(first_key, first_val);
+            for _ in 1..count {
+                let key = K::decode(input)?;
+                if builder.last_key().is_some_and(|last| *last >= key) {
+                    return None;
+                }
+                let value = V::decode(input)?;
+                if UPDATE_INDEX && I::HAS_INDEX
+                    && let Some(filed) = I::key(&value)
+                {
+                    self.index.insert((filed, key.clone()));
+                }
+                builder.push(key, value);
+            }
+            self.rows.append_greater(builder.finish());
+            return Some(());
+        }
+
+        // Overlapping key range (e.g. wrap-around pass during crash recovery).
+        let mut last = first_key.clone();
+        if UPDATE_INDEX {
+            self.put(first_key, first_val);
+            for _ in 1..count {
+                let key = K::decode(input)?;
+                if last >= key {
+                    return None;
+                }
+                let value = V::decode(input)?;
+                last = key.clone();
+                self.put(key, value);
+            }
+        } else {
+            self.rows.insert_discard(first_key, first_val);
+            for _ in 1..count {
+                let key = K::decode(input)?;
+                if last >= key {
+                    return None;
+                }
+                let value = V::decode(input)?;
+                last = key.clone();
+                self.rows.insert_discard(key, value);
+            }
+        }
+        Some(())
+    }
+}
+
 /// The rows: the index follows from them.
 impl<K: Debug, V: Debug, I: IndexBy<V>> Debug for Table<K, V, I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -291,21 +366,19 @@ impl<K: Encode, V: Encode, I: IndexBy<V>> Encode for Table<K, V, I> {
 }
 
 /// Refuses keys out of order, or twice: encoding writes neither. Rebuilds the
-/// index.
+/// index. Uses a streaming bottom-up `BulkBuilder` (O(height) buffer memory).
 impl<K: Decode + Ord + Clone, V: Decode, I: IndexBy<V>> Decode for Table<K, V, I> {
     fn decode(input: &mut Reader<'_>) -> Option<Self> {
         let count = wire::count_unique::<K, V>(input)?;
-        // Grown as rows arrive, not from the count.
-        let mut sorted: Vec<(K, V)> = Vec::new();
+        let mut builder = BulkBuilder::new();
         for _ in 0..count {
             let key = K::decode(input)?;
-            if sorted.last().is_some_and(|(last, _)| *last >= key) {
+            if builder.last_key().is_some_and(|last| *last >= key) {
                 return None;
             }
-            sorted.push((key, V::decode(input)?));
+            builder.push(key, V::decode(input)?);
         }
-        // Rows in key order bulk-load the CoW tree in one pass.
-        let rows = CowBTreeMap::from_sorted_vec(sorted);
+        let rows = builder.finish();
         let index = if I::HAS_INDEX {
             let mut index_entries: Vec<(I::Key, K)> = Vec::new();
             for (key, value) in rows.iter() {
@@ -325,6 +398,9 @@ impl<K: Decode + Ord + Clone, V: Decode, I: IndexBy<V>> Decode for Table<K, V, I
         })
     }
 }
+
+/// Result of a single-cursor streaming table copy: `(rows_copied, last_encoded_key, reached_end)`.
+pub type StreamedRows = (u64, Option<Vec<u8>>, bool);
 
 /// What `#[derive(Tables)]` needs of each table.
 pub trait Rows {
@@ -346,8 +422,27 @@ pub trait Rows {
     /// As [`Tables::copy_rows`].
     fn copy_rows(&self, after: Option<&[u8]>, max: usize, out: &mut Vec<u8>) -> Option<Chunk>;
 
+    /// Streams up to `max_rows` rows starting after `after` in chunks of up to
+    /// `chunk_rows` using a single B-tree cursor without re-seeking.
+    /// Returns `(total_rows, last_encoded_key, reached_end)`.
+    fn copy_rows_streaming(
+        &self,
+        after: Option<&[u8]>,
+        max_rows: u64,
+        chunk_rows: usize,
+        buf: &mut Vec<u8>,
+        emit: &mut dyn FnMut(usize, &[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<StreamedRows>>;
+
     /// As [`Tables::load_rows`].
     fn load_rows(&mut self, count: u64, input: &mut Reader<'_>) -> Option<()>;
+
+    /// Like [`Rows::load_rows`], skipping secondary-index maintenance until
+    /// [`Rows::finish_bulk_load`] is called.
+    fn load_rows_bulk(&mut self, count: u64, input: &mut Reader<'_>) -> Option<()>;
+
+    /// Rebuilds secondary indexes once after a sequence of [`Rows::load_rows_bulk`] calls.
+    fn finish_bulk_load(&mut self);
 
     /// As [`Tables::key_cmp`].
     fn key_cmp(a: &[u8], b: &[u8]) -> Option<Ordering>;
@@ -432,18 +527,68 @@ where
         Some(Chunk { rows, last, end })
     }
 
-    fn load_rows(&mut self, count: u64, input: &mut Reader<'_>) -> Option<()> {
-        let mut last: Option<K> = None;
-        for _ in 0..count {
-            let key = K::decode(input)?;
-            if last.as_ref().is_some_and(|last| *last >= key) {
-                return None;
+    fn copy_rows_streaming(
+        &self,
+        after: Option<&[u8]>,
+        max_rows: u64,
+        chunk_rows: usize,
+        buf: &mut Vec<u8>,
+        emit: &mut dyn FnMut(usize, &[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<(u64, Option<Vec<u8>>, bool)>> {
+        let after = match after {
+            Some(bytes) => match decode_key::<K>(bytes) {
+                Some(k) => Some(k),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let chunk_cap = chunk_rows.max(1);
+        let mut following = self.rows.range_after(after.as_ref());
+        let mut total = 0u64;
+        let mut last: Option<&K> = None;
+        while total < max_rows {
+            let take_n = (chunk_cap as u64).min(max_rows - total) as usize;
+            buf.clear();
+            let mut in_chunk = 0usize;
+            for (key, value) in following.by_ref().take(take_n) {
+                key.encode(buf);
+                value.encode(buf);
+                in_chunk += 1;
+                last = Some(key);
             }
-            let value = V::decode(input)?;
-            last = Some(key.clone());
-            self.put(key, value);
+            if in_chunk == 0 {
+                break;
+            }
+            emit(in_chunk, buf)?;
+            total += in_chunk as u64;
+            if in_chunk < take_n {
+                // Iterator exhausted.
+                return Ok(Some((total, last.map(encoded), true)));
+            }
         }
-        Some(())
+        let end = following.next().is_none();
+        Ok(Some((total, last.map(encoded), end)))
+    }
+
+    fn load_rows(&mut self, count: u64, input: &mut Reader<'_>) -> Option<()> {
+        self.load_rows_inner::<true>(count, input)
+    }
+
+    fn load_rows_bulk(&mut self, count: u64, input: &mut Reader<'_>) -> Option<()> {
+        self.load_rows_inner::<false>(count, input)
+    }
+
+    fn finish_bulk_load(&mut self) {
+        if I::HAS_INDEX {
+            let mut index_entries: Vec<(I::Key, K)> = Vec::new();
+            for (key, value) in self.rows.iter() {
+                if let Some(filed) = I::key(value) {
+                    index_entries.push((filed, key.clone()));
+                }
+            }
+            index_entries.sort();
+            self.index = CowBTreeSet::from_sorted_vec(index_entries);
+        }
     }
 
     fn key_cmp(a: &[u8], b: &[u8]) -> Option<Ordering> {
@@ -544,9 +689,53 @@ pub trait Tables: Default + Clone + Eq + Debug + Send + Sync + Encode + Decode +
         out: &mut Vec<u8>,
     ) -> Option<Chunk>;
 
+    /// Streams up to `max_rows` rows of `table` in chunks of up to `chunk_rows`
+    /// using a single cursor when supported. Default implementation falls back
+    /// to [`Tables::copy_rows`].
+    fn copy_rows_streaming(
+        &self,
+        table: u8,
+        after: Option<&[u8]>,
+        max_rows: u64,
+        chunk_rows: usize,
+        buf: &mut Vec<u8>,
+        emit: &mut dyn FnMut(usize, &[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<StreamedRows>> {
+        let mut cur_after: Option<Vec<u8>> = after.map(|b| b.to_vec());
+        let mut total = 0u64;
+        let chunk_cap = chunk_rows.max(1);
+        while total < max_rows {
+            let take_n = (chunk_cap as u64).min(max_rows - total) as usize;
+            buf.clear();
+            let Some(chunk) = self.copy_rows(table, cur_after.as_deref(), take_n, buf) else {
+                return Ok(None);
+            };
+            if chunk.rows > 0 {
+                emit(chunk.rows, buf)?;
+                total += chunk.rows as u64;
+            }
+            if let Some(last) = chunk.last {
+                cur_after = Some(last);
+            }
+            if chunk.end {
+                return Ok(Some((total, cur_after, true)));
+            }
+        }
+        Ok(Some((total, cur_after, false)))
+    }
+
     /// Puts `count` rows, as [`Tables::copy_rows`] encoded them, in place of any
     /// with their keys. `None` if the bytes do not hold them, in key order.
     fn load_rows(&mut self, table: u8, count: u64, input: &mut Reader<'_>) -> Option<()>;
+
+    /// Like [`Tables::load_rows`], bulk-loading sorted runs and deferring
+    /// secondary-index construction until [`Tables::finish_bulk_load`].
+    fn load_rows_bulk(&mut self, table: u8, count: u64, input: &mut Reader<'_>) -> Option<()> {
+        self.load_rows(table, count, input)
+    }
+
+    /// Rebuilds deferred secondary indexes after [`Tables::load_rows_bulk`].
+    fn finish_bulk_load(&mut self) {}
 
     /// The order of two encoded keys of a table.
     fn key_cmp(table: u8, a: &[u8], b: &[u8]) -> Option<Ordering>;

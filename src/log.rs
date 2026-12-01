@@ -199,6 +199,30 @@ struct FrameMeta {
     count: u32,
     payload_len: usize,
     size: usize,
+    crc: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PrevFrame {
+    at: u64,
+    batch: u64,
+    first_seq: u64,
+    payload_len: usize,
+    size: usize,
+    crc: u32,
+}
+
+impl PrevFrame {
+    fn from_meta(at: u64, meta: &FrameMeta) -> Self {
+        PrevFrame {
+            at,
+            batch: meta.batch,
+            first_seq: meta.first_seq,
+            payload_len: meta.payload_len,
+            size: meta.size,
+            crc: meta.crc,
+        }
+    }
 }
 
 /// Buffered sequential reader for scanning a log without per-frame syscalls or
@@ -308,6 +332,7 @@ impl<'a, D: Disk> LogReader<'a, D> {
             count,
             payload_len,
             size,
+            crc,
         }))
     }
 
@@ -360,6 +385,24 @@ impl<'a, D: Disk> LogReader<'a, D> {
         let off = (at - self.buf_start) as usize;
         &self.buf[off..off + size]
     }
+
+    /// Returns true if the frame at `(at, meta)` is a byte-for-byte recovery
+    /// copy of `prev`. Only reads `prev` from disk on the rare metadata match,
+    /// avoiding 64 MiB of per-frame `last_bytes` copying on normal scans.
+    fn is_duplicate_of(&mut self, prev: PrevFrame, at: u64, meta: &FrameMeta) -> io::Result<bool> {
+        if meta.batch != prev.batch
+            || meta.first_seq != prev.first_seq
+            || meta.payload_len != prev.payload_len
+            || meta.crc != prev.crc
+        {
+            return Ok(false);
+        }
+        let stored_len = FRAME_HEADER + meta.payload_len;
+        let mut prev_buf = vec![0u8; stored_len];
+        self.disk.read_at(prev.at, &mut prev_buf)?;
+        let cur = self.slice(at, meta.size)?;
+        Ok(prev_buf.as_slice() == &cur[..stored_len])
+    }
 }
 
 /// Reads all intact, non-duplicate frames from a log file in order without
@@ -376,11 +419,12 @@ pub fn read_raw_frames<D: Disk>(mut disk: D) -> Result<(u64, u32, Vec<RawFrame>)
     let mut next_seq = head.first_seq;
     let mut next_batch = 1u64;
     let mut end = BLOCK as u64;
-    let mut last_stored: Vec<u8> = Vec::new();
-    let mut has_last = false;
+    let mut prev: Option<PrevFrame> = None;
     while let Some((at, meta)) = reader.next_frame(end)? {
-        let stored = &reader.frame_bytes(at, meta.size)[..FRAME_HEADER + meta.payload_len];
-        let copy = has_last && last_stored.as_slice() == stored;
+        let copy = match prev {
+            Some(p) => reader.is_duplicate_of(p, at, &meta)?,
+            None => false,
+        };
         if !copy {
             if meta.batch != next_batch || meta.first_seq != next_seq {
                 return Err(OpenError::Corrupt(format!(
@@ -388,6 +432,7 @@ pub fn read_raw_frames<D: Disk>(mut disk: D) -> Result<(u64, u32, Vec<RawFrame>)
                     next_batch, meta.batch
                 )));
             }
+            let stored = &reader.frame_bytes(at, meta.size)[..FRAME_HEADER + meta.payload_len];
             let payload = stored[FRAME_HEADER..].to_vec();
             next_seq += u64::from(meta.count);
             next_batch += 1;
@@ -400,9 +445,7 @@ pub fn read_raw_frames<D: Disk>(mut disk: D) -> Result<(u64, u32, Vec<RawFrame>)
                 payload,
             });
         }
-        last_stored.clear();
-        last_stored.extend_from_slice(stored);
-        has_last = true;
+        prev = Some(PrevFrame::from_meta(at, &meta));
         end = at + meta.size as u64;
     }
     Ok((head.first_seq, head.version, frames))
@@ -620,13 +663,12 @@ impl<D: Disk> Log<D> {
         let mut next_seq = head.first_seq;
         let mut next_batch = 1u64;
         let mut end = BLOCK as u64;
-        let mut last_bytes: Vec<u8> = Vec::new();
-        let mut last_payload_len: usize = 0;
-        let mut has_last = false;
+        let mut prev: Option<PrevFrame> = None;
         while let Some((at, meta)) = reader.next_frame(end)? {
-            let raw = reader.frame_bytes(at, meta.size);
-            let stored = &raw[..FRAME_HEADER + meta.payload_len];
-            let copy = has_last && last_bytes[..FRAME_HEADER + last_payload_len] == *stored;
+            let copy = match prev {
+                Some(p) => reader.is_duplicate_of(p, at, &meta)?,
+                None => false,
+            };
             if !copy {
                 if meta.batch != next_batch || meta.first_seq != next_seq {
                     return Err(OpenError::Corrupt(format!(
@@ -634,7 +676,8 @@ impl<D: Disk> Log<D> {
                         next_batch, meta.batch
                     )));
                 }
-                let payload = &stored[FRAME_HEADER..];
+                let raw = reader.frame_bytes(at, meta.size);
+                let payload = &raw[FRAME_HEADER..FRAME_HEADER + meta.payload_len];
                 let mut input = Reader::new(payload);
                 for _ in 0..meta.count {
                     match decode_entry_framed::<P>(&mut input, head.framed) {
@@ -660,11 +703,7 @@ impl<D: Disk> Log<D> {
                 }
                 next_batch += 1;
             }
-            last_bytes.clear();
-            last_bytes.extend_from_slice(stored);
-            last_bytes.resize(meta.size, 0);
-            last_payload_len = meta.payload_len;
-            has_last = true;
+            prev = Some(PrevFrame::from_meta(at, &meta));
             end = at + meta.size as u64;
         }
         Ok(None)
@@ -704,14 +743,13 @@ impl<D: Disk> Log<D> {
         let mut next_batch = 1u64;
         let mut time_ms = 0u64;
         let mut end = BLOCK as u64;
-        let mut last_bytes: Vec<u8> = Vec::new();
-        let mut last_payload_len: usize = 0;
-        let mut has_last = false;
+        let mut prev: Option<PrevFrame> = None;
         let mut legacy_reply_buf: Vec<u8> = Vec::new();
         while let Some((at, meta)) = reader.next_frame(end)? {
-            let raw = reader.frame_bytes(at, meta.size);
-            let stored = &raw[..FRAME_HEADER + meta.payload_len];
-            let copy = has_last && last_bytes[..FRAME_HEADER + last_payload_len] == *stored;
+            let copy = match prev {
+                Some(p) => reader.is_duplicate_of(p, at, &meta)?,
+                None => false,
+            };
             if !copy {
                 if meta.batch != next_batch || meta.first_seq != next_seq {
                     return Err(OpenError::Corrupt(format!(
@@ -726,7 +764,8 @@ impl<D: Disk> Log<D> {
                         head.version
                     )));
                 }
-                let payload = &stored[FRAME_HEADER..];
+                let raw = reader.frame_bytes(at, meta.size);
+                let payload = &raw[FRAME_HEADER..FRAME_HEADER + meta.payload_len];
                 let mut input = Reader::new(payload);
                 if head.framed {
                     for _ in 0..meta.count {
@@ -775,11 +814,7 @@ impl<D: Disk> Log<D> {
                 next_batch += 1;
                 time_ms = time_ms.max(meta.time_ms);
             }
-            last_bytes.clear();
-            last_bytes.extend_from_slice(stored);
-            last_bytes.resize(meta.size, 0);
-            last_payload_len = meta.payload_len;
-            has_last = true;
+            prev = Some(PrevFrame::from_meta(at, &meta));
             end = at + meta.size as u64;
         }
         Ok((next_seq, time_ms))
@@ -819,13 +854,12 @@ impl<D: Disk> Log<D> {
         let mut next_seq = head.first_seq;
         let mut next_batch = 1u64;
         let mut end = BLOCK as u64;
-        let mut last_bytes: Vec<u8> = Vec::new();
-        let mut last_payload_len: usize = 0;
-        let mut has_last = false;
+        let mut prev: Option<PrevFrame> = None;
         while let Some((at, meta)) = reader.next_frame(end)? {
-            let raw = reader.frame_bytes(at, meta.size);
-            let stored = &raw[..FRAME_HEADER + meta.payload_len];
-            let copy = has_last && last_bytes[..FRAME_HEADER + last_payload_len] == *stored;
+            let copy = match prev {
+                Some(p) => reader.is_duplicate_of(p, at, &meta)?,
+                None => false,
+            };
             if !copy {
                 if meta.batch != next_batch || meta.first_seq != next_seq {
                     return Err(OpenError::Corrupt(format!(
@@ -833,7 +867,8 @@ impl<D: Disk> Log<D> {
                         next_batch, meta.batch
                     )));
                 }
-                let payload = &stored[FRAME_HEADER..];
+                let raw = reader.frame_bytes(at, meta.size);
+                let payload = &raw[FRAME_HEADER..FRAME_HEADER + meta.payload_len];
                 let mut input = Reader::new(payload);
                 if head.framed {
                     for _ in 0..meta.count {
@@ -887,11 +922,7 @@ impl<D: Disk> Log<D> {
                 }
                 next_batch += 1;
             }
-            last_bytes.clear();
-            last_bytes.extend_from_slice(stored);
-            last_bytes.resize(meta.size, 0);
-            last_payload_len = meta.payload_len;
-            has_last = true;
+            prev = Some(PrevFrame::from_meta(at, &meta));
             end = at + meta.size as u64;
         }
         Ok(None)
@@ -944,9 +975,7 @@ impl<D: Disk> Log<D> {
         );
 
         let mut next_seq = first_seq;
-        let mut last_bytes: Vec<u8> = Vec::new();
-        let mut last_payload_len: usize = 0;
-        let mut has_last = false;
+        let mut prev: Option<PrevFrame> = None;
         let dirty_until = {
             let mut reader = LogReader::new(
                 &mut log.disk,
@@ -957,10 +986,10 @@ impl<D: Disk> Log<D> {
                 repair,
             );
             while let Some((at, meta)) = reader.next_frame(log.end)? {
-                let raw = reader.frame_bytes(at, meta.size);
-                let stored = &raw[..FRAME_HEADER + meta.payload_len];
-                let copy = has_last
-                    && last_bytes[..FRAME_HEADER + last_payload_len] == *stored;
+                let copy = match prev {
+                    Some(p) => reader.is_duplicate_of(p, at, &meta)?,
+                    None => false,
+                };
                 if !copy {
                     // Unreadable space may only be followed by the batch that was
                     // due, from a copy. Anything later means a flushed batch was
@@ -980,7 +1009,8 @@ impl<D: Disk> Log<D> {
                             log.version
                         )));
                     }
-                    let payload = &stored[FRAME_HEADER..];
+                    let raw = reader.frame_bytes(at, meta.size);
+                    let payload = &raw[FRAME_HEADER..FRAME_HEADER + meta.payload_len];
                     let mut input = Reader::new(payload);
                     for _ in 0..meta.count {
                         match decode_entry_framed::<P>(&mut input, head.framed) {
@@ -1003,11 +1033,7 @@ impl<D: Disk> Log<D> {
                     log.next_batch += 1;
                     log.time_ms = log.time_ms.max(meta.time_ms);
                 }
-                last_bytes.clear();
-                last_bytes.extend_from_slice(stored);
-                last_bytes.resize(meta.size, 0);
-                last_payload_len = meta.payload_len;
-                has_last = true;
+                prev = Some(PrevFrame::from_meta(at, &meta));
                 log.end = at + meta.size as u64;
             }
             reader.dirty_until
@@ -1018,8 +1044,8 @@ impl<D: Disk> Log<D> {
         }
         // The copy goes straight after the last good batch, and any non-zero
         // bytes past it are cleared. Clean trailing zeros are left untouched.
-        let write_copy = has_last && !log.faults.skip_copy;
-        let size = if write_copy { last_bytes.len() as u64 } else { 0 };
+        let copy_frame = prev.filter(|_| !log.faults.skip_copy);
+        let size = copy_frame.map_or(0, |p| p.size as u64);
         let stop = len.next_multiple_of(BLOCK as u64);
         let zero_from = log.end + size;
         let zero_to = dirty_until.min(stop);
@@ -1032,11 +1058,14 @@ impl<D: Disk> Log<D> {
                 at += n as u64;
             }
         }
-        if write_copy {
-            log.disk.write_at(log.end, &last_bytes)?;
+        if let Some(p) = copy_frame {
+            let mut copy_bytes = vec![0u8; p.size];
+            log.disk
+                .read_at(p.at, &mut copy_bytes[..FRAME_HEADER + p.payload_len])?;
+            log.disk.write_at(log.end, &copy_bytes)?;
             log.end += size;
         }
-        if write_copy || zero_from < zero_to {
+        if copy_frame.is_some() || zero_from < zero_to {
             log.disk.flush()?;
         }
         Ok((log, next_seq))
