@@ -1540,14 +1540,169 @@ fn read_manifest<D: Dir>(dir: &D) -> Result<Option<Manifest>, OpenError> {
     Ok(Some(manifest))
 }
 
-/// Writes a file under another name, flushes it as it goes, and gives it
-/// `name`. The name is not yet sure to last.
+/// Buffer size for streaming sealed/ID file writes.
+const STREAM_BUF: usize = 256 << 10;
+/// Read chunk size for streaming `slice-*` files during recovery.
+const SLICE_READ_BUF: usize = 1 << 20;
+/// Static zero buffer used when `Disk::zero_range` is unsupported.
+static ZEROS: [u8; 64 << 10] = [0u8; 64 << 10];
+
+/// Streams a header-prefixed, CRC32C-sealed, block-padded file straight to disk
+/// without double-buffering the whole file in RAM. Holds block 0 until the
+/// header is finalized so every `write_at` is strictly `BLOCK`-aligned in both
+/// offset and length. Throttles writeback with non-blocking `flush_range_async`
+/// every `FLUSH_EVERY` bytes and issues a single `fdatasync` before `rename`.
+struct StreamDisk<F> {
+    file: F,
+    header_len: usize,
+    first_block: [u8; BLOCK],
+    first_len: usize,
+    first_ready: bool,
+    buf: Vec<u8>,
+    file_pos: u64,
+    flushed_async: u64,
+    body_len: u64,
+    body_crc: u32,
+}
+
+impl<F: Disk> StreamDisk<F> {
+    fn new(file: F, header_len: usize) -> Self {
+        debug_assert!(header_len < BLOCK);
+        StreamDisk {
+            file,
+            header_len,
+            first_block: [0u8; BLOCK],
+            first_len: header_len,
+            first_ready: false,
+            buf: Vec::with_capacity(STREAM_BUF),
+            file_pos: BLOCK as u64,
+            flushed_async: BLOCK as u64,
+            body_len: 0,
+            body_crc: 0,
+        }
+    }
+
+    fn flush_aligned(&mut self) -> io::Result<()> {
+        let aligned = self.buf.len() / BLOCK * BLOCK;
+        if aligned == 0 {
+            return Ok(());
+        }
+        self.file.write_at(self.file_pos, &self.buf[..aligned])?;
+        self.file_pos += aligned as u64;
+        let rem = self.buf.len() - aligned;
+        if rem > 0 {
+            self.buf.copy_within(aligned.., 0);
+        }
+        self.buf.truncate(rem);
+        if self.file_pos - self.flushed_async >= FLUSH_EVERY as u64 {
+            self.file
+                .flush_range_async(self.flushed_async, self.file_pos - self.flushed_async);
+            self.flushed_async = self.file_pos;
+        }
+        Ok(())
+    }
+
+    fn write_body(&mut self, mut data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.body_crc = crc32c::crc32c_append(self.body_crc, data);
+        self.body_len += data.len() as u64;
+        if !self.first_ready {
+            let room = BLOCK - self.first_len;
+            let take = room.min(data.len());
+            self.first_block[self.first_len..self.first_len + take]
+                .copy_from_slice(&data[..take]);
+            self.first_len += take;
+            data = &data[take..];
+            if self.first_len == BLOCK {
+                self.first_ready = true;
+            }
+        }
+        if !data.is_empty() {
+            self.buf.extend_from_slice(data);
+            if self.buf.len() >= STREAM_BUF {
+                self.flush_aligned()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_with_header(mut self, header: &[u8], flush: bool) -> io::Result<(u64, u32)> {
+        debug_assert_eq!(header.len(), self.header_len);
+        self.first_block[..self.header_len].copy_from_slice(header);
+        let head_crc = crc32c::crc32c(header);
+        let full_crc = crc32c::crc32c_combine(head_crc, self.body_crc, self.body_len as usize);
+        let crc_bytes = full_crc.to_le_bytes();
+        let mut rem_crc = &crc_bytes[..];
+        if !self.first_ready {
+            let room = BLOCK - self.first_len;
+            let take = room.min(rem_crc.len());
+            self.first_block[self.first_len..self.first_len + take]
+                .copy_from_slice(&rem_crc[..take]);
+            self.first_len += take;
+            rem_crc = &rem_crc[take..];
+            if self.first_len == BLOCK {
+                self.first_ready = true;
+            }
+        }
+        if !rem_crc.is_empty() {
+            self.buf.extend_from_slice(rem_crc);
+        }
+        if !self.buf.is_empty() {
+            let padded = self.buf.len().next_multiple_of(BLOCK);
+            self.buf.resize(padded, 0);
+            self.file.write_at(self.file_pos, &self.buf)?;
+            self.file_pos += padded as u64;
+        }
+        self.file.write_at(0, &self.first_block)?;
+        let total_len = self.file_pos;
+        debug_assert_eq!(
+            total_len,
+            (self.header_len as u64 + self.body_len + 4).next_multiple_of(BLOCK as u64)
+        );
+        if flush {
+            self.file.flush()?;
+            if total_len >= FLUSH_EVERY as u64 {
+                self.file.advise_dontneed(0, total_len);
+            }
+        }
+        Ok((total_len, full_crc))
+    }
+
+    fn finish_sealed<D: Dir<File = F>>(
+        self,
+        dir: &D,
+        magic: u64,
+        tmp: &str,
+        name: &str,
+        flush: bool,
+    ) -> io::Result<(u64, u32)> {
+        let mut header = [0u8; SEALED_HEADER];
+        header[..8].copy_from_slice(&magic.to_le_bytes());
+        header[8..16].copy_from_slice(&self.body_len.to_le_bytes());
+        let res = self.finish_with_header(&header, flush)?;
+        dir.rename(tmp, name)?;
+        Ok(res)
+    }
+}
+
+/// Writes a file under another name, throttling writeback asynchronously every
+/// `FLUSH_EVERY` bytes with a single final `fdatasync`, and gives it `name`.
+/// The name is not yet sure to last.
 fn write_file<D: Dir>(dir: &D, tmp: &str, name: &str, bytes: &[u8], flush: bool) -> io::Result<()> {
     let mut file = dir.create(tmp)?;
     for (i, part) in bytes.chunks(FLUSH_EVERY).enumerate() {
-        file.write_at((i * FLUSH_EVERY) as u64, part)?;
-        if flush {
-            file.flush()?;
+        let off = (i * FLUSH_EVERY) as u64;
+        file.write_at(off, part)?;
+        if flush && bytes.len() > FLUSH_EVERY {
+            file.flush_range_async(off, part.len() as u64);
+        }
+    }
+    if flush {
+        file.flush()?;
+        if bytes.len() >= FLUSH_EVERY {
+            file.advise_dontneed(0, bytes.len() as u64);
         }
     }
     dir.rename(tmp, name)
@@ -1655,36 +1810,35 @@ impl IdFile {
         self.newest = self.newest.max(time);
     }
 
-    /// Encodes all records sorted by `request_id` into 4 KiB CRC-protected
-    /// blocks followed by a compact block-index footer (`dimeids3`).
-    fn encode(&mut self, generation: u64, version: u32) -> Vec<u8> {
+    /// Streams all records sorted by `request_id` into 4 KiB CRC-protected
+    /// blocks followed by a compact block-index footer (`dimeids3`) directly to
+    /// `file` via [`StreamDisk`], without double-buffering the whole file in RAM.
+    fn write_to<F: Disk>(
+        &mut self,
+        file: F,
+        generation: u64,
+        version: u32,
+        flush: bool,
+    ) -> io::Result<()> {
         self.records.sort_unstable_by_key(|r| (r.id, r.seq));
-        let est_data = self.records.len() * 44 + self.replies.len();
-        let est_blocks = est_data.div_ceil(IDS_BLOCK_TARGET.saturating_sub(4)).max(1);
-        let mut out = Vec::with_capacity(
-            IDS_HEADER + est_data + est_blocks * (4 + IDS_INDEX_ENTRY) + IDS_TRAILER + BLOCK,
-        );
-        out.resize(IDS_HEADER, 0);
-
-        let mut index: Vec<(u128, u128, u64, u32, u32)> = Vec::with_capacity(est_blocks);
-        let mut block_start = out.len();
+        let mut stream = StreamDisk::new(file, IDS_HEADER);
+        let mut block: Vec<u8> = Vec::with_capacity(IDS_BLOCK_TARGET);
+        let mut index: Vec<(u128, u128, u64, u32, u32)> = Vec::new();
+        let mut block_offset = IDS_HEADER as u64;
         let mut first_id = 0u128;
         let mut last_id = 0u128;
         let mut record_count = 0u32;
 
         for rec in &self.records {
             let rec_bytes = 16 + 16 + 8 + 4 + rec.reply_len as usize;
-            if record_count > 0 && (out.len() - block_start) + rec_bytes + 4 > IDS_BLOCK_TARGET {
-                let block_crc = crc32c::crc32c(&out[block_start..]);
-                put_u32(&mut out, block_crc);
-                index.push((
-                    first_id,
-                    last_id,
-                    block_start as u64,
-                    (out.len() - block_start) as u32,
-                    record_count,
-                ));
-                block_start = out.len();
+            if record_count > 0 && block.len() + rec_bytes + 4 > IDS_BLOCK_TARGET {
+                let block_crc = crc32c::crc32c(&block);
+                put_u32(&mut block, block_crc);
+                let block_len = block.len() as u32;
+                stream.write_body(&block)?;
+                index.push((first_id, last_id, block_offset, block_len, record_count));
+                block_offset += u64::from(block_len);
+                block.clear();
                 record_count = 0;
             }
             if record_count == 0 {
@@ -1692,58 +1846,49 @@ impl IdFile {
             }
             last_id = rec.id;
             record_count += 1;
-            put_u128(&mut out, rec.id);
-            put_u128(&mut out, rec.command_hash);
-            put_u64(&mut out, rec.seq);
-            put_u32(&mut out, rec.reply_len);
+            put_u128(&mut block, rec.id);
+            put_u128(&mut block, rec.command_hash);
+            put_u64(&mut block, rec.seq);
+            put_u32(&mut block, rec.reply_len);
             let reply = &self.replies[rec.reply_start..rec.reply_start + rec.reply_len as usize];
-            out.extend_from_slice(reply);
+            block.extend_from_slice(reply);
         }
         if record_count > 0 {
-            let block_crc = crc32c::crc32c(&out[block_start..]);
-            put_u32(&mut out, block_crc);
-            index.push((
-                first_id,
-                last_id,
-                block_start as u64,
-                (out.len() - block_start) as u32,
-                record_count,
-            ));
+            let block_crc = crc32c::crc32c(&block);
+            put_u32(&mut block, block_crc);
+            let block_len = block.len() as u32;
+            stream.write_body(&block)?;
+            index.push((first_id, last_id, block_offset, block_len, record_count));
+            block_offset += u64::from(block_len);
         }
 
-        let index_offset = out.len() as u64;
-        let index_start = out.len();
+        let index_offset = block_offset;
+        let mut index_bytes = Vec::with_capacity(index.len() * IDS_INDEX_ENTRY + IDS_TRAILER);
         for &(first, last, offset, len, count) in &index {
-            put_u128(&mut out, first);
-            put_u128(&mut out, last);
-            put_u64(&mut out, offset);
-            put_u32(&mut out, len);
-            put_u32(&mut out, count);
+            put_u128(&mut index_bytes, first);
+            put_u128(&mut index_bytes, last);
+            put_u64(&mut index_bytes, offset);
+            put_u32(&mut index_bytes, len);
+            put_u32(&mut index_bytes, count);
         }
-        let index_crc = crc32c::crc32c(&out[index_start..]);
-        put_u64(&mut out, index_offset);
-        put_u32(&mut out, index.len() as u32);
-        put_u32(&mut out, index_crc);
+        let index_crc = crc32c::crc32c(&index_bytes);
+        put_u64(&mut index_bytes, index_offset);
+        put_u32(&mut index_bytes, index.len() as u32);
+        put_u32(&mut index_bytes, index_crc);
+        stream.write_body(&index_bytes)?;
 
-        let end = out.len();
-        let body_len = (end - IDS_HEADER) as u64;
         let mut head = Vec::with_capacity(IDS_HEADER);
         put_u64(&mut head, IDS_MAGIC);
         put_u64(&mut head, generation);
         put_u64(&mut head, self.oldest);
         put_u64(&mut head, self.newest);
         put_u64(&mut head, self.records.len() as u64);
-        put_u64(&mut head, body_len);
+        put_u64(&mut head, stream.body_len);
         put_u64(&mut head, u64::from(version));
         let head_crc = crc32c::crc32c(&head);
         put_u32(&mut head, head_crc);
-        out[..IDS_HEADER].copy_from_slice(&head);
-
-        let file_crc = crc32c::crc32c(&out[..end]);
-        put_u32(&mut out, file_crc);
-        // Whole blocks, as every write is.
-        out.resize(out.len().next_multiple_of(BLOCK), 0);
-        out
+        let _ = stream.finish_with_header(&head, flush)?;
+        Ok(())
     }
 }
 
@@ -1753,11 +1898,8 @@ fn write_id_file<P: Program, D: Dir>(
     ids: &mut IdFile,
     faults: Faults,
 ) -> io::Result<()> {
-    let mut file = dir.create("ids.tmp")?;
-    file.write_at(0, &ids.encode(generation, P::runtime_version()))?;
-    if !faults.id_file_no_flush {
-        file.flush()?;
-    }
+    let file = dir.create("ids.tmp")?;
+    ids.write_to(file, generation, P::runtime_version(), !faults.id_file_no_flush)?;
     dir.rename("ids.tmp", &ids_name(generation))
 }
 
@@ -1965,6 +2107,117 @@ pub(crate) struct Image<P: Program> {
     pub now_ms: u64,
 }
 
+/// Bounded streaming reader for `slice-*` files that verifies the running
+/// CRC32C against both the file's trailing checksum and the manifest's `crc`
+/// without buffering the entire slice file in RAM.
+fn load_slice_streaming<P: Program, D: Dir>(
+    dir: &D,
+    file: &StateFile,
+    state: &mut P::State,
+) -> Result<(), OpenError> {
+    let name = file.name();
+    let damaged = || OpenError::Corrupt(format!("{name} is damaged"));
+    let mut disk = match dir.open(&name) {
+        Ok(found) => found,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(OpenError::Corrupt(format!("{name} is missing")));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let file_len = disk.len()?;
+    if file_len != file.len || file_len < (SEALED_HEADER + 4) as u64 {
+        return Err(damaged());
+    }
+    let mut head = [0u8; SEALED_HEADER];
+    disk.read_at(0, &mut head)?;
+    let mut hr = Reader::new(&head);
+    let (Some(magic), Some(body_len)) = (hr.u64(), hr.u64()) else {
+        return Err(damaged());
+    };
+    if magic != STATE_MAGIC {
+        return Err(damaged());
+    }
+    let body_end = body_len
+        .checked_add(SEALED_HEADER as u64)
+        .filter(|&end| {
+            end.checked_add(4)
+                .and_then(|n| n.checked_next_multiple_of(BLOCK as u64))
+                == Some(file_len)
+        })
+        .ok_or_else(damaged)?;
+
+    let mut crc = crc32c::crc32c(&head);
+    let mut buf: Vec<u8> = Vec::with_capacity(SLICE_READ_BUF.min(body_len as usize).max(4096));
+    let mut pos = 0usize;
+    let mut file_off = SEALED_HEADER as u64;
+
+    let ensure = |disk: &mut D::File,
+                  buf: &mut Vec<u8>,
+                  pos: &mut usize,
+                  file_off: &mut u64,
+                  crc: &mut u32,
+                  need: usize|
+     -> Result<bool, OpenError> {
+        let avail = buf.len() - *pos;
+        if avail >= need {
+            return Ok(true);
+        }
+        let left_in_file = (body_end - *file_off) as usize;
+        if avail + left_in_file < need {
+            return Ok(false);
+        }
+        if *pos > 0 {
+            buf.copy_within(*pos.., 0);
+            buf.truncate(avail);
+            *pos = 0;
+        }
+        let target_cap = need.max(SLICE_READ_BUF).min(avail + left_in_file);
+        let to_read = (target_cap - avail).min(left_in_file);
+        let old_len = buf.len();
+        buf.resize(old_len + to_read, 0);
+        disk.read_at(*file_off, &mut buf[old_len..])?;
+        *crc = crc32c::crc32c_append(*crc, &buf[old_len..]);
+        *file_off += to_read as u64;
+        Ok(true)
+    };
+
+    while (buf.len() - pos) > 0 || file_off < body_end {
+        if !ensure(&mut disk, &mut buf, &mut pos, &mut file_off, &mut crc, 17)? {
+            return Err(damaged());
+        }
+        let mut ch = Reader::new(&buf[pos..pos + 17]);
+        let (Some(table), Some(rows), Some(chunk_len)) = (ch.u8(), ch.u64(), ch.u64()) else {
+            return Err(damaged());
+        };
+        pos += 17;
+        let chunk_len_usize = usize::try_from(chunk_len).map_err(|_| damaged())?;
+        if !ensure(
+            &mut disk,
+            &mut buf,
+            &mut pos,
+            &mut file_off,
+            &mut crc,
+            chunk_len_usize,
+        )? {
+            return Err(damaged());
+        }
+        let mut chunk = Reader::new(&buf[pos..pos + chunk_len_usize]);
+        state
+            .load_rows_bulk(table, rows, &mut chunk)
+            .filter(|_| chunk.is_empty())
+            .ok_or_else(damaged)?;
+        pos += chunk_len_usize;
+    }
+
+    let mut crc_bytes = [0u8; 4];
+    disk.read_at(body_end, &mut crc_bytes)?;
+    let stored_crc = u32::from_le_bytes(crc_bytes);
+    if stored_crc != crc || stored_crc != file.crc {
+        return Err(damaged());
+    }
+    Ok(())
+}
+
 /// Puts the rows of the state files a manifest lists into `state`, which must be
 /// empty. Slices are put right only by the writes since.
 fn load_state<P: Program, D: Dir>(
@@ -1982,9 +2235,8 @@ fn load_state<P: Program, D: Dir>(
         return Err(not_closed(&file.name(), file.version));
     }
     // A whole state replaces what is there, so it goes first.
-    let wholes = manifest.files.iter().filter(|f| f.whole);
-    let slices = manifest.files.iter().filter(|f| !f.whole);
-    for file in wholes.chain(slices) {
+    let mut loaded_slices = false;
+    for file in manifest.files.iter().filter(|f| f.whole) {
         let name = file.name();
         let damaged = || OpenError::Corrupt(format!("{name} is damaged"));
         let bytes = match dir.open(&name) {
@@ -1999,34 +2251,27 @@ fn load_state<P: Program, D: Dir>(
             .filter(|&(_, crc)| crc == file.crc && bytes.len() as u64 == file.len)
             .ok_or_else(damaged)?;
         let mut r = Reader::new(body);
-        if file.whole {
-            let read = if file.version == P::runtime_version() {
-                P::State::decode(&mut r)
-            } else {
-                P::upgrade_state(file.version, &mut r)
-            };
-            *state = read.filter(|_| r.is_empty()).ok_or_else(|| {
-                if file.version == P::runtime_version() {
-                    damaged()
-                } else {
-                    cannot_read::<P>("state", file.version)
-                }
-            })?;
+        let read = if file.version == P::runtime_version() {
+            P::State::decode(&mut r)
         } else {
-            while !r.is_empty() {
-                load_chunk(state, &mut r).ok_or_else(damaged)?;
+            P::upgrade_state(file.version, &mut r)
+        };
+        *state = read.filter(|_| r.is_empty()).ok_or_else(|| {
+            if file.version == P::runtime_version() {
+                damaged()
+            } else {
+                cannot_read::<P>("state", file.version)
             }
-        }
+        })?;
+    }
+    for file in manifest.files.iter().filter(|f| !f.whole) {
+        load_slice_streaming::<P, D>(dir, file, state)?;
+        loaded_slices = true;
+    }
+    if loaded_slices {
+        state.finish_bulk_load();
     }
     Ok(())
-}
-
-/// One chunk of a slice: the table, how many rows, how many bytes, the rows.
-fn load_chunk<S: Tables>(state: &mut S, r: &mut Reader<'_>) -> Option<()> {
-    let (table, rows, len) = (r.u8()?, r.u64()?, r.u64()?);
-    let mut chunk = Reader::new(r.take(usize::try_from(len).ok()?)?);
-    state.load_rows(table, rows, &mut chunk)?;
-    chunk.is_empty().then_some(())
 }
 
 /// Makes the writes held, in the order of their rows, which is easier on the
@@ -2421,21 +2666,38 @@ pub fn disk_use<D: Dir>(dir: &D) -> io::Result<u64> {
     Ok(total)
 }
 
-/// Fills a new file with zeros, so that later flushes change no file metadata,
-/// puts `header` at the front, and flushes it.
-fn zeroed<D: Dir>(dir: &D, name: &str, len: u64, header: &[u8]) -> io::Result<D::File> {
-    let mut file = dir.create(name)?;
-    let zeros = vec![0u8; (1 << 20).min(len as usize)];
-    let mut at = 0;
-    while at < len {
-        let n = (len - at).min(zeros.len() as u64) as usize;
-        file.write_at(at, &zeros[..n])?;
-        at += n as u64;
+/// Zeroes `[0..len)` of an open file, using `Disk::zero_range`
+/// (`fallocate(FALLOC_FL_ZERO_RANGE)` on Linux) when supported and falling back
+/// to writing from the static `ZEROS` buffer with async writeback throttling.
+fn zero_file_in_place<F: Disk>(file: &mut F, len: u64, header: &[u8]) -> io::Result<()> {
+    if !file.zero_range(0, len)? {
+        let mut at = 0u64;
+        let mut flushed_async = 0u64;
+        while at < len {
+            let n = (len - at).min(ZEROS.len() as u64) as usize;
+            file.write_at(at, &ZEROS[..n])?;
+            at += n as u64;
+            if at - flushed_async >= FLUSH_EVERY as u64 {
+                file.flush_range_async(flushed_async, at - flushed_async);
+                flushed_async = at;
+            }
+        }
     }
     if !header.is_empty() {
         file.write_at(0, header)?;
     }
     file.flush()?;
+    if len >= FLUSH_EVERY as u64 {
+        file.advise_dontneed(0, len);
+    }
+    Ok(())
+}
+
+/// Fills a new file with zeros, so that later flushes change no file metadata,
+/// puts `header` at the front, and flushes it.
+fn zeroed<D: Dir>(dir: &D, name: &str, len: u64, header: &[u8]) -> io::Result<D::File> {
+    let mut file = dir.create(name)?;
+    zero_file_in_place(&mut file, len, header)?;
     Ok(file)
 }
 
@@ -3238,7 +3500,7 @@ fn write_manifest<D: Dir>(dir: &D, manifest: &Manifest, faults: Faults) -> Resul
     let flush = !faults.manifest_no_flush;
     write_file(dir, "manifest.tmp", MANIFEST, &bytes, flush)?;
     if faults.prune_early {
-        remove_unneeded(dir, faults, &mut |_| {})?;
+        remove_unneeded(dir, None, faults, &mut |_| {})?;
     }
     dir.sync()?;
     Ok(())
@@ -3429,6 +3691,111 @@ impl<P: Program> Slicer<P> {
         self.done
     }
 
+    /// Streams the step's rows directly from an immutable `state` snapshot to
+    /// `slice.tmp` -> `slice-{generation}` using a single B-tree cursor per
+    /// table and running CRC32C (zero `self.parts` buffering, zero per-chunk
+    /// root re-seeking). Returns `Some((len, crc))` if a slice file was written,
+    /// or `None` for a refresh-only step.
+    pub fn stream_snapshot<D: Dir>(
+        &mut self,
+        dir: &D,
+        state: &P::State,
+        seq: u64,
+    ) -> Result<Option<(u64, u32)>, OpenError> {
+        if self.done {
+            return Ok(None);
+        }
+        let tags = P::State::TAGS;
+        let mut wanted = *self.wanted.get_or_insert_with(|| {
+            self.seq = seq;
+            let rows: u64 = tags.iter().map(|&t| state.rows_in(t) as u64).sum();
+            self.total = rows;
+            if self.all {
+                return u64::MAX;
+            }
+            let logs = self.generation - self.last.generation;
+            let share = (u128::from(rows) * u128::from(logs))
+                .div_ceil(u128::from(self.policy.pass_logs.max(1)));
+            let grown = rows.saturating_sub(self.last.rows);
+            let share = u64::try_from(share).unwrap_or(u64::MAX);
+            share.saturating_add(grown).min(rows).max(1)
+        });
+        if self.faults.slice_last_seq {
+            self.seq = seq;
+        }
+        let mut writer = StreamDisk::new(dir.create("slice.tmp")?, SEALED_HEADER);
+        let mut row_buf: Vec<u8> = Vec::new();
+        let chunk_rows = self.policy.chunk_rows.max(1);
+        let round = tags.len() + usize::from(!self.all);
+
+        while !self.done {
+            let table = self.cursor.table;
+            let mut emitted_any = false;
+            let mut table_rows = 0u64;
+            let mut chunks_added = 0u64;
+            let (rows, last, end) = state
+                .copy_rows_streaming(
+                    table,
+                    self.cursor.after.as_deref(),
+                    wanted,
+                    chunk_rows,
+                    &mut row_buf,
+                    &mut |in_chunk, bytes| {
+                        let mut hdr = [0u8; 17];
+                        hdr[0] = table;
+                        hdr[1..9].copy_from_slice(&(in_chunk as u64).to_le_bytes());
+                        hdr[9..17].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+                        writer.write_body(&hdr)?;
+                        writer.write_body(bytes)?;
+                        emitted_any = true;
+                        table_rows += in_chunk as u64;
+                        chunks_added += 1;
+                        Ok(())
+                    },
+                )?
+                .expect("the cursor is in a table, at one of its keys");
+            debug_assert_eq!(rows, table_rows);
+            if !emitted_any {
+                let mut hdr = [0u8; 17];
+                hdr[0] = table;
+                writer.write_body(&hdr)?;
+                chunks_added += 1;
+            }
+            self.rows += rows;
+            self.chunks += chunks_added;
+
+            let pass = self.cursor.pass;
+            let upto = last.clone().filter(|_| !end);
+            match self.pieces.last_mut() {
+                Some(piece) if piece.pass == pass && piece.table == table => piece.upto = upto,
+                _ => self.pieces.push(Piece { pass, table, upto }),
+            }
+            if end {
+                self.ends += 1;
+                self.bound = None;
+                match tags.iter().find(|&&t| t > table) {
+                    Some(&next) => self.cursor.table = next,
+                    None => {
+                        self.cursor.pass += 1;
+                        self.cursor.begun = self.generation;
+                        self.cursor.table = tags[0];
+                    }
+                }
+                self.cursor.after = None;
+            } else {
+                self.cursor.after = last;
+            }
+            wanted = wanted.saturating_sub(rows);
+            self.wanted = Some(wanted);
+            self.done = wanted == 0 || self.ends >= round;
+        }
+
+        let flush = !self.faults.snapshot_no_flush;
+        let name = slice_name(self.generation);
+        let (len, crc) = writer.finish_sealed(dir, STATE_MAGIC, "slice.tmp", &name, flush)?;
+        Ok(Some((len, crc)))
+    }
+
     /// Writes the rows copied, the ID files of the logs closed since the last
     /// step, and the manifest that lists them. `limits` must be those the
     /// database was opened with, and `times` from its writer.
@@ -3445,6 +3812,29 @@ impl<P: Program> Slicer<P> {
     pub fn finish_with_cache<D: Dir>(
         self,
         dir: &D,
+        limits: &Limits,
+        times: Times,
+        id_cache: Option<&mut IdFileCache>,
+    ) -> Result<Built, OpenError> {
+        self.finish_inner(dir, None, limits, times, id_cache)
+    }
+
+    /// Finishes a step whose rows were already streamed by [`Self::stream_snapshot`].
+    pub fn finish_streamed_with_cache<D: Dir>(
+        self,
+        dir: &D,
+        streamed: Option<(u64, u32)>,
+        limits: &Limits,
+        times: Times,
+        id_cache: Option<&mut IdFileCache>,
+    ) -> Result<Built, OpenError> {
+        self.finish_inner(dir, streamed, limits, times, id_cache)
+    }
+
+    fn finish_inner<D: Dir>(
+        self,
+        dir: &D,
+        streamed: Option<(u64, u32)>,
         limits: &Limits,
         times: Times,
         id_cache: Option<&mut IdFileCache>,
@@ -3466,18 +3856,19 @@ impl<P: Program> Slicer<P> {
             next.version = self.last.version;
             next.tags = self.last.tags.clone();
         } else {
-            let mut bytes = sealed(STATE_MAGIC);
-            let len: usize = self.parts.iter().map(Vec::len).sum();
-            // Room for the checksum and the padding too.
-            bytes.reserve_exact(len + 2 * BLOCK);
-            // Each chunk is freed once it is in.
-            for part in self.parts {
-                bytes.extend_from_slice(&part);
-            }
-            let crc = seal(&mut bytes);
-            let flush = !faults.snapshot_no_flush;
-            let name = slice_name(self.generation);
-            write_file(dir, "slice.tmp", &name, &bytes, flush)?;
+            let (slice_len, crc) = match streamed {
+                Some(already) => already,
+                None => {
+                    let flush = !faults.snapshot_no_flush;
+                    let name = slice_name(self.generation);
+                    let mut writer = StreamDisk::new(dir.create("slice.tmp")?, SEALED_HEADER);
+                    // Stream each chunk directly to `slice.tmp` without double-buffering.
+                    for part in self.parts {
+                        writer.write_body(&part)?;
+                    }
+                    writer.finish_sealed(dir, STATE_MAGIC, "slice.tmp", &name, flush)?
+                }
+            };
             if self.all {
                 next.files.clear();
             }
@@ -3496,13 +3887,13 @@ impl<P: Program> Slicer<P> {
                 whole: false,
                 generation: self.generation,
                 version: P::runtime_version(),
-                len: bytes.len() as u64,
+                len: slice_len,
                 crc,
                 seq: self.seq,
                 from_log: self.generation,
                 pieces: self.pieces,
             });
-            built.bytes = bytes.len() as u64;
+            built.bytes = slice_len;
             built.rows = self.rows;
             built.chunks = self.chunks;
         }
@@ -3894,15 +4285,28 @@ fn finish<B: Dir>(to: &B, mut file: B::File, name: &str, faults: Faults) -> io::
 /// found it there. Before removing anything, tells `note` from when the
 /// manifest keeps request IDs on record.
 pub fn prune<D: Dir>(dir: &D, faults: Faults, note: &mut dyn FnMut(u64)) -> Result<(), OpenError> {
-    if remove_unneeded(dir, faults, note)? {
+    prune_with_recycle(dir, None, faults, note)
+}
+
+/// Like [`prune`], optionally recycling one unneeded `log-*` file of size
+/// `recycle_log_size` into `spare` (reusing its allocated extents) when `spare`
+/// is missing.
+pub fn prune_with_recycle<D: Dir>(
+    dir: &D,
+    recycle_log_size: Option<u64>,
+    faults: Faults,
+    note: &mut dyn FnMut(u64),
+) -> Result<(), OpenError> {
+    if remove_unneeded(dir, recycle_log_size.map(whole_blocks), faults, note)? {
         dir.sync()?;
     }
     Ok(())
 }
 
-/// [`prune`] without the sync. Says whether anything was removed.
+/// [`prune`] without the sync. Says whether anything was removed or recycled.
 fn remove_unneeded<D: Dir>(
     dir: &D,
+    recycle_log_size: Option<u64>,
     faults: Faults,
     note: &mut dyn FnMut(u64),
 ) -> Result<bool, OpenError> {
@@ -3918,24 +4322,55 @@ fn remove_unneeded<D: Dir>(
     };
     let from = manifest.logs_from();
     let listed: HashSet<String> = manifest.files.iter().map(StateFile::name).collect();
-    let mut removed = false;
-    for name in dir.list()? {
+    let names = dir.list()?;
+    let mut need_spare = if let Some(want_size) = recycle_log_size {
+        match dir.open(SPARE) {
+            Ok(mut f) => f.len()? != want_size,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        false
+    };
+    let mut changed = false;
+    for name in names {
         let state = generation(&name, "slice-").or_else(|| generation(&name, "whole-"));
-        let unneeded = if state.is_some() {
-            !listed.contains(&name)
+        if state.is_some() {
+            if !listed.contains(&name) {
+                dir.remove(&name)?;
+                changed = true;
+            }
         } else if let Some(g) = generation(&name, "log-") {
-            g < from
-        } else if let Some(g) = generation(&name, "ids-") {
-            g < ids_from
-        } else {
-            false
-        };
-        if unneeded {
+            if g < from {
+                if need_spare
+                    && let Some(want_size) = recycle_log_size
+                    && let Ok(mut f) = dir.open(&name)
+                    && f.len().ok() == Some(want_size)
+                {
+                    drop(f);
+                    // Recycle the pre-allocated log file into `spare.tmp`,
+                    // zero in place (O(1) via `FALLOC_FL_ZERO_RANGE` on Linux),
+                    // flush, and rename to `spare`.
+                    dir.rename(&name, "spare.tmp")?;
+                    let mut recycled = dir.open("spare.tmp")?;
+                    zero_file_in_place(&mut recycled, want_size, &[])?;
+                    drop(recycled);
+                    dir.rename("spare.tmp", SPARE)?;
+                    need_spare = false;
+                    changed = true;
+                } else {
+                    dir.remove(&name)?;
+                    changed = true;
+                }
+            }
+        } else if let Some(g) = generation(&name, "ids-")
+            && g < ids_from
+        {
             dir.remove(&name)?;
-            removed = true;
+            changed = true;
         }
     }
-    Ok(removed)
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -4271,6 +4706,41 @@ mod tests {
             .expect("legacy dimeids2 lookup must succeed");
         assert_eq!(found.seq, 42);
         assert_eq!(found.reply, Reply::Balance(777));
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn stream_disk_matches_sealed_across_block_boundaries() {
+        use crate::disk::FileDir;
+
+        let path = std::env::temp_dir().join(format!(
+            "dimedb-test-stream-disk-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let dir = FileDir::open(&path).unwrap();
+
+        // Exercise empty, sub-block, exact-block CRC split (4076, 4078, 4080),
+        // and multi-block (> STREAM_BUF) payloads.
+        for body_len in [0usize, 1, 17, 4075, 4076, 4077, 4078, 4080, 4081, 10_000, 300_000] {
+            let body: Vec<u8> = (0..body_len).map(|i| (i * 31 + 7) as u8).collect();
+            let mut expected = sealed(STATE_MAGIC);
+            expected.extend_from_slice(&body);
+            let expected_crc = seal(&mut expected);
+
+            let mut stream = StreamDisk::new(dir.create("s.tmp").unwrap(), SEALED_HEADER);
+            for chunk in body.chunks(777) {
+                stream.write_body(chunk).unwrap();
+            }
+            let (len, crc) = stream
+                .finish_sealed(&dir, STATE_MAGIC, "s.tmp", "s.out", true)
+                .unwrap();
+            assert_eq!(len, expected.len() as u64, "len mismatch at {body_len}");
+            assert_eq!(crc, expected_crc, "crc mismatch at {body_len}");
+            let actual = std::fs::read(path.join("s.out")).unwrap();
+            assert_eq!(actual, expected, "bytes mismatch at {body_len}");
+        }
         let _ = std::fs::remove_dir_all(&path);
     }
 }

@@ -18,6 +18,21 @@ pub trait Disk {
     fn is_empty(&mut self) -> io::Result<bool> {
         Ok(self.len()? == 0)
     }
+
+    /// Initiates non-blocking writeback of `[offset..offset + len)` without a
+    /// synchronous flush barrier (Linux `sync_file_range(SYNC_FILE_RANGE_WRITE)`).
+    fn flush_range_async(&mut self, _offset: u64, _len: u64) {}
+
+    /// Hints that `[offset..offset + len)` can be evicted from the OS page cache
+    /// once clean (Linux `posix_fadvise(POSIX_FADV_DONTNEED)`).
+    fn advise_dontneed(&mut self, _offset: u64, _len: u64) {}
+
+    /// Attempts to allocate and zero `[offset..offset + len)` in place without
+    /// writing data blocks (Linux `fallocate(FALLOC_FL_ZERO_RANGE)`). Returns
+    /// `Ok(true)` if handled or `Ok(false)` when unsupported by the filesystem.
+    fn zero_range(&mut self, _offset: u64, _len: u64) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// The directory holding a database. Creating, renaming and removing files is
@@ -159,6 +174,68 @@ impl Dir for FileDir {
 #[derive(Debug)]
 pub struct FileDisk(File);
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod linux_io {
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::io::AsRawFd;
+
+    const SYNC_FILE_RANGE_WRITE: u32 = 2;
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    const FALLOC_FL_ZERO_RANGE: i32 = 0x10;
+    const EINVAL: i32 = 22;
+    const ENOSYS: i32 = 38;
+    const EOPNOTSUPP: i32 = 95;
+
+    unsafe extern "C" {
+        fn sync_file_range(fd: i32, offset: i64, nbytes: i64, flags: u32) -> i32;
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
+    }
+
+    pub(super) fn flush_range_async(file: &File, offset: u64, len: u64) {
+        if let (Ok(off), Ok(n)) = (i64::try_from(offset), i64::try_from(len))
+            && n > 0
+        {
+            // SAFETY: `file.as_raw_fd()` is an open fd and `sync_file_range` is
+            // an advisory non-blocking writeback syscall.
+            unsafe {
+                let _ = sync_file_range(file.as_raw_fd(), off, n, SYNC_FILE_RANGE_WRITE);
+            }
+        }
+    }
+
+    pub(super) fn advise_dontneed(file: &File, offset: u64, len: u64) {
+        if let (Ok(off), Ok(n)) = (i64::try_from(offset), i64::try_from(len)) {
+            // SAFETY: `file.as_raw_fd()` is an open fd and `posix_fadvise` is
+            // purely advisory.
+            unsafe {
+                let _ = posix_fadvise(file.as_raw_fd(), off, n, POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+
+    pub(super) fn zero_range(file: &File, offset: u64, len: u64) -> io::Result<bool> {
+        let (Ok(off), Ok(n)) = (i64::try_from(offset), i64::try_from(len)) else {
+            return Ok(false);
+        };
+        if n <= 0 {
+            return Ok(true);
+        }
+        // SAFETY: `file.as_raw_fd()` is an open writable fd; `FALLOC_FL_ZERO_RANGE`
+        // zeroes and pre-allocates `[off..off+n)` when supported by the filesystem.
+        let rc = unsafe { fallocate(file.as_raw_fd(), FALLOC_FL_ZERO_RANGE, off, n) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(EOPNOTSUPP | ENOSYS | EINVAL)) {
+            return Ok(false);
+        }
+        Err(err)
+    }
+}
+
 impl Disk for FileDisk {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.0.read_exact_at(buf, offset)
@@ -174,6 +251,21 @@ impl Disk for FileDisk {
 
     fn len(&mut self) -> io::Result<u64> {
         Ok(self.0.metadata()?.len())
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn flush_range_async(&mut self, offset: u64, len: u64) {
+        linux_io::flush_range_async(&self.0, offset, len);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn advise_dontneed(&mut self, offset: u64, len: u64) {
+        linux_io::advise_dontneed(&self.0, offset, len);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn zero_range(&mut self, offset: u64, len: u64) -> io::Result<bool> {
+        linux_io::zero_range(&self.0, offset, len)
     }
 }
 
