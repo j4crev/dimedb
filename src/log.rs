@@ -53,7 +53,9 @@ pub const MAX_BATCH: usize = 1 << 20;
 /// magic, log id, batch number, first seq, time, count, payload len, crc
 pub const FRAME_HEADER: usize = 4 + 8 + 8 + 8 + 8 + 4 + 4 + 4;
 
-const LOG_MAGIC: u64 = u64::from_le_bytes(*b"dimedb02");
+const LOG_MAGIC: u64 = u64::from_le_bytes(*b"dimedb03");
+/// Earlier log format without per-entry `(changes_bytes, reply_bytes)` lengths.
+const LEGACY_LOG_MAGIC_V2: u64 = u64::from_le_bytes(*b"dimedb02");
 /// Before logs recorded the program's version.
 const UNVERSIONED_LOG_MAGIC: u64 = u64::from_le_bytes(*b"dimedb01");
 /// Before the rename to dimeDB.
@@ -98,6 +100,7 @@ struct Header {
     capacity: u64,
     max_batch: u64,
     version: u32,
+    framed: bool,
 }
 
 fn read_header(disk: &mut impl Disk) -> Result<Header, OpenError> {
@@ -130,7 +133,14 @@ fn read_header(disk: &mut impl Disk) -> Result<Header, OpenError> {
         ));
     }
     let bad = || OpenError::Corrupt("a log has a bad header".into());
-    if magic != LOG_MAGIC || crc != crc32c::crc32c(&head[..HEADER_BYTES]) {
+    let framed = if magic == LOG_MAGIC {
+        true
+    } else if magic == LEGACY_LOG_MAGIC_V2 {
+        false
+    } else {
+        return Err(bad());
+    };
+    if crc != crc32c::crc32c(&head[..HEADER_BYTES]) {
         return Err(bad());
     }
     let version = u32::try_from(version).map_err(|_| bad())?;
@@ -141,6 +151,7 @@ fn read_header(disk: &mut impl Disk) -> Result<Header, OpenError> {
         capacity,
         max_batch,
         version,
+        framed,
     })
 }
 
@@ -167,6 +178,9 @@ pub struct RawFrame {
     pub first_seq: u64,
     pub time_ms: u64,
     pub count: u32,
+    /// True for `dimedb03` logs whose entries prefix `changes_bytes: u32` and
+    /// `reply_bytes: u32` before `change_count`.
+    pub framed: bool,
     pub payload: Vec<u8>,
 }
 
@@ -382,6 +396,7 @@ pub fn read_raw_frames<D: Disk>(mut disk: D) -> Result<(u64, u32, Vec<RawFrame>)
                 first_seq: meta.first_seq,
                 time_ms: meta.time_ms,
                 count: meta.count,
+                framed: head.framed,
                 payload,
             });
         }
@@ -409,18 +424,59 @@ pub fn encode_entry<P: Program>(entry: &Entry<P>, out: &mut Vec<u8>) {
     put_u64(out, entry.now_ms);
     put_u128(out, entry.request_id);
     put_u128(out, entry.command_hash);
+    // Reserve `(changes_bytes, reply_bytes)` lengths so `read_closed_logs` and
+    // `find_request_id` can skip writes and copy raw reply bytes without decoding.
+    let len_at = out.len();
+    put_u32(out, 0);
+    put_u32(out, 0);
+    let changes_start = out.len();
     put_u32(out, entry.changes.len() as u32);
     for change in &entry.changes {
         change.encode(out);
     }
+    let reply_start = out.len();
+    let changes_bytes = (reply_start - changes_start) as u32;
     entry.reply.encode(out);
+    let reply_bytes = (out.len() - reply_start) as u32;
+    out[len_at..len_at + 4].copy_from_slice(&changes_bytes.to_le_bytes());
+    out[len_at + 4..len_at + 8].copy_from_slice(&reply_bytes.to_le_bytes());
 }
 
 pub fn decode_entry<P: Program>(input: &mut Reader<'_>) -> Option<Entry<P>> {
+    decode_entry_framed::<P>(input, true)
+}
+
+fn decode_entry_framed<P: Program>(input: &mut Reader<'_>, framed: bool) -> Option<Entry<P>> {
     let seq = input.u64()?;
     let now_ms = input.u64()?;
     let request_id = input.u128()?;
     let command_hash = input.u128()?;
+    if framed {
+        let changes_bytes = input.u32()? as usize;
+        let reply_bytes = input.u32()? as usize;
+        let mut changes_r = Reader::new(input.take(changes_bytes)?);
+        let count = changes_r.u32()?;
+        let mut changes = Vec::new();
+        for _ in 0..count {
+            changes.push(Write::<P>::decode(&mut changes_r)?);
+        }
+        if !changes_r.is_empty() {
+            return None;
+        }
+        let mut reply_r = Reader::new(input.take(reply_bytes)?);
+        let reply = P::Reply::decode(&mut reply_r)?;
+        if !reply_r.is_empty() {
+            return None;
+        }
+        return Some(Entry {
+            seq,
+            now_ms,
+            request_id,
+            command_hash,
+            changes,
+            reply,
+        });
+    }
     let count = input.u32()?;
     let mut changes = Vec::new();
     for _ in 0..count {
@@ -435,6 +491,20 @@ pub fn decode_entry<P: Program>(input: &mut Reader<'_>) -> Option<Entry<P>> {
         changes,
         reply,
     })
+}
+
+/// Decodes only the `(seq, request_id, command_hash, raw_reply_slice)` of a
+/// `dimedb03` framed entry without decoding `changes` or `reply`.
+fn skip_entry_for_id<'a>(input: &mut Reader<'a>) -> Option<(u64, u128, u128, &'a [u8])> {
+    let seq = input.u64()?;
+    let _now_ms = input.u64()?;
+    let request_id = input.u128()?;
+    let command_hash = input.u128()?;
+    let changes_bytes = input.u32()? as usize;
+    let reply_bytes = input.u32()? as usize;
+    let _changes = input.take(changes_bytes)?;
+    let reply = input.take(reply_bytes)?;
+    Some((seq, request_id, command_hash, reply))
 }
 
 #[derive(Debug)]
@@ -567,7 +637,7 @@ impl<D: Disk> Log<D> {
                 let payload = &stored[FRAME_HEADER..];
                 let mut input = Reader::new(payload);
                 for _ in 0..meta.count {
-                    match decode_entry::<P>(&mut input) {
+                    match decode_entry_framed::<P>(&mut input, head.framed) {
                         Some(entry) if entry.seq == next_seq => {
                             if let ControlFlow::Break(found) = each(entry) {
                                 return Ok(Some(found));
@@ -581,6 +651,233 @@ impl<D: Disk> Log<D> {
                         }
                     }
                     next_seq += 1;
+                }
+                if !input.is_empty() {
+                    return Err(OpenError::Corrupt(format!(
+                        "batch {} has bytes left over",
+                        meta.batch
+                    )));
+                }
+                next_batch += 1;
+            }
+            last_bytes.clear();
+            last_bytes.extend_from_slice(stored);
+            last_bytes.resize(meta.size, 0);
+            last_payload_len = meta.payload_len;
+            has_last = true;
+            end = at + meta.size as u64;
+        }
+        Ok(None)
+    }
+
+    /// Scans a closed log for `(seq, request_id, command_hash, raw_reply)`
+    /// without decoding `Write<P>` or `P::Reply` on `dimedb03` logs.
+    /// Returns `(next_seq, time_ms)`.
+    pub fn scan_ids<P: Program>(
+        mut disk: D,
+        faults: Faults,
+        generation: u64,
+        first_seq: u64,
+        mut each: impl FnMut(u64, u128, u128, &[u8]),
+    ) -> Result<(u64, u64), OpenError> {
+        let head = read_header(&mut disk)?;
+        if head.generation != generation || head.first_seq != first_seq {
+            return Err(OpenError::Corrupt(format!(
+                "log {generation} should start at change {first_seq}, but is log {} from change {}",
+                head.generation, head.first_seq
+            )));
+        }
+        let prog_ver = P::runtime_version();
+        if head.version > prog_ver {
+            return Err(OpenError::Version(format!(
+                "log {generation} was written by version {} of the program, later than this one, {}",
+                head.version, prog_ver
+            )));
+        }
+        let len = disk.len()?;
+        if len < head.capacity {
+            return Err(OpenError::Corrupt("a log shrank".into()));
+        }
+        let max_batch = head.max_batch.min(MAX_BATCH as u64) as usize;
+        let mut reader = LogReader::new(&mut disk, len, head.id, max_batch, faults.ignore_crc, false);
+        let mut next_seq = first_seq;
+        let mut next_batch = 1u64;
+        let mut time_ms = 0u64;
+        let mut end = BLOCK as u64;
+        let mut last_bytes: Vec<u8> = Vec::new();
+        let mut last_payload_len: usize = 0;
+        let mut has_last = false;
+        let mut legacy_reply_buf: Vec<u8> = Vec::new();
+        while let Some((at, meta)) = reader.next_frame(end)? {
+            let raw = reader.frame_bytes(at, meta.size);
+            let stored = &raw[..FRAME_HEADER + meta.payload_len];
+            let copy = has_last && last_bytes[..FRAME_HEADER + last_payload_len] == *stored;
+            if !copy {
+                if meta.batch != next_batch || meta.first_seq != next_seq {
+                    return Err(OpenError::Corrupt(format!(
+                        "batch {} cannot be read, but batch {} follows at byte {at}",
+                        next_batch, meta.batch
+                    )));
+                }
+                if head.version != prog_ver && meta.count > 0 {
+                    return Err(OpenError::Version(format!(
+                        "log {generation} holds changes made by version {0} of the program: \
+                         open it with version {0} and close it with `Engine::close` first",
+                        head.version
+                    )));
+                }
+                let payload = &stored[FRAME_HEADER..];
+                let mut input = Reader::new(payload);
+                if head.framed {
+                    for _ in 0..meta.count {
+                        match skip_entry_for_id(&mut input) {
+                            Some((seq, request_id, command_hash, reply)) if seq == next_seq => {
+                                each(seq, request_id, command_hash, reply);
+                            }
+                            _ => {
+                                return Err(OpenError::Corrupt(format!(
+                                    "batch {} holds an unreadable entry",
+                                    meta.batch
+                                )));
+                            }
+                        }
+                        next_seq += 1;
+                    }
+                } else {
+                    for _ in 0..meta.count {
+                        match decode_entry_framed::<P>(&mut input, false) {
+                            Some(entry) if entry.seq == next_seq => {
+                                legacy_reply_buf.clear();
+                                entry.reply.encode(&mut legacy_reply_buf);
+                                each(
+                                    entry.seq,
+                                    entry.request_id,
+                                    entry.command_hash,
+                                    &legacy_reply_buf,
+                                );
+                            }
+                            _ => {
+                                return Err(OpenError::Corrupt(format!(
+                                    "batch {} holds an unreadable entry",
+                                    meta.batch
+                                )));
+                            }
+                        }
+                        next_seq += 1;
+                    }
+                }
+                if !input.is_empty() {
+                    return Err(OpenError::Corrupt(format!(
+                        "batch {} has bytes left over",
+                        meta.batch
+                    )));
+                }
+                next_batch += 1;
+                time_ms = time_ms.max(meta.time_ms);
+            }
+            last_bytes.clear();
+            last_bytes.extend_from_slice(stored);
+            last_bytes.resize(meta.size, 0);
+            last_payload_len = meta.payload_len;
+            has_last = true;
+            end = at + meta.size as u64;
+        }
+        Ok((next_seq, time_ms))
+    }
+
+    /// Searches a log for `request_id` without decoding `Write<P>` or
+    /// non-matching `P::Reply` values on `dimedb03` logs.
+    pub fn find_request_id<P: Program>(
+        mut disk: D,
+        faults: Faults,
+        generation: u64,
+        request_id: u128,
+    ) -> Result<Option<(u128, u64, P::Reply)>, OpenError> {
+        let head = read_header(&mut disk)?;
+        if head.generation != generation {
+            return Err(OpenError::Corrupt(format!(
+                "log {generation} has generation {} in its header",
+                head.generation
+            )));
+        }
+        let prog_ver = P::runtime_version();
+        if head.version > prog_ver {
+            return Err(OpenError::Version(format!(
+                "log {generation} was written by version {} of the program, later than this one, {}",
+                head.version, prog_ver
+            )));
+        }
+        if head.version < prog_ver {
+            return Ok(None);
+        }
+        let len = disk.len()?;
+        if len < head.capacity {
+            return Err(OpenError::Corrupt("a log shrank".into()));
+        }
+        let max_batch = head.max_batch.min(MAX_BATCH as u64) as usize;
+        let mut reader = LogReader::new(&mut disk, len, head.id, max_batch, faults.ignore_crc, false);
+        let mut next_seq = head.first_seq;
+        let mut next_batch = 1u64;
+        let mut end = BLOCK as u64;
+        let mut last_bytes: Vec<u8> = Vec::new();
+        let mut last_payload_len: usize = 0;
+        let mut has_last = false;
+        while let Some((at, meta)) = reader.next_frame(end)? {
+            let raw = reader.frame_bytes(at, meta.size);
+            let stored = &raw[..FRAME_HEADER + meta.payload_len];
+            let copy = has_last && last_bytes[..FRAME_HEADER + last_payload_len] == *stored;
+            if !copy {
+                if meta.batch != next_batch || meta.first_seq != next_seq {
+                    return Err(OpenError::Corrupt(format!(
+                        "batch {} cannot be read, but batch {} follows at byte {at}",
+                        next_batch, meta.batch
+                    )));
+                }
+                let payload = &stored[FRAME_HEADER..];
+                let mut input = Reader::new(payload);
+                if head.framed {
+                    for _ in 0..meta.count {
+                        match skip_entry_for_id(&mut input) {
+                            Some((seq, id, command_hash, raw_reply)) if seq == next_seq => {
+                                if id == request_id {
+                                    let mut rr = Reader::new(raw_reply);
+                                    let reply = P::Reply::decode(&mut rr)
+                                        .filter(|_| rr.is_empty())
+                                        .ok_or_else(|| {
+                                            OpenError::Corrupt(format!(
+                                                "batch {} holds an unreadable entry",
+                                                meta.batch
+                                            ))
+                                        })?;
+                                    return Ok(Some((command_hash, seq, reply)));
+                                }
+                            }
+                            _ => {
+                                return Err(OpenError::Corrupt(format!(
+                                    "batch {} holds an unreadable entry",
+                                    meta.batch
+                                )));
+                            }
+                        }
+                        next_seq += 1;
+                    }
+                } else {
+                    for _ in 0..meta.count {
+                        match decode_entry_framed::<P>(&mut input, false) {
+                            Some(entry) if entry.seq == next_seq => {
+                                if entry.request_id == request_id {
+                                    return Ok(Some((entry.command_hash, entry.seq, entry.reply)));
+                                }
+                            }
+                            _ => {
+                                return Err(OpenError::Corrupt(format!(
+                                    "batch {} holds an unreadable entry",
+                                    meta.batch
+                                )));
+                            }
+                        }
+                        next_seq += 1;
+                    }
                 }
                 if !input.is_empty() {
                     return Err(OpenError::Corrupt(format!(
@@ -686,7 +983,7 @@ impl<D: Disk> Log<D> {
                     let payload = &stored[FRAME_HEADER..];
                     let mut input = Reader::new(payload);
                     for _ in 0..meta.count {
-                        match decode_entry::<P>(&mut input) {
+                        match decode_entry_framed::<P>(&mut input, head.framed) {
                             Some(entry) if entry.seq == next_seq => each(entry),
                             _ => {
                                 return Err(OpenError::Corrupt(format!(

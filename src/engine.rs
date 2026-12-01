@@ -18,7 +18,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -457,6 +457,8 @@ struct Shared<P: Program> {
     /// What became of a request ID made since this is on record.
     kept_from: AtomicU64,
     open: OpenTimes,
+    /// Shared `(oldest, newest)` range cache for `ids-*` files.
+    id_cache: Arc<RwLock<store::IdFileCache>>,
     /// Searches the files for a request ID (returning full `Recorded` entry).
     find_recorded: FindRecorded<P>,
     /// Bounded worker pool for [`Engine::lookup_async`] file searches.
@@ -618,6 +620,7 @@ impl<P: Program> Engine<P> {
         // `Engine` always publishes via `Batch::take_snapshot`, so accumulating
         // delta `batch.changes` is unnecessary work on every write.
         writer.set_capture_changes(false);
+        let id_cache = store.id_cache();
         let initial_seq = publisher.seq();
         let shared = Arc::new(Shared {
             front: Mutex::new(Front {
@@ -660,12 +663,18 @@ impl<P: Program> Engine<P> {
             full: AtomicBool::new(initial_full),
             kept_from: AtomicU64::new(store.kept_from()),
             open: store.open_times(),
+            id_cache: id_cache.clone(),
             find_recorded: {
                 let dir = dir.clone();
                 let scope = scope.clone();
                 Box::new(move |id| {
                     let _g = scope.as_ref().map(|f| f());
-                    store::find_recorded::<P, D>(&dir, id, Faults::default())
+                    store::find_recorded_with_cache::<P, D>(
+                        &dir,
+                        id,
+                        Faults::default(),
+                        Some(&id_cache),
+                    )
                 })
             },
             lookup_pool: Mutex::new(LookupPool {
@@ -1551,7 +1560,11 @@ impl<P: Program> Drop for Leaving<'_, P> {
 fn house_loop<P: Program, D: Dir>(dir: D, shared: Arc<Shared<P>>, options: Options) {
     let _leaving = Leaving(&shared);
     let mut handled = None;
-    let mut id_cache = store::IdFileCache::default();
+    let mut id_cache = shared
+        .id_cache
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     loop {
         let (generation, refresh, closing) = {
             let Ok(mut house) = shared.house.lock() else {
@@ -1656,6 +1669,11 @@ fn chores<P: Program, D: Dir>(
         drop(snap);
         let times = times(shared)?;
         let built = slicer.finish_with_cache(dir, &options.limits, times, Some(id_cache))?;
+        shared
+            .id_cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .merge_from(id_cache);
         if let Some(window) = options.limits.retry_window_ms {
             let durable_horizon = times.now_ms.saturating_sub(window).max(times.horizon);
             let mut front = shared.front.lock().map_err(|_| judging())?;
@@ -1712,6 +1730,11 @@ fn closing_chores<P: Program, D: Dir>(
         Faults::default(),
         Some(id_cache),
     )?;
+    shared
+        .id_cache
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .merge_from(id_cache);
     drop(snap);
     prune(dir, shared)
 }
