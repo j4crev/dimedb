@@ -194,13 +194,19 @@ impl<T> Slot<T> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Leaves the value. [`Slot::notify`] must follow.
+    /// Leaves the value (used before returning an already-resolved `Pending`).
     fn put(&self, value: T) {
         self.lock().value = Some(value);
     }
 
-    fn notify(&self) {
-        let waker = self.lock().waker.take();
+    /// Stores `value` and takes any registered `Waker` in a single lock
+    /// acquisition, then wakes outside the lock.
+    fn complete(&self, value: T) {
+        let waker = {
+            let mut slot = self.lock();
+            slot.value = Some(value);
+            slot.waker.take()
+        };
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -218,13 +224,41 @@ impl<T> Slot<T> {
     }
 }
 
-impl<R: Send> Sink<R> for Slot<Result<Outcome<R>, Stopped>> {
-    fn send(&self, _tag: u64, outcome: Outcome<R>) {
-        self.put(Ok(outcome));
+/// Lightweight single-shot waiter for synchronous [`Engine::call`] and
+/// [`Engine::lookup`], avoiding per-call `mpsc::channel` and `Arc<dyn Sink>`.
+struct SyncSlot<R> {
+    value: Mutex<Option<Outcome<R>>>,
+    thread: thread::Thread,
+}
+
+impl<R> SyncSlot<R> {
+    fn new() -> Arc<Self> {
+        Arc::new(SyncSlot {
+            value: Mutex::new(None),
+            thread: thread::current(),
+        })
     }
 
-    fn wake(&self) {
-        self.notify();
+    fn complete(&self, outcome: Outcome<R>) {
+        {
+            let mut guard = self.value.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = Some(outcome);
+        }
+        self.thread.unpark();
+    }
+
+    fn wait(&self) -> Outcome<R> {
+        loop {
+            if let Some(outcome) = self
+                .value
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                return outcome;
+            }
+            thread::park();
+        }
     }
 }
 
@@ -248,33 +282,99 @@ struct Searcher<R>(Arc<Found<R>>);
 
 impl<R> Drop for Searcher<R> {
     fn drop(&mut self) {
-        self.0.lock().value.get_or_insert(Err(LookupError::Stopped));
-        self.0.notify();
+        let waker = {
+            let mut slot = self.0.lock();
+            slot.value.get_or_insert(Err(LookupError::Stopped));
+            slot.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 }
 
+type AsyncSlot<R> = Arc<Slot<Result<Outcome<R>, Stopped>>>;
+
 /// Gets exactly one answer: a ticket that is dropped says `Unknown`.
-struct Ticket<R> {
-    tag: u64,
-    to: Option<Arc<dyn Sink<R>>>,
+enum Ticket<R> {
+    Sink {
+        tag: u64,
+        to: Option<Arc<dyn Sink<R>>>,
+    },
+    Async(Option<AsyncSlot<R>>),
+    Sync(Option<Arc<SyncSlot<R>>>),
 }
 
 impl<R> Ticket<R> {
-    /// Answers without waking the receiver, which the caller must do.
-    fn answer(mut self, outcome: Outcome<R>) -> Option<Arc<dyn Sink<R>>> {
-        let to = self.to.take();
-        if let Some(to) = &to {
-            to.send(self.tag, outcome);
+    fn sink(tag: u64, to: Arc<dyn Sink<R>>) -> Self {
+        Ticket::Sink { tag, to: Some(to) }
+    }
+
+    fn async_slot(slot: Arc<Slot<Result<Outcome<R>, Stopped>>>) -> Self {
+        Ticket::Async(Some(slot))
+    }
+
+    fn sync_slot(slot: Arc<SyncSlot<R>>) -> Self {
+        Ticket::Sync(Some(slot))
+    }
+
+    /// Disarms the ticket without delivering a reply (used when an immediate
+    /// result is returned directly to the caller).
+    fn disarm(&mut self) {
+        match self {
+            Ticket::Sink { to, .. } => *to = None,
+            Ticket::Async(slot) => *slot = None,
+            Ticket::Sync(slot) => *slot = None,
         }
-        to
+    }
+
+    /// Answers `outcome`. One-shot `Async` and `Sync` targets complete in a
+    /// single lock and wake immediately (returning `None`); shared `Sink`
+    /// targets return `Some(sink)` so the caller can coalesce wakes.
+    fn answer(mut self, outcome: Outcome<R>) -> Option<Arc<dyn Sink<R>>> {
+        match &mut self {
+            Ticket::Sink { tag, to } => {
+                let to = to.take();
+                if let Some(to) = &to {
+                    to.send(*tag, outcome);
+                }
+                to
+            }
+            Ticket::Async(slot) => {
+                if let Some(slot) = slot.take() {
+                    slot.complete(Ok(outcome));
+                }
+                None
+            }
+            Ticket::Sync(slot) => {
+                if let Some(slot) = slot.take() {
+                    slot.complete(outcome);
+                }
+                None
+            }
+        }
     }
 }
 
 impl<R> Drop for Ticket<R> {
     fn drop(&mut self) {
-        if let Some(to) = self.to.take() {
-            to.send(self.tag, Outcome::Unknown);
-            to.wake();
+        match self {
+            Ticket::Sink { tag, to } => {
+                if let Some(to) = to.take() {
+                    to.send(*tag, Outcome::Unknown);
+                    to.wake();
+                }
+            }
+            Ticket::Async(slot) => {
+                if let Some(slot) = slot.take() {
+                    slot.complete(Ok(Outcome::Unknown));
+                }
+            }
+            Ticket::Sync(slot) => {
+                if let Some(slot) = slot.take() {
+                    slot.complete(Outcome::Unknown);
+                }
+            }
         }
     }
 }
@@ -515,6 +615,9 @@ impl<P: Program> Engine<P> {
             .disk_limit
             .is_some_and(|limit| initial_used.saturating_add(options.log_size) > limit);
         writer.set_full(initial_full);
+        // `Engine` always publishes via `Batch::take_snapshot`, so accumulating
+        // delta `batch.changes` is unnecessary work on every write.
+        writer.set_capture_changes(false);
         let initial_seq = publisher.seq();
         let shared = Arc::new(Shared {
             front: Mutex::new(Front {
@@ -630,25 +733,35 @@ impl<P: Program> Engine<P> {
         tag: u64,
         to: Arc<dyn Sink<P::Reply>>,
     ) -> Result<(), Stopped> {
+        self.submit_one(request_id, command, Ticket::sink(tag, to))
+    }
+
+    fn submit_one(
+        &self,
+        request_id: u128,
+        command: P::Command,
+        mut ticket: Ticket<P::Reply>,
+    ) -> Result<(), Stopped> {
         let shared = &*self.shared;
         if shared.stopped.load(Ordering::Acquire) {
+            ticket.disarm();
             return Err(Stopped);
         }
+        // Encode and hash the command BEFORE acquiring the global writer mutex.
+        let command_hash = core::hash_command(&command);
         let now = now_ms();
-        let front = shared.front.lock().map_err(|_| Stopped)?;
+        let front = match shared.front.lock() {
+            Ok(f) => f,
+            Err(_) => {
+                ticket.disarm();
+                return Err(Stopped);
+            }
+        };
         if front.shutdown || shared.stopped.load(Ordering::Acquire) {
+            ticket.disarm();
             return Err(Stopped);
         }
-        self.submit_locked(
-            front,
-            now,
-            std::iter::once(Submission {
-                request_id,
-                command,
-                tag,
-                to,
-            }),
-        )
+        self.submit_locked(front, now, std::iter::once((request_id, command, command_hash, ticket)))
     }
 
     /// Submits commands in order, for less than submitting each by itself. On
@@ -659,46 +772,49 @@ impl<P: Program> Engine<P> {
         if shared.stopped.load(Ordering::Acquire) {
             return Err(Stopped);
         }
+        // Precompute all command hashes off the global writer mutex.
+        let hashes: Vec<u128> = submissions
+            .iter()
+            .map(|s| core::hash_command(&s.command))
+            .collect();
         let now = now_ms();
         let front = shared.front.lock().map_err(|_| Stopped)?;
         if front.shutdown || shared.stopped.load(Ordering::Acquire) {
             return Err(Stopped);
         }
-        self.submit_locked(front, now, submissions.drain(..))
+        let items = submissions
+            .drain(..)
+            .zip(hashes)
+            .map(|(s, h)| (s.request_id, s.command, h, Ticket::sink(s.tag, s.to)));
+        self.submit_locked(front, now, items)
     }
 
     fn submit_locked<'a>(
         &'a self,
         mut front: std::sync::MutexGuard<'a, Front<P>>,
         now: u64,
-        mut rest: impl Iterator<Item = Submission<P>>,
+        mut rest: impl Iterator<Item = (u128, P::Command, u128, Ticket<P::Reply>)>,
     ) -> Result<(), Stopped> {
         let shared = &*self.shared;
         let mut immediate = Vec::new();
-        while let Some(s) = rest.next() {
-            let mut ticket = Ticket {
-                tag: s.tag,
-                to: Some(s.to),
-            };
+        while let Some((request_id, command, command_hash, mut ticket)) = rest.next() {
             let mut cold = core::ColdResolution::Unchecked;
             loop {
                 if front.shutdown || shared.stopped.load(Ordering::Acquire) {
                     drop(front);
                     // Dropped tickets answer `Outcome::Unknown` for already-drained items.
                     drop(ticket);
-                    for s in rest {
-                        drop(Ticket {
-                            tag: s.tag,
-                            to: Some(s.to),
-                        });
+                    for (_, _, _, t) in rest {
+                        drop(t);
                     }
                     return Ok(());
                 }
                 let flushed = shared.flushed_seq.load(Ordering::Acquire);
                 match front.writer.submit_with_flushed_nonblocking(
                     ticket,
-                    s.request_id,
-                    &s.command,
+                    request_id,
+                    &command,
+                    command_hash,
                     now,
                     flushed,
                     cold,
@@ -718,7 +834,7 @@ impl<P: Program> Engine<P> {
                         } else {
                             drop(front);
                         }
-                        cold = match (shared.find_recorded)(s.request_id) {
+                        cold = match (shared.find_recorded)(request_id) {
                             Ok(Some(rec)) => core::ColdResolution::Found(rec),
                             Ok(None) => core::ColdResolution::Absent(epoch),
                             Err(_) => core::ColdResolution::IoError,
@@ -727,11 +843,8 @@ impl<P: Program> Engine<P> {
                             Ok(f) => front = f,
                             Err(_) => {
                                 drop(ticket);
-                                for s in rest {
-                                    drop(Ticket {
-                                        tag: s.tag,
-                                        to: Some(s.to),
-                                    });
+                                for (_, _, _, t) in rest {
+                                    drop(t);
                                 }
                                 return Ok(());
                             }
@@ -749,11 +862,8 @@ impl<P: Program> Engine<P> {
                             Err(_) => {
                                 // Judging panicked in another thread. Dropped tickets
                                 // answer that the outcome is unknown.
-                                for s in rest {
-                                    drop(Ticket {
-                                        tag: s.tag,
-                                        to: Some(s.to),
-                                    });
+                                for (_, _, _, t) in rest {
+                                    drop(t);
                                 }
                                 return Ok(());
                             }
@@ -767,6 +877,11 @@ impl<P: Program> Engine<P> {
         } else {
             Vec::new()
         };
+        let dying_ids = if front.writer.has_dying_ids() {
+            front.writer.take_dying_ids()
+        } else {
+            Vec::new()
+        };
         let wake_flusher = front.idle && front.writer.has_batch();
         if wake_flusher {
             // Cleared here, so that others do not wake the flusher as well.
@@ -777,6 +892,7 @@ impl<P: Program> Engine<P> {
             shared.work.notify_one();
         }
         drop(retired);
+        drop(dying_ids);
         if !immediate.is_empty() {
             let mut wakes = Wakes(Vec::new());
             for (ticket, outcome) in immediate {
@@ -800,9 +916,9 @@ impl<P: Program> Engine<P> {
         request_id: u128,
         command: P::Command,
     ) -> Result<Outcome<P::Reply>, Stopped> {
-        let (to, from) = completions();
-        self.submit(request_id, command, 0, to)?;
-        from.recv().map(|(_, outcome)| outcome).map_err(|_| Stopped)
+        let slot = SyncSlot::new();
+        self.submit_one(request_id, command, Ticket::sync_slot(slot.clone()))?;
+        Ok(slot.wait())
     }
 
     /// Submits a command, and returns its outcome to be awaited, on any async
@@ -815,7 +931,9 @@ impl<P: Program> Engine<P> {
     /// while it waits for the housekeeper ([`Options::max_pending_logs`]).
     pub fn call_async(&self, request_id: u128, command: P::Command) -> Pending<P::Reply> {
         let slot = Slot::new();
-        if let Err(stopped) = self.submit(request_id, command, 0, slot.clone()) {
+        if let Err(stopped) =
+            self.submit_one(request_id, command, Ticket::async_slot(slot.clone()))
+        {
             slot.put(Err(stopped));
         }
         Pending(slot)
@@ -1139,14 +1257,14 @@ fn lookup<P: Program>(
     shared: &Shared<P>,
     request_id: u128,
 ) -> Result<Lookup<P::Reply>, LookupError> {
-    let (to, from) = completions();
-    match ask(shared, request_id, to, true)? {
+    let slot = SyncSlot::new();
+    match ask(shared, request_id, Ticket::sync_slot(slot.clone()), true)? {
         Ask::Flushed(reply) => return Ok(Lookup::Done(reply)),
         Ask::NotYet => return Ok(Lookup::NotYet),
         Ask::ColdCheck => return conclude_cold(shared, request_id),
         Ask::Queued => {}
     }
-    let (_, outcome) = from.recv().map_err(|_| LookupError::Stopped)?;
+    let outcome = slot.wait();
     conclude(shared, request_id, outcome)
 }
 
@@ -1159,13 +1277,13 @@ fn conclude_cold<P: Program>(
     }
     // Bloom false positive or concurrently pruned bucket: re-check without
     // cold disk search so expiry / NotYet semantics match exactly.
-    let (to, from) = completions();
-    match ask(shared, request_id, to, false)? {
+    let slot = SyncSlot::new();
+    match ask(shared, request_id, Ticket::sync_slot(slot.clone()), false)? {
         Ask::Flushed(reply) => Ok(Lookup::Done(reply)),
         Ask::NotYet => Ok(Lookup::NotYet),
         Ask::ColdCheck => unreachable!("allow_cold is false"),
         Ask::Queued => {
-            let (_, outcome) = from.recv().map_err(|_| LookupError::Stopped)?;
+            let outcome = slot.wait();
             conclude(shared, request_id, outcome)
         }
     }
@@ -1176,7 +1294,12 @@ async fn lookup_async<P: Program>(
     request_id: u128,
 ) -> Result<Lookup<P::Reply>, LookupError> {
     let slot = Slot::new();
-    let job_outcome = match ask(shared, request_id, slot.clone(), true)? {
+    let job_outcome = match ask(
+        shared,
+        request_id,
+        Ticket::async_slot(slot.clone()),
+        true,
+    )? {
         Ask::Flushed(reply) => return Ok(Lookup::Done(reply)),
         Ask::NotYet => return Ok(Lookup::NotYet),
         Ask::ColdCheck => None,
@@ -1291,21 +1414,24 @@ enum Ask<R> {
 fn ask<P: Program>(
     shared: &Shared<P>,
     request_id: u128,
-    to: Arc<dyn Sink<P::Reply>>,
+    mut ticket: Ticket<P::Reply>,
     allow_cold: bool,
 ) -> Result<Ask<P::Reply>, LookupError> {
     if shared.stopped.load(Ordering::Acquire) {
+        ticket.disarm();
         return Err(LookupError::Stopped);
     }
-    let mut ticket = Ticket {
-        tag: 0,
-        to: Some(to),
-    };
     let now = now_ms();
-    let mut front = shared.front.lock().map_err(|_| LookupError::Stopped)?;
+    let mut front = match shared.front.lock() {
+        Ok(f) => f,
+        Err(_) => {
+            ticket.disarm();
+            return Err(LookupError::Stopped);
+        }
+    };
     loop {
         if front.shutdown || shared.stopped.load(Ordering::Acquire) {
-            ticket.to = None;
+            ticket.disarm();
             return Err(LookupError::Stopped);
         }
         let flushed = shared.flushed_seq.load(Ordering::Acquire);
@@ -1315,15 +1441,15 @@ fn ask<P: Program>(
         {
             Ok(core::FindNonblocking::Result(core::FindResult::Queued)) => break,
             Ok(core::FindNonblocking::Result(core::FindResult::Flushed(mut unused, reply))) => {
-                unused.to = None;
+                unused.disarm();
                 return Ok(Ask::Flushed(reply));
             }
             Ok(core::FindNonblocking::Result(core::FindResult::NotYet(mut unused))) => {
-                unused.to = None;
+                unused.disarm();
                 return Ok(Ask::NotYet);
             }
             Ok(core::FindNonblocking::ColdCheck(mut unused)) => {
-                unused.to = None;
+                unused.disarm();
                 return Ok(Ask::ColdCheck);
             }
             Err(back) => {
@@ -1332,15 +1458,29 @@ fn ask<P: Program>(
                     front.idle = false;
                     shared.work.notify_one();
                 }
-                front = shared.room.wait(front).map_err(|_| LookupError::Stopped)?;
+                front = match shared.room.wait(front) {
+                    Ok(f) => f,
+                    Err(_) => {
+                        ticket.disarm();
+                        return Err(LookupError::Stopped);
+                    }
+                };
             }
         }
     }
+    let dying_ids = if front.writer.has_dying_ids() {
+        front.writer.take_dying_ids()
+    } else {
+        Vec::new()
+    };
     if front.idle && front.writer.has_batch() {
         front.idle = false;
         drop(front);
         shared.work.notify_one();
+    } else {
+        drop(front);
     }
+    drop(dying_ids);
     Ok(Ask::Queued)
 }
 
@@ -1649,8 +1789,11 @@ fn flush_loop<P: Program, D: Dir>(
     let mut reported = false;
     let mut wakes = Wakes(Vec::new());
     let mut pending_retired: Option<Arc<core::Snapshot<P>>> = None;
+    // Double-buffered `Batch` reused across flushes to avoid per-batch
+    // reallocations of the up-to-1 MiB WAL frame and waiters buffers.
+    let mut batch_buf: core::Batch<P, Ticket<P::Reply>> = core::Batch::new(0);
     loop {
-        let (batch, new_log) = {
+        let (has_batch, new_log) = {
             let mut front = match shared.front.lock() {
                 Ok(front) => front,
                 // Judging panicked, so the state is in doubt. What was already
@@ -1674,28 +1817,35 @@ fn flush_loop<P: Program, D: Dir>(
             front
                 .writer
                 .set_durable_seq(shared.flushed_seq.load(Ordering::Acquire));
-            let batch = front.writer.take_batch();
+            let has_batch = front.writer.take_batch_into(&mut batch_buf);
             // After the batch just taken, which ends at the last change.
             let new_log = (front.new_logs_asked > front.new_logs_done)
                 .then(|| (front.new_logs_asked, front.writer.last_seq() + 1));
-            match (batch, new_log) {
-                (None, None) if front.shutdown => {
+            match (has_batch, new_log) {
+                (false, None) if front.shutdown => {
                     let (close, next) = (front.close, front.writer.last_seq() + 1);
                     let retired = std::mem::take(&mut front.retired);
+                    let dying_ids = front.writer.take_dying_ids();
                     drop(front);
                     drop(overflow_drop);
                     drop(retired);
+                    drop(dying_ids);
                     if close && !store.is_poisoned() {
                         start_empty_log(&mut store, &shared, next);
                     }
                     return;
                 }
-                (None, None) => {
-                    if !front.retired.is_empty() || overflow_drop.is_some() {
+                (false, None) => {
+                    if !front.retired.is_empty()
+                        || overflow_drop.is_some()
+                        || front.writer.has_dying_ids()
+                    {
                         let retired = std::mem::take(&mut front.retired);
+                        let dying_ids = front.writer.take_dying_ids();
                         drop(front);
                         drop(overflow_drop);
                         drop(retired);
+                        drop(dying_ids);
                         continue;
                     }
                     front.idle = true;
@@ -1712,8 +1862,9 @@ fn flush_loop<P: Program, D: Dir>(
                 }
             }
         };
-        if let Some(batch) = batch {
-            pending_retired = commit(&mut store, &shared, batch, &mut wakes, &mut reported);
+        if has_batch {
+            pending_retired =
+                commit(&mut store, &shared, &mut batch_buf, &mut wakes, &mut reported);
         }
         if let Some((_, next)) = new_log
             && !store.is_poisoned()
@@ -1762,14 +1913,16 @@ fn attach_shipper_shared<P: Program>(shared: &Shared<P>) -> BatchReceiver {
     rx
 }
 
-/// Stores a batch, publishes it and answers it.
+/// Stores a batch in place, publishes it, answers and wakes waiting callers,
+/// and then fans out to any live replication shippers and change-feed
+/// subscribers so subscriber overhead never delays write replies.
 ///
 /// Returns the previously published snapshot so the flusher can hand it back
 /// to the allocating caller thread instead of dropping it on the flush path.
 fn commit<P: Program, D: Dir>(
     store: &mut Store<D>,
     shared: &Shared<P>,
-    mut batch: core::Batch<P, Ticket<P::Reply>>,
+    batch: &mut core::Batch<P, Ticket<P::Reply>>,
     wakes: &mut Wakes<P::Reply>,
     reported: &mut bool,
 ) -> Option<Arc<core::Snapshot<P>>> {
@@ -1782,12 +1935,13 @@ fn commit<P: Program, D: Dir>(
                 wakes.add(sink);
             }
         });
+        wakes.wake();
         return None;
     }
     let count = batch.len() as u64;
     let mut snapshot = batch.take_snapshot();
     let mut retired: Option<Arc<core::Snapshot<P>>> = None;
-    let result = core::commit_returning_payload(
+    let result = core::commit_in_place(
         store,
         batch,
         Faults::default(),
@@ -1814,8 +1968,11 @@ fn commit<P: Program, D: Dir>(
             }
         },
     );
+    // Wake waiting write callers FIRST so shipper/subscriber mutexes and
+    // payload copies never add to write tail latency.
+    wakes.wake();
     match result {
-        Ok(Some((first_seq, batch_count, time_ms, payload))) => {
+        Ok(Some((first_seq, batch_count, time_ms, payload_len))) => {
             // Sample subscriber/shipper flags AFTER `fsync` with Acquire so any
             // subscriber registering during an in-flight flush cannot miss this
             // batch between backfill and live streaming.
@@ -1826,7 +1983,7 @@ fn commit<P: Program, D: Dir>(
                     first_seq,
                     count: batch_count,
                     time_ms,
-                    payload,
+                    payload: batch.payload_slice(payload_len).to_vec(),
                 });
                 if has_shippers {
                     let mut shippers = shared

@@ -346,28 +346,19 @@ where
         }
     }
 
-    let mut groups: BTreeSet<I::Key> = BTreeSet::new();
+    let mut groups: BTreeMap<I::Key, usize> = BTreeMap::new();
     for &maybe_val in final_writes.values() {
         if let Some(val) = maybe_val
             && is_active(val)
             && let Some(g) = I::key(val)
         {
-            groups.insert(g);
+            *groups.entry(g).or_insert(0) += 1;
         }
     }
 
-    for group in groups {
-        let mut count = 0usize;
+    for (group, mut count) in groups {
         for (pk, val) in table.find(&group) {
             if !final_writes.contains_key(pk) && is_active(val) {
-                count += 1;
-            }
-        }
-        for &maybe_val in final_writes.values() {
-            if let Some(val) = maybe_val
-                && is_active(val)
-                && I::key(val).as_ref() == Some(&group)
-            {
                 count += 1;
             }
         }

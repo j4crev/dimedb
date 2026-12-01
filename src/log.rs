@@ -771,6 +771,57 @@ impl<D: Disk> Log<D> {
         self.poisoned
     }
 
+    /// Writes one batch in place, stamping the frame header into the first
+    /// [`FRAME_HEADER`] bytes of `frame` and zero-padding to a [`BLOCK`]
+    /// boundary. Avoids copying the payload into `self.frame_buf`.
+    pub(crate) fn append_in_place(
+        &mut self,
+        first_seq: u64,
+        count: u32,
+        frame: &mut Vec<u8>,
+        time_ms: u64,
+    ) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other("an earlier write or flush failed"));
+        }
+        debug_assert!(frame.len() >= FRAME_HEADER);
+        let payload_len = frame.len() - FRAME_HEADER;
+        let size = frame_size(payload_len);
+        if !self.fits(payload_len) {
+            return Err(io::Error::other("the batch does not fit in the log"));
+        }
+        frame[0..4].copy_from_slice(&FRAME_MAGIC.to_le_bytes());
+        frame[4..12].copy_from_slice(&self.id.to_le_bytes());
+        frame[12..20].copy_from_slice(&self.next_batch.to_le_bytes());
+        frame[20..28].copy_from_slice(&first_seq.to_le_bytes());
+        frame[28..36].copy_from_slice(&time_ms.to_le_bytes());
+        frame[36..40].copy_from_slice(&count.to_le_bytes());
+        frame[40..44].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        let crc = crc32c::crc32c_append(
+            crc32c::crc32c(&frame[..CRC_AT]),
+            &frame[FRAME_HEADER..FRAME_HEADER + payload_len],
+        );
+        frame[CRC_AT..FRAME_HEADER].copy_from_slice(&crc.to_le_bytes());
+        frame.resize(size, 0);
+
+        let mut result = self.disk.write_at(self.end, frame);
+        if result.is_ok() && !self.faults.skip_flush {
+            result = self.disk.flush();
+        }
+        match result {
+            Ok(()) => {
+                self.end += size as u64;
+                self.next_batch += 1;
+                self.time_ms = self.time_ms.max(time_ms);
+                Ok(())
+            }
+            Err(e) => {
+                self.poisoned = true;
+                Err(e)
+            }
+        }
+    }
+
     /// Writes one batch, judged by times up to `time_ms`, and flushes it.
     pub fn append(
         &mut self,

@@ -32,8 +32,9 @@ embedded with zero networking.
   price of applying each request once. Size the window for it.
   `Limits::max_request_ids` is the hard stop: new changes are refused while that
   many are held.
-- **Keep `read` closures short.** Reads and publishing share a lock, so a slow
-  read delays replies.
+- **Long-lived `read` closures pin a CoW snapshot.** Reads are lock-free and do
+  not block publishing or write replies, but holding a read open delays freeing
+  superseded B-tree nodes along mutated paths.
 - **Looking up an expired key is slow**: it reads every log. It should be rare;
   `Engine::lookup_async` bounds concurrent file searches with
   `Options::max_concurrent_lookups` (default 4).

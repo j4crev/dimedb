@@ -237,6 +237,18 @@ enum Group<R> {
         len: usize,
         max_seq: u64,
     },
+    /// Hot bucket incrementally compacting its shards (`0..next_shard` already
+    /// in `filter`, `next_shard..` still in `tables`) so demotion never stalls
+    /// the writer mutex for milliseconds on large buckets.
+    Demoting {
+        tables: Vec<Table<R>>,
+        next_shard: usize,
+        hot_count: usize,
+        cold_count: usize,
+        filter: BloomFilter,
+        overlay: HashMap<u128, Recorded<R>>,
+        overlay_max_seq: u64,
+    },
     /// Older durable bucket in the retry window: guarded by compact in-memory
     /// Bloom filters (~2 bytes/ID) backed by `ids-*` / `log-*` files on disk.
     Cold {
@@ -253,6 +265,12 @@ impl<R> Group<R> {
     fn len(&self) -> usize {
         match self {
             Group::Hot { len, .. } => *len,
+            Group::Demoting {
+                hot_count,
+                cold_count,
+                overlay,
+                ..
+            } => *hot_count + *cold_count + overlay.len(),
             Group::Cold { count, .. } => *count,
         }
     }
@@ -269,6 +287,29 @@ impl<R: Clone> Clone for Group<R> {
                 tables: tables.clone(),
                 len: *len,
                 max_seq: *max_seq,
+            },
+            Group::Demoting {
+                tables,
+                next_shard,
+                hot_count,
+                cold_count,
+                filter,
+                overlay,
+                overlay_max_seq,
+            } => Group::Demoting {
+                tables: tables.clone(),
+                next_shard: *next_shard,
+                hot_count: *hot_count,
+                cold_count: *cold_count,
+                filter: BloomFilter {
+                    blocks: filter.blocks.clone(),
+                    seed1: filter.seed1,
+                    seed2: filter.seed2,
+                    len: filter.len,
+                    capacity: filter.capacity,
+                },
+                overlay: overlay.clone(),
+                overlay_max_seq: *overlay_max_seq,
             },
             Group::Cold {
                 filters,
@@ -298,6 +339,8 @@ pub struct Ids<R> {
     groups: BTreeMap<u64, Group<R>>,
     /// Keys of currently `Hot` groups, for O(1) demotion checks.
     hot_groups: BTreeSet<u64>,
+    /// Key of the group currently in incremental `Group::Demoting`, if any.
+    demoting_group: Option<u64>,
     /// Keys of `Cold` groups with non-empty `overlay` maps.
     cold_overlays: BTreeSet<u64>,
     /// The span of time one group covers, if IDs expire.
@@ -336,6 +379,7 @@ impl<R: Clone> Clone for Ids<R> {
         Ids {
             groups: self.groups.clone(),
             hot_groups: self.hot_groups.clone(),
+            demoting_group: self.demoting_group,
             cold_overlays: self.cold_overlays.clone(),
             slice: self.slice,
             hot_window_ms: self.hot_window_ms,
@@ -380,6 +424,10 @@ impl<R> Ids<R> {
     const MAX_SLICE_MS: u64 = 2_000;
     /// Newest buckets kept hot in RAM before demoting to Bloom filters.
     const DEFAULT_HOT_WINDOW_MS: u64 = 5_000;
+    /// Maximum IDs hashed into a Bloom filter per incremental `demote_hot` call.
+    /// Small buckets finish in a single call (skipping empty shards cheaply),
+    /// while huge 400k-ID buckets are bounded to ~15 µs per call under lock.
+    const DEMOTE_IDS_PER_CALL: usize = 1024;
 
     fn new(window: Option<u64>) -> Self {
         let slice = window.map(|w| (w / Self::GROUPS).clamp(1, Self::MAX_SLICE_MS));
@@ -390,6 +438,7 @@ impl<R> Ids<R> {
         Ids {
             groups: BTreeMap::new(),
             hot_groups: BTreeSet::new(),
+            demoting_group: None,
             cold_overlays: BTreeSet::new(),
             slice,
             hot_window_ms,
@@ -405,6 +454,16 @@ impl<R> Ids<R> {
 
     pub(crate) fn cold_epoch(&self) -> u64 {
         self.cold_epoch
+    }
+
+    pub(crate) fn has_dying(&self) -> bool {
+        !self.dying.is_empty()
+    }
+
+    /// Transfers forgotten/demoted hash tables out so callers can deallocate
+    /// them off the writer mutex.
+    pub(crate) fn take_dying(&mut self) -> Vec<HashMap<u128, Recorded<R>>> {
+        std::mem::take(&mut self.dying)
     }
 
     #[cfg(test)]
@@ -486,6 +545,29 @@ impl<R> Ids<R> {
                 Some(rec) => MemoryLookup::Found(rec),
                 None => MemoryLookup::Absent,
             },
+            Some(Group::Demoting {
+                tables,
+                next_shard,
+                filter,
+                overlay,
+                ..
+            }) => {
+                if !overlay.is_empty()
+                    && let Some(rec) = overlay.get(&id)
+                {
+                    return MemoryLookup::Found(rec);
+                }
+                if table >= *next_shard {
+                    return match tables[table].get(&id) {
+                        Some(rec) => MemoryLookup::Found(rec),
+                        None => MemoryLookup::Absent,
+                    };
+                }
+                if self.loader.is_none() || !filter.might_contain(id) {
+                    return MemoryLookup::Absent;
+                }
+                MemoryLookup::ColdHit
+            }
             Some(Group::Cold {
                 filters, overlay, ..
             }) => {
@@ -512,6 +594,29 @@ impl<R> Ids<R> {
         match self.groups.get(&group) {
             None => Ok(None),
             Some(Group::Hot { tables, .. }) => Ok(tables[table].get(&id).map(Cow::Borrowed)),
+            Some(Group::Demoting {
+                tables,
+                next_shard,
+                filter,
+                overlay,
+                ..
+            }) => {
+                if !overlay.is_empty()
+                    && let Some(rec) = overlay.get(&id)
+                {
+                    return Ok(Some(Cow::Borrowed(rec)));
+                }
+                if table >= *next_shard {
+                    return Ok(tables[table].get(&id).map(Cow::Borrowed));
+                }
+                if !filter.might_contain(id) {
+                    return Ok(None);
+                }
+                let Some(loader) = &self.loader else {
+                    return Ok(None);
+                };
+                Ok(loader(id)?.map(Cow::Owned))
+            }
             Some(Group::Cold {
                 filters, overlay, ..
             }) => {
@@ -557,6 +662,16 @@ impl<R> Ids<R> {
                     *max_seq = (*max_seq).max(seq);
                     if tables[table].insert(id, recorded).is_none() {
                         *len += 1;
+                        self.len += 1;
+                    }
+                }
+                Group::Demoting {
+                    overlay,
+                    overlay_max_seq,
+                    ..
+                } => {
+                    *overlay_max_seq = (*overlay_max_seq).max(seq);
+                    if overlay.insert(id, recorded).is_none() {
                         self.len += 1;
                     }
                 }
@@ -617,10 +732,10 @@ impl<R> Ids<R> {
                 *count += added;
                 self.len += added;
             }
-            Some(Group::Hot { .. }) => {
+            Some(Group::Hot { .. } | Group::Demoting { .. }) => {
                 // Only called for groups wholly older than `hot_cutoff`, which
                 // are never created as `Hot` during recovery.
-                unreachable!("insert_cold_keys called on a hot group");
+                unreachable!("insert_cold_keys called on a hot/demoting group");
             }
             None => {
                 self.groups.insert(
@@ -637,10 +752,87 @@ impl<R> Ids<R> {
         }
     }
 
+    /// Advances the currently demoting group until at least `max_ids` IDs have
+    /// been hashed into the Bloom filter (skipping empty shards in the same
+    /// call), finalizing it into `Group::Cold` once all shards are compacted.
+    fn step_demoting(&mut self, max_ids: usize) {
+        let Some(g) = self.demoting_group else {
+            return;
+        };
+        let finished = match self.groups.get_mut(&g) {
+            Some(Group::Demoting {
+                tables,
+                next_shard,
+                hot_count,
+                cold_count,
+                filter,
+                ..
+            }) => {
+                let mut hashed = 0usize;
+                let mut i = *next_shard;
+                while i < tables.len() {
+                    let moved = std::mem::take(&mut tables[i]);
+                    let n = moved.len();
+                    for &id in moved.keys() {
+                        filter.insert(id);
+                    }
+                    *hot_count = hot_count.saturating_sub(n);
+                    *cold_count += n;
+                    if moved.capacity() > 0 {
+                        self.dying.push(moved);
+                    }
+                    hashed += n;
+                    i += 1;
+                    if hashed >= max_ids {
+                        break;
+                    }
+                }
+                *next_shard = i;
+                self.cold_epoch = self.cold_epoch.wrapping_add(1);
+                i >= tables.len()
+            }
+            _ => {
+                self.demoting_group = None;
+                return;
+            }
+        };
+        if finished {
+            self.demoting_group = None;
+            if let Some(Group::Demoting {
+                cold_count,
+                filter,
+                overlay,
+                overlay_max_seq,
+                ..
+            }) = self.groups.remove(&g)
+            {
+                let has_overlay = !overlay.is_empty();
+                let count = cold_count + overlay.len();
+                self.groups.insert(
+                    g,
+                    Group::Cold {
+                        filters: vec![Arc::new(filter)],
+                        count,
+                        overlay,
+                        overlay_max_seq,
+                    },
+                );
+                if has_overlay {
+                    self.cold_overlays.insert(g);
+                }
+                self.cold_epoch = self.cold_epoch.wrapping_add(1);
+            }
+        }
+    }
+
     /// Demotes hot buckets wholly older than `now_ms - hot_window_ms` whose
     /// entries are already durable on disk (`max_seq <= durable_seq`) into
-    /// compact Bloom filters (~2 bytes/ID). Demotes at most `max_groups` hot
-    /// buckets per call to bound per-request work.
+    /// compact Bloom filters (~2 bytes/ID).
+    ///
+    /// When `max_groups == usize::MAX` (recovery / bulk compaction), finishes
+    /// all eligible buckets immediately; otherwise bounds per-call work to
+    /// `DEMOTE_IDS_PER_CALL` IDs so the writer mutex never stalls
+    /// for milliseconds on large buckets.
     pub fn demote_hot(&mut self, now_ms: u64, durable_seq: u64, max_groups: usize) {
         let Some(slice) = self.slice else {
             return;
@@ -648,105 +840,154 @@ impl<R> Ids<R> {
         if self.loader.is_none() {
             return;
         }
+        let bulk = max_groups == usize::MAX;
 
-        // First compact any cold-group overlays whose entries are now durable.
-        if !self.cold_overlays.is_empty() {
-            let ready: Vec<u64> = self
-                .cold_overlays
-                .iter()
-                .copied()
-                .filter(|g| {
-                    matches!(
-                        self.groups.get(g),
-                        Some(Group::Cold {
-                            overlay_max_seq, ..
-                        }) if *overlay_max_seq <= durable_seq
-                    )
-                })
-                .collect();
-            for g in ready {
-                let (s1, s2) = self.next_seeds();
-                if let Some(Group::Cold {
-                    filters,
-                    overlay,
-                    overlay_max_seq,
-                    ..
-                }) = self.groups.get_mut(&g)
-                {
-                    let extra = overlay.len();
-                    if extra > 0 {
-                        let reused = filters
-                            .last_mut()
-                            .and_then(Arc::get_mut)
-                            .filter(|f| f.has_room(extra));
-                        if let Some(filter) = reused {
-                            for &id in overlay.keys() {
-                                filter.insert(id);
-                            }
-                        } else {
-                            let mut filter = BloomFilter::with_capacity(extra, s1, s2);
-                            for &id in overlay.keys() {
-                                filter.insert(id);
-                            }
-                            filters.push(Arc::new(filter));
+        // First compact ready cold-group overlays without heap allocation.
+        while !self.cold_overlays.is_empty() {
+            let ready = self.cold_overlays.iter().copied().find(|g| {
+                matches!(
+                    self.groups.get(g),
+                    Some(Group::Cold {
+                        overlay_max_seq, ..
+                    }) if *overlay_max_seq <= durable_seq
+                )
+            });
+            let Some(g) = ready else {
+                break;
+            };
+            let (s1, s2) = self.next_seeds();
+            if let Some(Group::Cold {
+                filters,
+                overlay,
+                overlay_max_seq,
+                ..
+            }) = self.groups.get_mut(&g)
+            {
+                let extra = overlay.len();
+                if extra > 0 {
+                    let reused = filters
+                        .last_mut()
+                        .and_then(Arc::get_mut)
+                        .filter(|f| f.has_room(extra));
+                    if let Some(filter) = reused {
+                        for &id in overlay.keys() {
+                            filter.insert(id);
                         }
-                        let old = std::mem::take(overlay);
-                        if old.capacity() > 0 {
-                            self.dying.push(old);
+                    } else {
+                        let mut filter = BloomFilter::with_capacity(extra, s1, s2);
+                        for &id in overlay.keys() {
+                            filter.insert(id);
                         }
+                        filters.push(Arc::new(filter));
                     }
-                    *overlay_max_seq = 0;
-                    self.cold_epoch = self.cold_epoch.wrapping_add(1);
+                    let old = std::mem::take(overlay);
+                    if old.capacity() > 0 {
+                        self.dying.push(old);
+                    }
                 }
-                self.cold_overlays.remove(&g);
+                *overlay_max_seq = 0;
+                self.cold_epoch = self.cold_epoch.wrapping_add(1);
             }
-        }
-
-        if max_groups == 0 || self.hot_groups.is_empty() {
-            self.dying.pop();
-            return;
-        }
-        let hot_cutoff = now_ms.saturating_sub(self.hot_window_ms);
-        let mut to_demote = Vec::new();
-        for &g in &self.hot_groups {
-            let end = g.saturating_add(1).saturating_mul(slice);
-            if end > hot_cutoff {
+            self.cold_overlays.remove(&g);
+            if !bulk {
                 break;
             }
-            if let Some(Group::Hot { max_seq, .. }) = self.groups.get(&g)
-                && *max_seq <= durable_seq
-            {
-                to_demote.push(g);
-                if to_demote.len() >= max_groups {
+        }
+
+        if max_groups == 0 {
+            if self.dying.len() > 512 {
+                self.dying.pop();
+            }
+            return;
+        }
+
+        if bulk {
+            self.step_demoting(usize::MAX);
+            let hot_cutoff = now_ms.saturating_sub(self.hot_window_ms);
+            loop {
+                let next = self.hot_groups.iter().copied().find(|&g| {
+                    let end = g.saturating_add(1).saturating_mul(slice);
+                    end <= hot_cutoff
+                        && matches!(
+                            self.groups.get(&g),
+                            Some(Group::Hot { max_seq, .. }) if *max_seq <= durable_seq
+                        )
+                });
+                let Some(g) = next else {
+                    break;
+                };
+                let (s1, s2) = self.next_seeds();
+                self.hot_groups.remove(&g);
+                if let Some(Group::Hot { tables, len, .. }) = self.groups.remove(&g) {
+                    let mut filter = BloomFilter::with_capacity(len, s1, s2);
+                    for table in &tables {
+                        for &id in table.keys() {
+                            filter.insert(id);
+                        }
+                    }
+                    self.groups.insert(
+                        g,
+                        Group::Cold {
+                            filters: vec![Arc::new(filter)],
+                            count: len,
+                            overlay: HashMap::new(),
+                            overlay_max_seq: 0,
+                        },
+                    );
+                    self.dying
+                        .extend(tables.into_iter().filter(|t| t.capacity() > 0));
+                    self.cold_epoch = self.cold_epoch.wrapping_add(1);
+                }
+            }
+            self.dying.clear();
+            return;
+        }
+
+        // Incremental path: advance active demotion, or start one new eligible group.
+        if self.demoting_group.is_some() {
+            self.step_demoting(Self::DEMOTE_IDS_PER_CALL);
+        } else if !self.hot_groups.is_empty() {
+            let hot_cutoff = now_ms.saturating_sub(self.hot_window_ms);
+            let mut candidate = None;
+            for &g in &self.hot_groups {
+                let end = g.saturating_add(1).saturating_mul(slice);
+                if end > hot_cutoff {
+                    break;
+                }
+                if let Some(Group::Hot { max_seq, .. }) = self.groups.get(&g)
+                    && *max_seq <= durable_seq
+                {
+                    candidate = Some(g);
                     break;
                 }
             }
-        }
-        for g in to_demote {
-            let (s1, s2) = self.next_seeds();
-            self.hot_groups.remove(&g);
-            if let Some(Group::Hot { tables, len, .. }) = self.groups.remove(&g) {
-                let mut filter = BloomFilter::with_capacity(len, s1, s2);
-                for table in &tables {
-                    for &id in table.keys() {
-                        filter.insert(id);
-                    }
+            if let Some(g) = candidate {
+                let (s1, s2) = self.next_seeds();
+                self.hot_groups.remove(&g);
+                if let Some(Group::Hot { tables, len, .. }) = self.groups.remove(&g) {
+                    let filter = BloomFilter::with_capacity(len, s1, s2);
+                    self.groups.insert(
+                        g,
+                        Group::Demoting {
+                            tables,
+                            next_shard: 0,
+                            hot_count: len,
+                            cold_count: 0,
+                            filter,
+                            overlay: HashMap::new(),
+                            overlay_max_seq: 0,
+                        },
+                    );
+                    self.demoting_group = Some(g);
+                    self.step_demoting(Self::DEMOTE_IDS_PER_CALL);
                 }
-                self.groups.insert(
-                    g,
-                    Group::Cold {
-                        filters: vec![Arc::new(filter)],
-                        count: len,
-                        overlay: HashMap::new(),
-                        overlay_max_seq: 0,
-                    },
-                );
-                self.dying
-                    .extend(tables.into_iter().filter(|t| t.capacity() > 0));
-                self.cold_epoch = self.cold_epoch.wrapping_add(1);
             }
         }
-        self.dying.pop();
+        // Keep `dying` bounded for direct `Writer` callers that do not drain it
+        // off-lock via `take_dying`.
+        if self.dying.len() > 512 {
+            self.dying.pop();
+        }
     }
 
     /// Inserts every ID that `read` hands to the function it is given, with
@@ -867,6 +1108,9 @@ impl<R> Ids<R> {
             .values()
             .map(|g| match g {
                 Group::Hot { len, .. } => *len,
+                Group::Demoting {
+                    hot_count, overlay, ..
+                } => *hot_count + overlay.len(),
                 Group::Cold { overlay, .. } => overlay.len(),
             })
             .sum()
@@ -878,6 +1122,7 @@ impl<R> Ids<R> {
             .values()
             .map(|g| match g {
                 Group::Hot { .. } => 0,
+                Group::Demoting { cold_count, .. } => *cold_count,
                 Group::Cold { count, overlay, .. } => count.saturating_sub(overlay.len()),
             })
             .sum()
@@ -889,6 +1134,7 @@ impl<R> Ids<R> {
             .values()
             .map(|g| match g {
                 Group::Hot { .. } => 0,
+                Group::Demoting { filter, .. } => filter.bytes(),
                 Group::Cold { filters, .. } => filters.iter().map(|f| f.bytes()).sum(),
             })
             .sum()
@@ -918,6 +1164,23 @@ impl<R> Ids<R> {
                     self.dying
                         .extend(tables.into_iter().filter(|t| t.capacity() > 0));
                 }
+                Group::Demoting {
+                    tables,
+                    hot_count,
+                    cold_count,
+                    overlay,
+                    ..
+                } => {
+                    if self.demoting_group == Some(group_key) {
+                        self.demoting_group = None;
+                    }
+                    self.len -= hot_count + cold_count + overlay.len();
+                    self.dying
+                        .extend(tables.into_iter().filter(|t| t.capacity() > 0));
+                    if overlay.capacity() > 0 {
+                        self.dying.push(overlay);
+                    }
+                }
                 Group::Cold { count, overlay, .. } => {
                     self.cold_overlays.remove(&group_key);
                     self.len -= count;
@@ -927,7 +1190,9 @@ impl<R> Ids<R> {
                 }
             }
         }
-        self.dying.pop();
+        if self.dying.len() > 512 {
+            self.dying.pop();
+        }
     }
 
     #[cfg(test)]
@@ -936,6 +1201,14 @@ impl<R> Ids<R> {
             Group::Hot { tables, .. } => tables
                 .iter()
                 .flat_map(HashMap::iter)
+                .collect::<Vec<_>>()
+                .into_iter(),
+            Group::Demoting {
+                tables, overlay, ..
+            } => tables
+                .iter()
+                .flat_map(HashMap::iter)
+                .chain(overlay.iter())
                 .collect::<Vec<_>>()
                 .into_iter(),
             Group::Cold { overlay, .. } => overlay.iter().collect::<Vec<_>>().into_iter(),
@@ -2274,6 +2547,29 @@ impl<D: Dir> Store<D> {
             self.rotate(first_seq)?;
         }
         self.log.append(first_seq, count, payload, time_ms)?;
+        self.stored_ms = self.stored_ms.max(time_ms);
+        Ok(())
+    }
+
+    /// Like [`Self::append`], stamping the frame header and padding directly
+    /// into `frame` (which already holds `FRAME_HEADER` reserved leading bytes
+    /// followed by the payload) to avoid copying the payload into `Log::frame_buf`.
+    pub(crate) fn append_in_place(
+        &mut self,
+        first_seq: u64,
+        count: u32,
+        frame: &mut Vec<u8>,
+        time_ms: u64,
+    ) -> io::Result<()> {
+        if self.is_poisoned() {
+            return Err(io::Error::other("an earlier write or flush failed"));
+        }
+        let payload_len = frame.len().saturating_sub(log::FRAME_HEADER);
+        if !self.log.fits(payload_len) {
+            self.rotate(first_seq)?;
+        }
+        self.log
+            .append_in_place(first_seq, count, frame, time_ms)?;
         self.stored_ms = self.stored_ms.max(time_ms);
         Ok(())
     }

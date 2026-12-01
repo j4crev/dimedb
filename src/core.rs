@@ -6,6 +6,7 @@
 //! [`commit`] puts the batch on disk, and only then shows its changes to the
 //! [`Publisher`] and releases its replies.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::io;
 use std::mem;
@@ -14,11 +15,30 @@ use std::sync::Arc;
 use arc_swap::{ArcSwap, Guard};
 
 use crate::disk::Dir;
-use crate::log::{self, Entry, OpenError, frame_size};
+use crate::log::{self, Entry, FRAME_HEADER, OpenError, frame_size};
 use crate::program::{Program, Verdict, Write};
 use crate::store::{self, Ids, MemoryLookup, Recorded, Store};
 use crate::table::Tables;
 use crate::wire::{Encode, hash128};
+
+thread_local! {
+    static CMD_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Encodes and hashes `command` using a thread-local scratch buffer so callers
+/// can compute the 128-bit command hash *before* acquiring the writer mutex.
+pub(crate) fn hash_command<C: Encode>(command: &C) -> u128 {
+    CMD_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        command.encode(&mut buf);
+        let h = hash128(&buf);
+        if buf.capacity() > 64 * 1024 {
+            buf.shrink_to(64 * 1024);
+        }
+        h
+    })
+}
 
 /// Deliberate bugs, so that the simulator can show it notices them.
 #[doc(hidden)]
@@ -127,7 +147,10 @@ pub enum Outcome<R> {
 pub struct Batch<P: Program, T> {
     first_seq: u64,
     count: u32,
-    payload: Vec<u8>,
+    /// Leading [`FRAME_HEADER`] reserved bytes followed by encoded entry bytes
+    /// so `Log::append_in_place` stamps the WAL header and writes directly
+    /// without copying through a separate frame buffer.
+    frame: Vec<u8>,
     changes: Vec<Write<P>>,
     waiters: Vec<(T, Outcome<P::Reply>)>,
     /// The newest time anything in it was judged by.
@@ -144,11 +167,11 @@ pub struct Batch<P: Program, T> {
 }
 
 impl<P: Program, T> Batch<P, T> {
-    fn new(first_seq: u64) -> Self {
+    pub(crate) fn new(first_seq: u64) -> Self {
         Batch {
             first_seq,
             count: 0,
-            payload: Vec::new(),
+            frame: vec![0; FRAME_HEADER],
             changes: Vec::new(),
             waiters: Vec::new(),
             time_ms: 0,
@@ -156,6 +179,31 @@ impl<P: Program, T> Batch<P, T> {
             snapshot: None,
             io_failed: false,
         }
+    }
+
+    /// Resets this batch for reuse while retaining its allocated buffer
+    /// capacities (double-buffering between `Writer` and `flush_loop`).
+    pub(crate) fn reset(&mut self, first_seq: u64) {
+        self.first_seq = first_seq;
+        self.count = 0;
+        self.frame.clear();
+        self.frame.resize(FRAME_HEADER, 0);
+        self.changes.clear();
+        self.waiters.clear();
+        self.time_ms = 0;
+        self.refused_ms = 0;
+        self.snapshot = None;
+        self.io_failed = false;
+    }
+
+    #[inline]
+    fn payload_len(&self) -> usize {
+        self.frame.len().saturating_sub(FRAME_HEADER)
+    }
+
+    #[inline]
+    pub(crate) fn payload_slice(&self, payload_len: usize) -> &[u8] {
+        &self.frame[FRAME_HEADER..FRAME_HEADER + payload_len]
     }
 
     /// Changes in this batch.
@@ -193,11 +241,16 @@ impl<P: Program, T> Batch<P, T> {
 
     /// Consumes the batch into its constituent fields for external commit
     /// pipelines such as consensus replication.
-    pub fn into_parts(self) -> BatchParts<P, T> {
+    pub fn into_parts(mut self) -> BatchParts<P, T> {
+        if self.frame.len() >= FRAME_HEADER {
+            self.frame.drain(..FRAME_HEADER);
+        } else {
+            self.frame.clear();
+        }
         BatchParts {
             first_seq: self.first_seq,
             count: self.count,
-            payload: self.payload,
+            payload: self.frame,
             changes: self.changes,
             waiters: self.waiters,
             time_ms: self.time_ms,
@@ -236,19 +289,36 @@ fn over_rows<S: Tables>(state: &S, writes: &[S::Write], max: u64) -> bool {
     if now.saturating_add(writes.len() as u64) <= max {
         return false;
     }
-    // Only the last write to each row counts.
-    let mut order: Vec<usize> = (0..writes.len()).collect();
-    order.sort_by(|&a, &b| S::order(&writes[a], &writes[b]).then(a.cmp(&b)));
-    let mut growth = 0i64;
-    for (i, &w) in order.iter().enumerate() {
-        let last = order
-            .get(i + 1)
-            .is_none_or(|&n| S::order(&writes[w], &writes[n]) != Ordering::Equal);
-        if last {
-            growth += state.row_delta(&writes[w]);
+    match writes {
+        [] => false,
+        [only] => {
+            let growth = state.row_delta(only);
+            growth > 0 && now.saturating_add(growth as u64) > max
+        }
+        [a, b] => {
+            let growth = if S::order(a, b) == Ordering::Equal {
+                state.row_delta(b)
+            } else {
+                state.row_delta(a) + state.row_delta(b)
+            };
+            growth > 0 && now.saturating_add(growth as u64) > max
+        }
+        _ => {
+            // Only the last write to each row counts.
+            let mut order: Vec<usize> = (0..writes.len()).collect();
+            order.sort_by(|&a, &b| S::order(&writes[a], &writes[b]).then(a.cmp(&b)));
+            let mut growth = 0i64;
+            for (i, &w) in order.iter().enumerate() {
+                let last = order
+                    .get(i + 1)
+                    .is_none_or(|&n| S::order(&writes[w], &writes[n]) != Ordering::Equal);
+                if last {
+                    growth += state.row_delta(&writes[w]);
+                }
+            }
+            growth > 0 && now.saturating_add(growth as u64) > max
         }
     }
-    growth > 0 && now.saturating_add(growth as u64) > max
 }
 
 /// Dynamic rule evaluator that can replace [`Program::check`] at runtime
@@ -275,7 +345,9 @@ pub struct Writer<P: Program, T> {
     limits: Limits,
     faults: Faults,
     batch: Batch<P, T>,
-    scratch: Vec<u8>,
+    /// Whether to populate `batch.changes` (needed only by callers that publish
+    /// deltas instead of `Batch::take_snapshot`).
+    capture_changes: bool,
     /// New changes are refused.
     full: bool,
     /// Optional dynamic rule checker (overrides `P::check` when `Some`).
@@ -446,7 +518,7 @@ pub(crate) fn open_with_scope<P: Program, T, D: Dir + Clone + Send + Sync + 'sta
         limits,
         faults,
         batch: Batch::new(image.seq + 1),
-        scratch: Vec::new(),
+        capture_changes: true,
         full: false,
         checker: None,
     };
@@ -524,10 +596,27 @@ impl<P: Program, T> Writer<P, T> {
             limits,
             faults: Faults::default(),
             batch: Batch::new(seq + 1),
-            scratch: Vec::new(),
+            capture_changes: true,
             full: false,
             checker: None,
         }
+    }
+
+    /// Disables accumulating `batch.changes` when the caller always publishes
+    /// via [`Batch::take_snapshot`].
+    pub(crate) fn set_capture_changes(&mut self, capture: bool) {
+        self.capture_changes = capture;
+    }
+
+    pub(crate) fn has_dying_ids(&self) -> bool {
+        self.ids.has_dying()
+    }
+
+    /// Removes retired ID hash tables so the caller can drop them off-lock.
+    pub(crate) fn take_dying_ids(
+        &mut self,
+    ) -> Vec<std::collections::HashMap<u128, Recorded<P::Reply>>> {
+        self.ids.take_dying()
     }
 
     pub fn state(&self) -> &P::State {
@@ -775,10 +864,12 @@ impl<P: Program, T> Writer<P, T> {
         now_ms: u64,
         flushed_seq: u64,
     ) -> Result<Option<(T, Outcome<P::Reply>)>, T> {
+        let command_hash = hash_command(command);
         match self.submit_with_flushed_nonblocking(
             token,
             request_id,
             command,
+            command_hash,
             now_ms,
             flushed_seq,
             ColdResolution::Unchecked,
@@ -799,6 +890,7 @@ impl<P: Program, T> Writer<P, T> {
                     t,
                     request_id,
                     command,
+                    command_hash,
                     now_ms,
                     flushed_seq,
                     cold,
@@ -815,16 +907,19 @@ impl<P: Program, T> Writer<P, T> {
 
     /// Non-blocking variant of [`Self::submit_with_flushed`] for [`crate::Engine`].
     ///
-    /// Never performs disk I/O while holding the writer mutex: on a cold Bloom
-    /// filter match, returns [`SubmitNonblocking::ColdCheck`] with the current
+    /// Takes `command_hash` precomputed off-lock via [`hash_command`] and never
+    /// performs disk I/O while holding the writer mutex: on a cold Bloom filter
+    /// match, returns [`SubmitNonblocking::ColdCheck`] with the current
     /// `Ids::cold_epoch` so the caller can release the lock, search `ids-*`/`log-*`
     /// off-lock, and re-enter safely without an ABA race against concurrent
     /// overlay compactions.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_with_flushed_nonblocking(
         &mut self,
         token: T,
         request_id: u128,
         command: &P::Command,
+        command_hash: u128,
         now_ms: u64,
         flushed_seq: u64,
         cold: ColdResolution<P::Reply>,
@@ -833,9 +928,6 @@ impl<P: Program, T> Writer<P, T> {
             return Err(token);
         }
         self.durable_seq = self.durable_seq.max(flushed_seq);
-        self.scratch.clear();
-        command.encode(&mut self.scratch);
-        let command_hash = hash128(&self.scratch);
 
         // Time never runs backwards, whatever the clock says.
         let now_ms = now_ms.max(self.now_ms);
@@ -989,13 +1081,16 @@ impl<P: Program, T> Writer<P, T> {
             changes,
             reply,
         };
-        self.scratch.clear();
-        log::encode_entry(&entry, &mut self.scratch);
-        if frame_size(self.scratch.len()) > self.max_batch {
+        let saved_len = self.batch.frame.len();
+        log::encode_entry(&entry, &mut self.batch.frame);
+        let entry_len = self.batch.frame.len() - saved_len;
+        if frame_size(entry_len) > self.max_batch {
+            self.batch.frame.truncate(saved_len);
             self.batch.waiters.push((token, Outcome::TooLarge));
             return Ok(SubmitNonblocking::Queued);
         }
-        if frame_size(self.batch.payload.len() + self.scratch.len()) > self.max_batch {
+        if frame_size(self.batch.payload_len()) > self.max_batch {
+            self.batch.frame.truncate(saved_len);
             return Err(token);
         }
         self.now_ms = now_ms;
@@ -1012,8 +1107,9 @@ impl<P: Program, T> Writer<P, T> {
         );
         self.next_seq += 1;
         self.batch.count += 1;
-        self.batch.payload.extend_from_slice(&self.scratch);
-        self.batch.changes.extend(entry.changes);
+        if self.capture_changes {
+            self.batch.changes.extend(entry.changes);
+        }
         self.batch.waiters.push((token, Outcome::Done(entry.reply)));
         Ok(SubmitNonblocking::Queued)
     }
@@ -1024,48 +1120,62 @@ impl<P: Program, T> Writer<P, T> {
         if !self.has_batch() {
             return None;
         }
+        let mut spare = Batch::new(self.next_seq);
+        self.take_batch_into(&mut spare);
+        Some(spare)
+    }
+
+    /// Swaps the current batch into `out` (reusing `out`'s existing heap
+    /// capacities for the next batch) and returns `true` if a batch was taken.
+    pub(crate) fn take_batch_into(&mut self, out: &mut Batch<P, T>) -> bool {
+        if !self.has_batch() {
+            return false;
+        }
         self.batch.time_ms = self.now_ms;
         if !self.batch.is_empty() {
             self.batch.snapshot = Some(self.state.clone());
         }
-        Some(mem::replace(&mut self.batch, Batch::new(self.next_seq)))
+        out.reset(self.next_seq);
+        mem::swap(&mut self.batch, out);
+        true
     }
 }
 
 /// Fails every waiter in `batch` with [`Outcome::Unknown`] without touching
 /// storage (used when the engine stopped due to a background error).
 pub(crate) fn fail_batch<P: Program, T>(
-    batch: Batch<P, T>,
+    batch: &mut Batch<P, T>,
     release: &mut dyn FnMut(T, Outcome<P::Reply>),
 ) {
-    for (token, _) in batch.waiters {
+    for (token, _) in batch.waiters.drain(..) {
         release(token, Outcome::Unknown);
     }
 }
 
-/// Like [`commit`], returning the committed raw payload metadata (`first_seq`,
-/// `count`, `time_ms`, `payload`) *after* `fsync` succeeds when the batch had
-/// changes, so callers can inspect subscriber/shipper flags after durability
-/// without copying before `fsync`.
+/// Commits `batch` in place using [`Store::append_in_place`], calling
+/// `publish` and `release`, and returning `Ok(Some((first_seq, count, time_ms,
+/// payload_len)))` when `batch` had changes so the caller can wake waiters
+/// first and then fan out `&batch.payload_slice(payload_len)` to shippers and
+/// feed subscribers while keeping `batch`'s buffer capacities reusable.
 #[allow(clippy::type_complexity)]
-pub(crate) fn commit_returning_payload<P: Program, T, D: Dir>(
+pub(crate) fn commit_in_place<P: Program, T, D: Dir>(
     store: &mut Store<D>,
-    mut batch: Batch<P, T>,
+    batch: &mut Batch<P, T>,
     faults: Faults,
     publish: &mut dyn FnMut(&[Write<P>], u64),
     release: &mut dyn FnMut(T, Outcome<P::Reply>),
-) -> io::Result<Option<(u64, u32, u64, Vec<u8>)>> {
+) -> io::Result<Option<(u64, u32, u64, usize)>> {
     // Even a batch with nothing to store may repeat the reply to a change that
     // was lost with the failed write.
     if store.is_poisoned() {
-        for (token, _) in batch.waiters {
+        for (token, _) in batch.waiters.drain(..) {
             release(token, Outcome::Unknown);
         }
         return Err(io::Error::other("an earlier write or flush failed"));
     }
     let unstored = batch.refused_ms > store.stored_ms() && !faults.unstored_refusals;
     if batch.is_empty() && !unstored {
-        for (token, outcome) in batch.waiters {
+        for (token, outcome) in batch.waiters.drain(..) {
             release(token, outcome);
         }
         if batch.io_failed {
@@ -1075,17 +1185,18 @@ pub(crate) fn commit_returning_payload<P: Program, T, D: Dir>(
     }
     let last_seq = batch.first_seq + u64::from(batch.count) - 1;
     let changed = !batch.is_empty();
+    let payload_len = batch.payload_len();
     if faults.publish_before_flush && changed {
         publish(&batch.changes, last_seq);
     }
     if faults.reply_before_flush {
-        for (token, outcome) in mem::take(&mut batch.waiters) {
+        for (token, outcome) in batch.waiters.drain(..) {
             release(token, outcome);
         }
     }
-    let stored = store.append(batch.first_seq, batch.count, &batch.payload, batch.time_ms);
+    let stored = store.append_in_place(batch.first_seq, batch.count, &mut batch.frame, batch.time_ms);
     if let Err(e) = stored {
-        for (token, _) in batch.waiters {
+        for (token, _) in batch.waiters.drain(..) {
             release(token, Outcome::Unknown);
         }
         return Err(e);
@@ -1093,13 +1204,13 @@ pub(crate) fn commit_returning_payload<P: Program, T, D: Dir>(
     if !faults.publish_before_flush && changed {
         publish(&batch.changes, last_seq);
     }
-    for (token, outcome) in batch.waiters {
+    for (token, outcome) in batch.waiters.drain(..) {
         release(token, outcome);
     }
     if batch.io_failed {
         return Err(io::Error::other("disk read failed during request-ID lookup"));
     }
-    Ok(changed.then_some((batch.first_seq, batch.count, batch.time_ms, batch.payload)))
+    Ok(changed.then_some((batch.first_seq, batch.count, batch.time_ms, payload_len)))
 }
 
 /// Stores a batch, then publishes its changes, then releases its replies. A
@@ -1111,12 +1222,12 @@ pub(crate) fn commit_returning_payload<P: Program, T, D: Dir>(
 /// accepts nothing more.
 pub fn commit<P: Program, T, D: Dir>(
     store: &mut Store<D>,
-    batch: Batch<P, T>,
+    mut batch: Batch<P, T>,
     faults: Faults,
     publish: &mut dyn FnMut(&[Write<P>], u64),
     release: &mut dyn FnMut(T, Outcome<P::Reply>),
 ) -> io::Result<()> {
-    commit_returning_payload(store, batch, faults, publish, release).map(|_| ())
+    commit_in_place(store, &mut batch, faults, publish, release).map(|_| ())
 }
 
 #[cfg(test)]
