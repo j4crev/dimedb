@@ -1,6 +1,6 @@
 {
   "name": "@dimedb/dimedb",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "In-process durable in-memory transactional state machine for Node.js and Bun",
   "license": "MIT",
   "repository": {

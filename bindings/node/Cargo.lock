@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "dimedb"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "arc-swap",
  "crc32c",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "dimedb-derive"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "dimedb-node"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "dimedb",
  "dimedb-wasm",
@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "dimedb-wasm"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "dimedb",
  "serde",
