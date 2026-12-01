@@ -1216,22 +1216,22 @@ fn raft_loop<P: Program>(
                         return false;
                     }
                 };
-                match store::open_for_consensus::<P, FileDir>(
+                let new_seq = match store::open_for_consensus::<P, FileDir>(
                     shared.file_dir.clone(),
                     options.log_size,
                     options.limits.retry_window_ms,
                 ) {
                     Ok(cs) => {
+                        let seq = cs.seq;
                         *store = cs.store;
                         *ids = cs.ids;
-                        *applied_seq = cs.seq;
+                        *applied_seq = seq;
                         *now_ms_floor = cs.now_ms;
                         *active_wasm = unpacked_wasm;
                         *last_applied_index = snap.last_included_index;
                         *last_applied_term = snap.last_included_term;
                         *last_compacted_index = snap.last_included_index;
-                        shared.published.publish_snapshot(cs.state, cs.seq);
-                        shared.applied_seq.store(cs.seq, Ordering::Release);
+                        shared.published.publish_snapshot(cs.state, seq);
                         shared.now_ms.store(cs.now_ms, Ordering::Release);
                         shared.horizon.store(ids.horizon(), Ordering::Release);
                         shared
@@ -1250,22 +1250,25 @@ fn raft_loop<P: Program>(
                             h.generation = store.generation();
                             h.handled = Some(store.generation());
                         }
+                        seq
                     }
                     Err(e) => {
                         eprintln!("dimedb-consensus: failed to reopen after snapshot: {e}");
                         shared.stopped.store(true, Ordering::Release);
                         return false;
                     }
-                }
+                };
                 drop(_pause_guard);
 
-                // Only persist `reset_to_snapshot` in RaftStorage and ack leader
-                // AFTER `dimedb` snapshot is durably installed and reopened!
+                // Only persist `reset_to_snapshot` in RaftStorage, ack leader,
+                // and expose `applied_seq` AFTER `dimedb` snapshot is durably
+                // installed and Raft state is finalized!
                 match raft.finish_install_snapshot(&snap, true) {
                     Ok(fin) => {
                         for (dst, msg) in fin.messages {
                             outbound.send(dst, msg);
                         }
+                        shared.applied_seq.store(new_seq, Ordering::Release);
                     }
                     Err(e) => {
                         eprintln!("dimedb-consensus: failed to finalize snapshot state: {e}");
@@ -1359,6 +1362,9 @@ fn raft_loop<P: Program>(
             shared.set_role(new_role, new_leader);
             if new_role != Role::Leader {
                 *writer = None;
+                if !pending_snap_peers.is_empty() && !*snapshot_building {
+                    pause_housekeeper(&shared, false);
+                }
                 pending_snap_peers.clear();
                 for (_, pending) in pending_proposals.drain() {
                     match pending {
@@ -1411,8 +1417,11 @@ fn raft_loop<P: Program>(
                 pending_snap_peers.push(peer);
             }
         }
-        if !*snapshot_building && !pending_snap_peers.is_empty() && raft.role() == Role::Leader {
-            pause_housekeeper(&shared, true);
+        if !*snapshot_building
+            && !pending_snap_peers.is_empty()
+            && raft.role() == Role::Leader
+            && try_pause_housekeeper(&shared)
+        {
             match store.rotate(*applied_seq + 1) {
                 Ok(()) => {
                     let up_to_gen = store.generation();
@@ -1588,7 +1597,31 @@ fn raft_loop<P: Program>(
         if let Some(ev) = ev {
             match ev {
                 NextEvent::Control(ControlEvent::Shutdown) => break,
-                NextEvent::Control(ControlEvent::Wake) => {}
+                NextEvent::Control(ControlEvent::Wake) => {
+                    if !snapshot_building
+                        && !pending_snap_peers.is_empty()
+                        && raft.role() == Role::Leader
+                        && !process_ready(
+                            Ready::default(),
+                            &mut raft,
+                            &mut store,
+                            &mut ids,
+                            &mut writer,
+                            &mut applied_seq,
+                            &mut now_ms_floor,
+                            &mut last_applied_index,
+                            &mut last_applied_term,
+                            &mut last_compacted_index,
+                            &mut active_wasm,
+                            &mut snapshot_building,
+                            &mut pending_snap_peers,
+                            &mut pending_proposals,
+                            &mut pending_reads,
+                        )
+                    {
+                        break;
+                    }
+                }
                 NextEvent::Control(ControlEvent::TransferLeadership { target }) => {
                     let ready = raft.transfer_leadership(target);
                     if !process_ready(
@@ -2151,6 +2184,13 @@ fn notify_housekeeper<P: Program>(shared: &SharedState<P>, generation: u64) {
         h.generation = generation;
         shared.house_cv.notify_one();
     }
+}
+
+fn try_pause_housekeeper<P: Program>(shared: &SharedState<P>) -> bool {
+    let mut h = shared.house.lock().unwrap_or_else(PoisonError::into_inner);
+    h.paused = true;
+    shared.house_cv.notify_all();
+    !h.building
 }
 
 fn pause_housekeeper<P: Program>(shared: &SharedState<P>, paused: bool) {

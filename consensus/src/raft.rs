@@ -1133,7 +1133,19 @@ impl<D: Dir> RaftCore<D> {
                     }
                     self.next_index.insert(from, (*cur) + 1);
                     self.advance_commit(&mut ready);
-                    self.send_append_to(from, &mut ready);
+                    if self.transfer_target == Some(from)
+                        && *self.match_index.get(&from).unwrap_or(&0) >= self.storage.last_index()
+                    {
+                        ready.messages.push((
+                            from,
+                            Message::TimeoutNow {
+                                term: self.current_term(),
+                                from: self.cfg.id,
+                            },
+                        ));
+                    } else {
+                        self.send_append_to(from, &mut ready);
+                    }
                 }
             }
         }

@@ -526,13 +526,19 @@ fn rule_swap_survives_compaction_and_install_snapshot_c3() {
     }
 
     // Transfer leadership to `lagging_id` and verify it enforces rule v2 (`Debit` rejected)!
-    nodes[&leader_id].transfer_leadership(Some(lagging_id));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut last_transfer = std::time::Instant::now() - Duration::from_secs(1);
     while !nodes[&lagging_id].is_leader() {
         assert!(
             std::time::Instant::now() < deadline,
             "lagging_id did not become leader after transfer"
         );
+        if last_transfer.elapsed() >= Duration::from_millis(250)
+            && let Some(cur_leader) = nodes.values().find(|n| n.is_leader())
+        {
+            cur_leader.transfer_leadership(Some(lagging_id));
+            last_transfer = std::time::Instant::now();
+        }
         std::thread::sleep(Duration::from_millis(15));
     }
     assert_eq!(

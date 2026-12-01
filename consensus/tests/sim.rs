@@ -849,3 +849,70 @@ fn sim_clock_barrier_monotonicity_across_failover() {
         "new leader must preserve committed clock barrier across failover"
     );
 }
+
+#[test]
+fn sim_transfer_leadership_sends_timeout_now_on_install_snapshot_resp() {
+    let dir = MemDir::default();
+    let cfg = RaftConfig::new(1, vec![2, 3]);
+    let mut leader = RaftCore::open(dir, cfg, 42).unwrap();
+
+    // Elect node 1 as leader in term 1 (appends Noop at index 1).
+    for _ in 0..40 {
+        let r = leader.tick().unwrap();
+        for (_, msg) in r.messages {
+            if let Message::PreVoteReq { term, .. } = msg {
+                let r2 = leader
+                    .step(Message::PreVoteResp {
+                        term,
+                        from: 2,
+                        granted: true,
+                    })
+                    .unwrap();
+                for (_, m2) in r2.messages {
+                    if let Message::VoteReq { term: vterm, .. } = m2 {
+                        let _ = leader
+                            .step(Message::VoteResp {
+                                term: vterm,
+                                from: 2,
+                                granted: true,
+                            })
+                            .unwrap();
+                    }
+                }
+            }
+        }
+        if leader.role() == Role::Leader {
+            break;
+        }
+    }
+    assert_eq!(leader.role(), Role::Leader);
+    let term = leader.current_term();
+    let last_idx = leader.last_index();
+
+    // Initiate leadership transfer to lagging peer 3 before its InstallSnapshotResp arrives.
+    let transfer_ready = leader.transfer_leadership(Some(3));
+    assert!(
+        !transfer_ready
+            .messages
+            .iter()
+            .any(|(to, m)| *to == 3 && matches!(m, Message::TimeoutNow { .. })),
+        "leader must not send TimeoutNow before peer 3 catches up"
+    );
+
+    // Once peer 3 acks InstallSnapshotResp up to `last_idx`, leader must emit TimeoutNow immediately.
+    let resp_ready = leader
+        .step(Message::InstallSnapshotResp {
+            term,
+            from: 3,
+            last_included_index: last_idx,
+            success: true,
+        })
+        .unwrap();
+    assert!(
+        resp_ready
+            .messages
+            .iter()
+            .any(|(to, m)| *to == 3 && matches!(m, Message::TimeoutNow { term: t, .. } if *t == term)),
+        "leader must emit TimeoutNow immediately on catching-up InstallSnapshotResp"
+    );
+}
