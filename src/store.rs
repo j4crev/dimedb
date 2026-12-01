@@ -316,6 +316,10 @@ pub struct Ids<R> {
     pick: RandomState,
     /// Counter mixed into `pick` to derive fresh seeds for each Bloom filter.
     seed_seq: u64,
+    /// Monotonic counter bumped whenever a hot bucket is demoted or a cold
+    /// overlay is compacted into Bloom filters. Used by off-lock cold-ID
+    /// checks to detect ABA races without holding the writer mutex during I/O.
+    cold_epoch: u64,
     /// Disk-backed loader for cold Bloom-filter hits.
     loader: Option<IdLoader<R>>,
 }
@@ -340,6 +344,7 @@ impl<R: Clone> Clone for Ids<R> {
             dying: Vec::new(),
             pick: self.pick.clone(),
             seed_seq: self.seed_seq,
+            cold_epoch: self.cold_epoch,
             loader: self.loader.clone(),
         }
     }
@@ -393,8 +398,13 @@ impl<R> Ids<R> {
             dying: Vec::new(),
             pick: RandomState::new(),
             seed_seq: 1,
+            cold_epoch: 0,
             loader: None,
         }
+    }
+
+    pub(crate) fn cold_epoch(&self) -> u64 {
+        self.cold_epoch
     }
 
     #[cfg(test)]
@@ -686,6 +696,7 @@ impl<R> Ids<R> {
                         }
                     }
                     *overlay_max_seq = 0;
+                    self.cold_epoch = self.cold_epoch.wrapping_add(1);
                 }
                 self.cold_overlays.remove(&g);
             }
@@ -732,6 +743,7 @@ impl<R> Ids<R> {
                 );
                 self.dying
                     .extend(tables.into_iter().filter(|t| t.capacity() > 0));
+                self.cold_epoch = self.cold_epoch.wrapping_add(1);
             }
         }
         self.dying.pop();

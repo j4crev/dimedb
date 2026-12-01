@@ -2591,3 +2591,274 @@ fn slicer_single_instant_snapshot_preserves_invariants_under_concurrent_writes()
     let recovered_total: u64 = reopened.read(|s| s.accounts.values().map(|a| a.balance).sum());
     assert_eq!(recovered_total, expected_total);
 }
+
+/// A `Dir` wrapper that pauses on `ids-*` reads when armed, to prove cold-ID
+/// retries on `Engine::submit` / `Engine::call` do not hold the writer mutex.
+#[derive(Clone)]
+struct SlowIdReadDir {
+    inner: FileDir,
+    arm_slow: Arc<AtomicBool>,
+    entered_read: Arc<AtomicBool>,
+    release_read: Arc<AtomicBool>,
+}
+
+impl Dir for SlowIdReadDir {
+    type File = FileDisk;
+
+    fn create(&self, name: &str) -> std::io::Result<Self::File> {
+        self.inner.create(name)
+    }
+
+    fn open(&self, name: &str) -> std::io::Result<Self::File> {
+        if self.arm_slow.load(Ordering::Acquire) && name.starts_with("ids-") {
+            self.entered_read.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.release_read.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.inner.open(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        self.inner.remove(name)
+    }
+
+    fn list(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list()
+    }
+
+    fn sync(&self) -> std::io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn new_id(&self) -> std::io::Result<u64> {
+        self.inner.new_id()
+    }
+}
+
+#[test]
+fn cold_id_retry_on_submit_resolves_off_writer_lock() {
+    let path = dir("cold-retry-off-lock");
+    let arm_slow = Arc::new(AtomicBool::new(false));
+    let entered_read = Arc::new(AtomicBool::new(false));
+    let release_read = Arc::new(AtomicBool::new(false));
+    let wrapped = SlowIdReadDir {
+        inner: FileDir::open(&path).unwrap(),
+        arm_slow: arm_slow.clone(),
+        entered_read: entered_read.clone(),
+        release_read: release_read.clone(),
+    };
+    let mut opts = Options {
+        log_size: 16 * 1024,
+        ..Options::default()
+    };
+    // 4 s retry window -> 1 s hot window so buckets demote to cold Bloom filters quickly.
+    opts.limits.retry_window_ms = Some(4_000);
+    let db: Arc<Engine<App>> = Arc::new(Engine::start(wrapped, opts).unwrap());
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let id_at = |t: u64, n: u64| (u128::from(t) << 80) | u128::from(n);
+
+    let t0 = now();
+    let cold_id = id_at(t0, 1);
+    assert_eq!(
+        db.call(cold_id, CREATE),
+        Ok(Outcome::Done(Reply::Ok))
+    );
+    // Write enough entries to rotate at least one log so `ids-0` is produced.
+    for i in 2..300u64 {
+        assert!(matches!(
+            db.call(
+                id_at(now(), i),
+                Command::Credit {
+                    account: 1,
+                    amount: 1
+                }
+            ),
+            Ok(Outcome::Done(_))
+        ));
+    }
+    // Wait until hot window (1s) passes and housekeeper creates `ids-0`.
+    std::thread::sleep(Duration::from_millis(1_300));
+    // Trigger demotion with a fresh write.
+    assert!(matches!(
+        db.call(
+            id_at(now(), 1_000),
+            Command::Credit {
+                account: 1,
+                amount: 1
+            }
+        ),
+        Ok(Outcome::Done(_))
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db.stats().slices == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Arm the slow `ids-*` reader and start a cold retry on a background thread.
+    arm_slow.store(true, Ordering::Release);
+    let db_retry = db.clone();
+    let retry_thread = std::thread::spawn(move || db_retry.call(cold_id, CREATE));
+
+    let wait_enter = Instant::now() + Duration::from_secs(3);
+    while !entered_read.load(Ordering::Acquire) && Instant::now() < wait_enter {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        entered_read.load(Ordering::Acquire),
+        "cold retry should hit disk ids-* lookup"
+    );
+
+    // While the cold retry is blocked reading `ids-*`, a concurrent fresh write
+    // MUST complete quickly without stalling behind the writer mutex.
+    let t_write = Instant::now();
+    let fresh_outcome = db
+        .call(
+            id_at(now(), 2_000),
+            Command::Credit {
+                account: 1,
+                amount: 5,
+            },
+        )
+        .unwrap();
+    assert!(matches!(fresh_outcome, Outcome::Done(_)));
+    assert!(
+        t_write.elapsed() < Duration::from_millis(500),
+        "fresh write stalled behind cold retry disk I/O ({:?})",
+        t_write.elapsed()
+    );
+
+    // Release the cold disk read and verify exact idempotent reply.
+    release_read.store(true, Ordering::Release);
+    assert_eq!(retry_thread.join().unwrap(), Ok(Outcome::Done(Reply::Ok)));
+}
+
+#[test]
+fn lookups_after_engine_close_or_drop_return_stopped_without_deadlock() {
+    for clean_close in [false, true] {
+        let path = dir(if clean_close {
+            "lookups-after-close"
+        } else {
+            "lookups-after-drop"
+        });
+        let mut opts = small();
+        opts.limits.retry_window_ms = Some(60_000);
+        let db: Engine<App> = Engine::open(&path, opts).unwrap();
+        let lookups = db.lookups();
+        if clean_close {
+            db.close().unwrap();
+        } else {
+            drop(db);
+        }
+
+        // Expired IDs previously queued onto the writer after flusher exited and
+        // deadlocked forever waiting for a reply.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let expired_id = 1u128; // timestamp 0 -> expired
+            let _ = tx.send(lookups.lookup(expired_id));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("lookup after shutdown must not deadlock");
+        assert!(matches!(res, Err(dimedb::LookupError::Stopped)));
+    }
+}
+
+#[test]
+fn visit_feed_errors_when_requested_seq_was_pruned() {
+    let path = dir("feed-pruned-gap");
+    let opts = Options {
+        log_size: 16 * 1024,
+        snapshots: SnapshotPolicy {
+            pass_logs: 1,
+            chunk_rows: 32,
+        },
+        ..Options::default()
+    };
+    let db: Engine<App> = Engine::open(&path, opts).unwrap();
+    assert_eq!(db.call(1, CREATE), Ok(Outcome::Done(Reply::Ok)));
+    for i in 2..1_500u64 {
+        assert!(matches!(
+            db.call(
+                u128::from(i),
+                Command::Credit {
+                    account: 1,
+                    amount: 1
+                }
+            ),
+            Ok(Outcome::Done(_))
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db.stats().passes < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    db.close().unwrap();
+
+    // After clean close, old logs before the newest empty log are pruned.
+    let fdir = FileDir::open(&path).unwrap();
+    match dimedb::feed::read_feed::<App, _>(&fdir, 1) {
+        Err(OpenError::Settings(_)) => {}
+        other => panic!(
+            "expected OpenError::Settings for pruned history, got {:?}",
+            other.err()
+        ),
+    }
+}
+
+#[test]
+fn concurrent_backups_to_same_path_do_not_delete_winner() {
+    let path = dir("concurrent-backup");
+    let db: Arc<Engine<App>> = Arc::new(open(&path));
+    assert_eq!(db.call(1, CREATE), Ok(Outcome::Done(Reply::Ok)));
+    for i in 2..50u64 {
+        assert!(matches!(
+            db.call(
+                u128::from(i),
+                Command::Credit {
+                    account: 1,
+                    amount: 1
+                }
+            ),
+            Ok(Outcome::Done(_))
+        ));
+    }
+    let target = dir("concurrent-backup-target");
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let results: Vec<_> = std::thread::scope(|scope| {
+        (0..4)
+            .map(|_| {
+                let db = db.clone();
+                let target = target.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    db.backup(&target)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect()
+    });
+    let successes = results.iter().filter(|r| r.is_ok()).count();
+    assert_eq!(
+        successes, 1,
+        "exactly one concurrent backup should succeed, got {results:?}"
+    );
+    let reopened: Engine<App> = Engine::open(&target, small()).unwrap();
+    assert_eq!(reopened.read(|s| s.accounts[&1].balance), 1_000_048);
+    drop(reopened);
+    let _ = fs::remove_dir_all(&target);
+}

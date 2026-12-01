@@ -55,66 +55,69 @@ impl<P: Program> From<Entry<P>> for ChangeEvent<P> {
     }
 }
 
-/// Decodes all [`ChangeEvent`]s from a committed batch payload.
-pub(crate) fn decode_batch_events<P: Program>(count: u32, payload: &[u8]) -> Vec<ChangeEvent<P>> {
-    let mut events = Vec::with_capacity(count as usize);
-    let mut r = Reader::new(payload);
-    for _ in 0..count {
-        if let Some(entry) = log::decode_entry::<P>(&mut r) {
-            events.push(ChangeEvent::from(entry));
-        }
-    }
-    events
-}
-
 /// Visits every committed change event in `dir` with `seq >= from_seq`, in
-/// strict sequence order.
+/// strict sequence order. Returns an error if logs holding `from_seq` have
+/// already been pruned.
 pub fn visit_feed<P: Program, D: Dir>(
     dir: &D,
     from_seq: u64,
     mut on_event: impl FnMut(ChangeEvent<P>),
 ) -> Result<(), OpenError> {
     let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
-    let gens = store::log_generations(dir)?;
     let want_ver = P::runtime_version();
-    let mut infos: Vec<(u64, u64)> = Vec::with_capacity(gens.len());
-    for g in gens {
-        let mut file = match dir.open(&store::log_file_name(g)) {
-            Ok(f) => f,
-            Err(e) if gone(&e) => continue,
-            Err(e) => return Err(e.into()),
-        };
-        let (first_seq, ver) = match log::header_info(&mut file) {
-            Ok(info) => info,
-            Err(OpenError::Io(e)) if gone(&e) => continue,
-            Err(e) => return Err(e),
-        };
-        if ver != want_ver {
-            continue;
-        }
-        infos.push((g, first_seq));
-    }
-    let start_idx = infos
-        .iter()
-        .rposition(|&(_, first)| first <= from_seq.max(1))
-        .unwrap_or(0);
-    for &(g, first_seq) in &infos[start_idx..] {
-        let file = match dir.open(&store::log_file_name(g)) {
-            Ok(f) => f,
-            Err(e) if gone(&e) => continue,
-            Err(e) => return Err(e.into()),
-        };
-        match Log::open::<P>(file, Faults::default(), g, first_seq, false, |entry| {
-            if entry.seq >= from_seq {
-                on_event(ChangeEvent::from(entry));
+    let mut next_want = from_seq;
+    'retry: for attempt in 0..4 {
+        let gens = store::log_generations(dir)?;
+        let mut infos: Vec<(u64, u64)> = Vec::with_capacity(gens.len());
+        for g in gens {
+            let mut file = match dir.open(&store::log_file_name(g)) {
+                Ok(f) => f,
+                Err(e) if gone(&e) && attempt < 3 => continue 'retry,
+                Err(e) => return Err(e.into()),
+            };
+            let (first_seq, ver) = match log::header_info(&mut file) {
+                Ok(info) => info,
+                Err(OpenError::Io(e)) if gone(&e) && attempt < 3 => continue 'retry,
+                Err(e) => return Err(e),
+            };
+            if ver != want_ver {
+                continue;
             }
-        }) {
-            Ok(_) => {}
-            Err(OpenError::Io(e)) if gone(&e) => continue,
-            Err(e) => return Err(e),
+            infos.push((g, first_seq));
         }
+        if infos.is_empty() {
+            return Ok(());
+        }
+        let target = next_want.max(1);
+        let Some(start_idx) = infos.iter().rposition(|&(_, first)| first <= target) else {
+            return Err(OpenError::Settings(format!(
+                "logs before change {} have already been pruned (requested from {next_want})",
+                infos[0].1
+            )));
+        };
+        for &(g, first_seq) in &infos[start_idx..] {
+            let file = match dir.open(&store::log_file_name(g)) {
+                Ok(f) => f,
+                Err(e) if gone(&e) && attempt < 3 => continue 'retry,
+                Err(e) => return Err(e.into()),
+            };
+            match Log::open::<P>(file, Faults::default(), g, first_seq, false, |entry| {
+                if entry.seq >= next_want {
+                    next_want = entry.seq + 1;
+                    on_event(ChangeEvent::from(entry));
+                }
+            }) {
+                Ok(_) => {}
+                Err(OpenError::Io(e)) if gone(&e) && attempt < 3 => continue 'retry,
+                Err(e) => return Err(e),
+            }
+        }
+        return Ok(());
     }
-    Ok(())
+    Err(OpenError::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        "concurrent log pruning prevented stable feed read",
+    )))
 }
 
 /// Reads all committed change events in `dir` with `seq >= from_seq`, in order.
@@ -127,19 +130,19 @@ pub fn read_feed<P: Program, D: Dir>(
     Ok(out)
 }
 
-/// Bounded per-subscriber channel capacity; stalled consumers are disconnected
-/// rather than exhausting primary memory.
+/// Bounded per-subscriber channel capacity in committed *batches*; stalled
+/// consumers are disconnected rather than exhausting primary memory.
 const FEED_CHANNEL_CAP: usize = 4096;
 
 /// A live subscription to committed [`ChangeEvent`]s from an [`crate::Engine`].
 pub struct FeedSubscription<P: Program> {
     backlog: VecDeque<ChangeEvent<P>>,
-    rx: Receiver<ChangeEvent<P>>,
+    rx: Receiver<Arc<ShipBatch>>,
     last_seq: u64,
 }
 
 impl<P: Program> FeedSubscription<P> {
-    pub(crate) fn new(rx: Receiver<ChangeEvent<P>>) -> Self {
+    pub(crate) fn new(rx: Receiver<Arc<ShipBatch>>) -> Self {
         FeedSubscription {
             backlog: VecDeque::new(),
             rx,
@@ -152,7 +155,7 @@ impl<P: Program> FeedSubscription<P> {
         self
     }
 
-    pub(crate) fn channel() -> (SyncSender<ChangeEvent<P>>, Self) {
+    pub(crate) fn channel() -> (SyncSender<Arc<ShipBatch>>, Self) {
         let (tx, rx) = mpsc::sync_channel(FEED_CHANNEL_CAP);
         (tx, FeedSubscription::new(rx))
     }
@@ -167,31 +170,39 @@ impl<P: Program> FeedSubscription<P> {
         None
     }
 
-    /// Receives the next committed change event, deduplicating any overlap
-    /// between backfill and live streaming.
-    pub fn recv(&mut self) -> Result<ChangeEvent<P>, RecvError> {
-        if let Some(ev) = self.next_backlog() {
-            return Ok(ev);
+    fn push_batch(&mut self, batch: &ShipBatch) {
+        if batch.count == 0 || batch.last_seq() <= self.last_seq {
+            return;
         }
-        loop {
-            let ev = self.rx.recv()?;
-            if ev.seq > self.last_seq {
-                self.last_seq = ev.seq;
-                return Ok(ev);
+        let mut r = Reader::new(&batch.payload);
+        for _ in 0..batch.count {
+            if let Some(entry) = log::decode_entry::<P>(&mut r)
+                && entry.seq > self.last_seq
+            {
+                self.backlog.push_back(ChangeEvent::from(entry));
             }
         }
     }
 
-    pub fn try_recv(&mut self) -> Result<ChangeEvent<P>, TryRecvError> {
-        if let Some(ev) = self.next_backlog() {
-            return Ok(ev);
-        }
+    /// Receives the next committed change event, deduplicating any overlap
+    /// between backfill and live streaming.
+    pub fn recv(&mut self) -> Result<ChangeEvent<P>, RecvError> {
         loop {
-            let ev = self.rx.try_recv()?;
-            if ev.seq > self.last_seq {
-                self.last_seq = ev.seq;
+            if let Some(ev) = self.next_backlog() {
                 return Ok(ev);
             }
+            let batch = self.rx.recv()?;
+            self.push_batch(&batch);
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<ChangeEvent<P>, TryRecvError> {
+        loop {
+            if let Some(ev) = self.next_backlog() {
+                return Ok(ev);
+            }
+            let batch = self.rx.try_recv()?;
+            self.push_batch(&batch);
         }
     }
 
@@ -202,9 +213,9 @@ impl<P: Program> FeedSubscription<P> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
-            let ev = self.rx.recv_timeout(rem)?;
-            if ev.seq > self.last_seq {
-                self.last_seq = ev.seq;
+            let batch = self.rx.recv_timeout(rem)?;
+            self.push_batch(&batch);
+            if let Some(ev) = self.next_backlog() {
                 return Ok(ev);
             }
         }
@@ -240,25 +251,29 @@ impl ShipBatch {
 /// Receives committed [`ShipBatch`]es from a primary engine over a bounded
 /// in-process channel.
 pub struct BatchReceiver {
-    rx: Receiver<ShipBatch>,
+    rx: Receiver<Arc<ShipBatch>>,
 }
 
 impl BatchReceiver {
-    pub(crate) fn channel() -> (SyncSender<ShipBatch>, Self) {
+    pub(crate) fn channel() -> (SyncSender<Arc<ShipBatch>>, Self) {
         let (tx, rx) = mpsc::sync_channel(SHIPPER_CHANNEL_CAP);
         (tx, BatchReceiver { rx })
     }
 
+    fn unwrap_batch(batch: Arc<ShipBatch>) -> ShipBatch {
+        Arc::try_unwrap(batch).unwrap_or_else(|shared| (*shared).clone())
+    }
+
     pub fn recv(&self) -> Result<ShipBatch, RecvError> {
-        self.rx.recv()
+        self.rx.recv().map(Self::unwrap_batch)
     }
 
     pub fn try_recv(&self) -> Result<ShipBatch, TryRecvError> {
-        self.rx.try_recv()
+        self.rx.try_recv().map(Self::unwrap_batch)
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Result<ShipBatch, RecvTimeoutError> {
-        self.rx.recv_timeout(timeout)
+        self.rx.recv_timeout(timeout).map(Self::unwrap_batch)
     }
 }
 
