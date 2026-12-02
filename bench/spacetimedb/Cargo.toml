@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "dimedb-bench-spacetimedb"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+spacetimedb = "2.16.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"

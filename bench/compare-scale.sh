@@ -5,10 +5,10 @@
 #   bench/compare-scale.sh [repetitions] [seconds per measurement]
 #
 # ACCOUNTS_LIST says how many accounts ("1000000 10000000"), SYSTEMS what runs
-# ("dimedb tigerbeetle"; "sqlite" and "tigerbeetle-own" can be added) and OUT
-# where the raw results go. REPS and SECONDS_EACH may be set instead of the two
-# arguments. Nothing is pinned to CPUs: each has the whole machine while it is
-# measured.
+# ("dimedb tigerbeetle"; "sqlite", "redb", "spacetimedb" and "tigerbeetle-own"
+# can be added) and OUT where the raw results go. REPS and SECONDS_EACH may be
+# set instead of the two arguments. Nothing is pinned to CPUs: each has the
+# whole machine while it is measured.
 #
 # OUTSTANDING lists how many requests are kept in flight ("1 1000 10000"), and
 # CONTENTION what share of transfers, in percent, go from a random account to
@@ -24,10 +24,10 @@
 # SQLITE_CACHE_MB is SQLite's page cache (2048; its default is 2 MB), and
 # SQLITE_CHECKPOINT_PAGES how long its write-ahead log grows between checkpoints
 # (16384 pages of 4 KiB, the 64 MiB of one dimeDB log). Set both empty for
-# SQLite's defaults.
+# SQLite's defaults. REDB_CACHE_MB sets redb's page cache (2048; default 1024).
 #
 # tigerbeetle-own is the separate vendor peak benchmark on a fresh server,
-# not a row of the application TPS comparison. Only TigerBeetle needs Docker.
+# not a row of the application TPS comparison. TigerBeetle and SpacetimeDB need Docker.
 set -euo pipefail
 
 REPS=${1:-${REPS:-3}}
@@ -51,6 +51,11 @@ fi
 # Must be the version of the client in bench/rivals/Cargo.toml.
 TB_IMAGE=ghcr.io/tigerbeetle/tigerbeetle:0.17.9
 TB_ADDRESS=127.0.0.1:3010
+STDB_IMAGE=${STDB_IMAGE:-clockworklabs/spacetime:latest}
+STDB_PORT=${STDB_PORT:-13012}
+STDB_ADDRESS="127.0.0.1:$STDB_PORT"
+STDB_CONTAINER="dimedb-scale-stdb-$$"
+STDB_WASM="$ROOT/bench/spacetimedb/target/wasm32-unknown-unknown/release/dimedb_bench_spacetimedb.wasm"
 TB=
 TB_SERVER=
 
@@ -62,8 +67,13 @@ stop_tigerbeetle() {
     fi
 }
 
+stop_spacetimedb() {
+    docker rm -f "$STDB_CONTAINER" >/dev/null 2>&1 || true
+}
+
 cleanup() {
     stop_tigerbeetle
+    stop_spacetimedb
     rm -rf "$WORK"
     rmdir "$DATA" 2>/dev/null || true
 }
@@ -72,15 +82,24 @@ trap 'exit 130' INT TERM
 
 export SQLITE_CACHE_MB=${SQLITE_CACHE_MB-2048}
 export SQLITE_CHECKPOINT_PAGES=${SQLITE_CHECKPOINT_PAGES-16384}
+export REDB_CACHE_MB=${REDB_CACHE_MB-2048}
 
 ulimit -n 65536
 mkdir -p "$WORK" "$(dirname "$OUT")"
 # From the root, where .cargo/config.toml says how to build SQLite.
 need_tb=false
+need_stdb=false
 for system in $SYSTEMS; do
     case "$system" in
         dimedb) (cd "$ROOT" && cargo build --release -p dimedb --bin bench) ;;
         sqlite) (cd "$ROOT" && cargo build --release -p rivals --bin sqlite) ;;
+        redb) (cd "$ROOT" && cargo build --release -p rivals --bin redb) ;;
+        spacetimedb)
+            (cd "$ROOT" && cargo build --release -p rivals --bin stload)
+            cargo build --manifest-path "$ROOT/bench/spacetimedb/Cargo.toml" \
+                --target wasm32-unknown-unknown --release
+            need_stdb=true
+            ;;
         tigerbeetle) (cd "$ROOT" && cargo build --release -p rivals --bin tbload); need_tb=true ;;
         tigerbeetle-own) need_tb=true ;;
         *) echo "unknown system: $system" >&2; exit 2 ;;
@@ -97,6 +116,10 @@ if "$need_tb"; then
     TB=$WORK/tigerbeetle
 fi
 
+if "$need_stdb"; then
+    docker image inspect "$STDB_IMAGE" >/dev/null 2>&1 || docker pull -q "$STDB_IMAGE" >/dev/null
+fi
+
 {
     echo "# $(date -Is) reps=$REPS seconds=$SECONDS_EACH accounts=$ACCOUNTS_LIST, nothing pinned to CPUs"
     echo "# $(uname -sr), $(nproc) vCPUs, $(lscpu | sed -n 's/^Model name: *//p'), $(free -g | awk '/^Mem:/ {print $2}') GiB"
@@ -106,8 +129,11 @@ fi
         echo "# $("$TB" version | head -1), one replica, grid cache $TB_CACHE_GRID, accounts cache ${TB_CACHE_ACCOUNTS:-default};" \
             "net.core.rmem_max=$(cat /proc/sys/net/core/rmem_max) wmem_max=$(cat /proc/sys/net/core/wmem_max)"
     fi
+    if "$need_stdb"; then
+        echo "# $(docker run --rm "$STDB_IMAGE" --version | tail -1)"
+    fi
     echo "# outstanding=$OUTSTANDING contention=$CONTENTION tigerbeetle modes=$TB_MODES"
-    echo "# sqlite: cache MB ${SQLITE_CACHE_MB:-default}, checkpoint pages ${SQLITE_CHECKPOINT_PAGES:-default}"
+    echo "# sqlite: cache MB ${SQLITE_CACHE_MB:-default}, checkpoint pages ${SQLITE_CHECKPOINT_PAGES:-default}; redb: cache MB ${REDB_CACHE_MB:-default}"
 } >"$OUT"
 
 # A new, empty TigerBeetle, listening.
@@ -142,6 +168,41 @@ dimedb() { # dimedb <accounts>
 
 sqlite() { # sqlite <accounts>
     "$BIN/sqlite" spread "$WORK/sqlite" "$1" "$SECONDS_EACH" | tee -a "$OUT"
+}
+
+redb() { # redb <accounts>
+    "$BIN/redb" spread "$WORK/redb" "$1" "$SECONDS_EACH" | tee -a "$OUT"
+}
+
+spacetimedb() { # spacetimedb <accounts>
+    local accounts=$1 began
+    stop_spacetimedb
+    rm -rf "$WORK/stdb"
+    mkdir -p "$WORK/stdb"
+    chmod 777 "$WORK/stdb"
+    docker run -d --name "$STDB_CONTAINER" \
+        -p "$STDB_ADDRESS":3000 \
+        -v "$WORK/stdb":/data \
+        -v "$STDB_WASM":/bench.wasm:ro \
+        "$STDB_IMAGE" start --listen-addr 0.0.0.0:3000 --data-dir /data --non-interactive >/dev/null
+    for _ in $(seq 120); do
+        curl -sf "http://$STDB_ADDRESS/v1/ping" >/dev/null 2>&1 && break
+        sleep 0.2
+    done
+    docker exec "$STDB_CONTAINER" spacetime publish --server http://127.0.0.1:3000 \
+        --anonymous --yes -b /bench.wasm bench >/dev/null
+    began=$SECONDS
+    "$BIN/stload" seed "$STDB_ADDRESS" "$accounts"
+    echo "# spacetimedb: $accounts accounts in $((SECONDS - began)) s" | tee -a "$OUT"
+    sleep 2
+    # shellcheck disable=SC2086 # word splitting joins the lists with one comma
+    "$BIN/stload" run "$STDB_ADDRESS" "$accounts" spread "$(echo $OUTSTANDING | tr ' ' ,)" \
+        "$SECONDS_EACH" "$(echo $CONTENTION | tr ' ' ,)" | tee -a "$OUT"
+    local rss_mb
+    rss_mb=$(docker exec "$STDB_CONTAINER" sh -c "awk '/^VmHWM:/ {print int(\$2 / 1024)}' /proc/1/status" 2>/dev/null || echo 0)
+    echo "# spacetimedb direct accounts=$accounts: peak_rss_mb=$rss_mb dir_mb=$(du -sm "$WORK/stdb" 2>/dev/null | cut -f1)" | tee -a "$OUT"
+    stop_spacetimedb
+    docker run --rm --network none -v "$WORK":/work busybox rm -rf /work/stdb >/dev/null 2>&1 || rm -rf "$WORK/stdb"
 }
 
 tigerbeetle() { # tigerbeetle <accounts>
