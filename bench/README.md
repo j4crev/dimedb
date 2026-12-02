@@ -1,9 +1,13 @@
 # dimeDB Benchmarks
 
-All figures below were collected on **2026-12-01** on a 4-vCPU AMD EPYC 9354P host (Linux 6.12, 16 GiB RAM, ext4). In the tables below, **`outstanding`** is the number of concurrent in-flight requests kept open simultaneously (so `1` = sequential with no group-commit batching, while `64`–`10,000` = concurrent callers sharing `fsync` batches), and **`peak RSS`** is the process's peak physical RAM usage (Resident Set Size). Raw outputs live in [`results/`](results/):
+All figures below were collected on **2026-12-01** and **2026-12-02** on a 4-vCPU AMD EPYC 9354P host (Linux 6.12, 16 GiB RAM, ext4). In the tables below, **`outstanding`** is the number of concurrent in-flight requests kept open simultaneously (so `1` = sequential with no group-commit batching, while `64`–`10,000` = concurrent callers sharing `fsync` batches), and **`peak RSS`** is the process's peak physical RAM usage (Resident Set Size). Raw outputs live in [`results/`](results/):
 
 - [`2026-12-01-suite-scale-raw.txt`](results/2026-12-01-suite-scale-raw.txt) — direct in-process `dimeDB` vs. `TigerBeetle` (1M & 10M accounts, 3 reps × 5 s)
 - [`2026-12-01-suite-http-raw.txt`](results/2026-12-01-suite-http-raw.txt) — HTTP API `dimeDB` vs. `TigerBeetle` (10k accounts, 2 server vCPUs, 3 reps × 5 s)
+- [`2026-12-02-scale-redb-spacetimedb-raw.txt`](results/2026-12-02-scale-redb-spacetimedb-raw.txt) — direct scale `dimeDB` vs. `redb` (1M accounts, 3 reps × 5 s)
+- [`2026-12-02-compare-redb-raw.txt`](results/2026-12-02-compare-redb-raw.txt) — in-process hot-pair & seat rush `dimeDB` vs. `redb` (3 reps × 5 s)
+- [`2026-12-02-suite-scale-raw.txt`](results/2026-12-02-suite-scale-raw.txt) — direct scale `dimeDB` vs. `SpacetimeDB` (1M & 10M accounts, native + WebSocket BSATN, 3 reps × 5 s)
+- [`2026-12-02-suite-http-raw.txt`](results/2026-12-02-suite-http-raw.txt) — HTTP API `dimeDB` vs. `SpacetimeDB` (10k accounts, 2 server vCPUs, native + WebSocket BSATN, 3 reps × 5 s)
 - [`2026-12-01-features-raw.txt`](results/2026-12-01-features-raw.txt) — core engine, recovery, replication/feed, lookup, invariants, and capacity limits (5 s each)
 - [`2026-12-01-wasm-raw.txt`](results/2026-12-01-wasm-raw.txt) — native vs. `WasmRuntime`, schema-driven `DynamicEngine`, shadow mode under load, and live `hot_swap` (3 s/point)
 
@@ -68,7 +72,108 @@ Medians of 3 runs (5 s each), server pinned to CPUs 0–1 and load generator to 
 
 ---
 
-## 3. Core Engine, Recovery & Feature Benchmarks
+## 3. Direct Scale & Hot-Pair: dimeDB vs. redb
+
+Medians of 3 runs (5 s each) from **2026-12-02**, comparing in-process `dimeDB` against embedded `redb` (`cache_mb=2048`, group-commit batching up to 1,000 writes per transaction).
+
+### Direct scale — 1,000,000 accounts (`bench/compare-scale.sh`)
+
+From [`2026-12-02-scale-redb-spacetimedb-raw.txt`](results/2026-12-02-scale-redb-spacetimedb-raw.txt) (`dimeDB` reopen **3.29 s**, peak RSS **465 MiB**, 0 stalls).
+
+| Contention | Outstanding | dimeDB transfers/s | dimeDB p50 | dimeDB p99 | redb transfers/s | redb p50 | redb p99 |
+|--:|--:|--:|--:|--:|--:|--:|--:|
+| 0% | 1 | 2,149 | 381 µs | 1.59 ms | 1,232 | 652 µs | 2.64 ms |
+| 0% | 1,000 | 340,485 | 2.61 ms | 7.33 ms | 21,212 | 48.48 ms | 71.72 ms |
+| 0% | 10,000 | 361,438 | 26.82 ms | 49.79 ms | 22,200 | 443.41 ms | 497.62 ms |
+| 10% | 1 | 2,306 | 365 µs | 1.41 ms | 1,371 | 641 µs | 1.82 ms |
+| 10% | 1,000 | 353,844 | 2.72 ms | 5.18 ms | 21,476 | 48.29 ms | 62.56 ms |
+| 10% | 10,000 | 355,804 | 27.03 ms | 48.93 ms | 22,000 | 454.38 ms | 482.15 ms |
+| 50% | 1 | 1,833 | 426 µs | 2.01 ms | 1,251 | 695 µs | 2.03 ms |
+| 50% | 1,000 | 394,907 | 2.41 ms | 4.60 ms | 22,357 | 44.43 ms | 61.18 ms |
+| 50% | 10,000 | 399,295 | 24.17 ms | 44.62 ms | 24,600 | 404.64 ms | 447.33 ms |
+| 90% | 1 | 1,887 | 408 µs | 2.00 ms | 1,183 | 721 µs | 2.24 ms |
+| 90% | 1,000 | 410,350 | 2.27 ms | 4.91 ms | 27,299 | 37.49 ms | 52.41 ms |
+| 90% | 10,000 | 445,305 | 21.25 ms | 54.49 ms | 31,400 | 318.22 ms | 377.46 ms |
+
+### Hot-pair transfers & seat rush (`bench/compare.sh`)
+
+From [`2026-12-02-compare-redb-raw.txt`](results/2026-12-02-compare-redb-raw.txt) (disk `flush4k` p50 = 347 µs / p99 = 2.27 ms).
+
+| Workload | Outstanding | dimeDB | dimeDB p50 | dimeDB p99 | redb (batched) | redb p50 | redb p99 |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| `hot-transfer` | 1 | 2,252/s | 359 µs | 1.58 ms | 1,439/s | 538 µs | 2.17 ms |
+| `hot-transfer` | 16 | 20,590/s | 652 µs | 2.44 ms | 12,014/s | 1.17 ms | 3.43 ms |
+| `hot-transfer` | 64 | 78,089/s | 692 µs | 2.42 ms | 36,444/s | 1.59 ms | 4.21 ms |
+| `hot-transfer` | 256 | 254,842/s | 802 µs | 3.02 ms | 75,421/s | 2.99 ms | 7.42 ms |
+| `hot-transfer` | 1,000 | 546,871/s | 1.70 ms | 4.53 ms | 149,186/s | 6.61 ms | 12.08 ms |
+| `hot-transfer` | 10,000 | 573,456/s | 15.98 ms | 58.08 ms | 190,000/s | 52.31 ms | 64.39 ms |
+| `rush` (10k buyers / 500 seats) | 250 | 15.8 ms total | 224 µs | 1.68 ms | 70.6 ms total | 1.60 ms | 4.49 ms |
+| `rush` (10k buyers / 500 seats) | 10,000 | 3.3 ms total | 1.53 ms | 2.47 ms | 34.8 ms total | 22.88 ms | 34.32 ms |
+
+---
+
+## 4. Direct Scale & HTTP API: dimeDB vs. SpacetimeDB
+
+Medians of 3 runs (5 s each) from **2026-12-02**, running `spacetimedb-standalone` 2.16.3 natively on the host (no Docker TCP proxy) over pipelined WebSocket + BSATN (`v2.bsatn.spacetimedb`) with the same idempotency contract (`request_record` table) as `dimeDB`.
+
+### Direct scale — 1,000,000 accounts (`bench/compare-scale.sh`)
+
+From [`2026-12-02-suite-scale-raw.txt`](results/2026-12-02-suite-scale-raw.txt) (`dimeDB` reopen **2.59 s**, peak RSS **591 MiB**, 0 stalls; `SpacetimeDB` peak RSS **598 MiB**).
+
+| Contention | Outstanding | dimeDB transfers/s | dimeDB p50 | dimeDB p99 | SpacetimeDB transfers/s | SpacetimeDB p50 | SpacetimeDB p99 |
+|--:|--:|--:|--:|--:|--:|--:|--:|
+| 0% | 1 | 1,581 | 382 µs | 3.48 ms | 835 | 1.04 ms | 2.18 ms |
+| 0% | 1,000 | 376,543 | 2.44 ms | 5.68 ms | 58,930 | 16.89 ms | 25.43 ms |
+| 0% | 10,000 | 381,747 | 25.05 ms | 46.30 ms | 58,845 | 169.90 ms | 192.11 ms |
+| 10% | 1 | 3,125 | 296 µs | 861 µs | 796 | 1.05 ms | 2.11 ms |
+| 10% | 1,000 | 406,248 | 2.37 ms | 3.67 ms | 54,023 | 17.82 ms | 28.17 ms |
+| 10% | 10,000 | 399,181 | 23.93 ms | 46.02 ms | 57,510 | 173.16 ms | 217.42 ms |
+| 50% | 1 | 3,084 | 297 µs | 823 µs | 777 | 1.08 ms | 2.15 ms |
+| 50% | 1,000 | 436,777 | 2.16 ms | 4.19 ms | 59,768 | 16.54 ms | 26.56 ms |
+| 50% | 10,000 | 431,595 | 22.31 ms | 51.55 ms | 55,275 | 176.88 ms | 353.02 ms |
+| 90% | 1 | 3,153 | 293 µs | 832 µs | 823 | 1.06 ms | 2.22 ms |
+| 90% | 1,000 | 462,391 | 2.02 ms | 4.08 ms | 59,137 | 16.75 ms | 26.39 ms |
+| 90% | 10,000 | 461,527 | 20.53 ms | 46.92 ms | 60,552 | 165.97 ms | 186.71 ms |
+
+### Direct scale — 10,000,000 accounts (`bench/compare-scale.sh`)
+
+From [`2026-12-02-suite-scale-raw.txt`](results/2026-12-02-suite-scale-raw.txt) (`dimeDB` reopen **4.00 s**, peak RSS **1.24 GiB**, 0 stalls; `SpacetimeDB` peak RSS **1.57 GiB**).
+
+| Contention | Outstanding | dimeDB transfers/s | dimeDB p50 | dimeDB p99 | SpacetimeDB transfers/s | SpacetimeDB p50 | SpacetimeDB p99 |
+|--:|--:|--:|--:|--:|--:|--:|--:|
+| 0% | 1 | 2,909 | 312 µs | 1.01 ms | 825 | 1.05 ms | 2.16 ms |
+| 0% | 1,000 | 276,778 | 3.39 ms | 6.08 ms | 37,624 | 26.47 ms | 37.02 ms |
+| 0% | 10,000 | 259,262 | 35.81 ms | 58.18 ms | 37,027 | 271.79 ms | 298.27 ms |
+| 10% | 1 | 2,839 | 319 µs | 1.00 ms | 827 | 1.05 ms | 2.27 ms |
+| 10% | 1,000 | 277,718 | 3.44 ms | 5.79 ms | 36,962 | 26.99 ms | 35.49 ms |
+| 10% | 10,000 | 275,265 | 34.80 ms | 54.32 ms | 35,946 | 279.13 ms | 313.27 ms |
+| 50% | 1 | 2,888 | 311 µs | 992 µs | 614 | 1.23 ms | 4.13 ms |
+| 50% | 1,000 | 301,900 | 3.17 ms | 5.38 ms | 29,093 | 28.84 ms | 42.24 ms |
+| 50% | 10,000 | 300,381 | 32.23 ms | 50.31 ms | 32,910 | 303.30 ms | 328.46 ms |
+| 90% | 1 | 2,882 | 311 µs | 1.02 ms | 809 | 1.07 ms | 2.72 ms |
+| 90% | 1,000 | 356,871 | 2.71 ms | 4.33 ms | 35,843 | 27.83 ms | 37.54 ms |
+| 90% | 10,000 | 347,691 | 27.70 ms | 46.39 ms | 34,757 | 283.79 ms | 334.39 ms |
+
+### HTTP API — 10,000 accounts (`bench/compare-http.sh`)
+
+From [`2026-12-02-suite-http-raw.txt`](results/2026-12-02-suite-http-raw.txt) (server pinned to CPUs 0–1, load generator to CPUs 2–3; `rival` forwards requests to native `spacetimedb-standalone` over 16 pipelined WebSocket BSATN connections).
+
+| Scenario | Conns | Rate | Contention | dimeDB ops/s | dimeDB p50 | dimeDB p99 | SpacetimeDB ops/s | SpacetimeDB p50 | SpacetimeDB p99 |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `read` | 256 | max | — | 152,652 | 1.66 ms | 2.29 ms | 31,050 | 7.95 ms | 15.42 ms |
+| `mixed-transfer` (90% R / 10% W) | 256 | max | 0% | 131,371 (13.1k W/s) | 1.66 ms | 6.58 ms | 25,355 (2.5k W/s) | 9.89 ms | 17.77 ms |
+| `write-heavy-transfer` (90% W / 10% R) | 256 | max | 0% | 108,911 (98.0k W/s) | 2.17 ms | 6.89 ms | 22,941 (20.7k W/s) | 10.78 ms | 18.78 ms |
+| `spread-transfer` | 1 | max | 0% | 2,083 | 431 µs | 1.30 ms | 798 | 1.13 ms | 2.88 ms |
+| `spread-transfer` | 256 | max | 0% | 109,568 | 2.13 ms | 6.02 ms | 25,364 | 9.97 ms | 16.74 ms |
+| `spread-transfer` | 256 | max | 10% | 105,771 | 2.20 ms | 6.33 ms | 25,775 | 9.71 ms | 17.06 ms |
+| `spread-transfer` | 256 | max | 50% | 109,166 | 2.15 ms | 5.98 ms | 26,165 | 9.61 ms | 16.80 ms |
+| `spread-transfer` | 256 | max | 90% | 112,138 | 2.09 ms | 5.93 ms | 25,663 | 9.79 ms | 17.29 ms |
+| `hot-transfer` | 256 | max | 100% (pair) | 107,184 | 2.13 ms | 6.51 ms | 25,801 | 9.75 ms | 16.76 ms |
+| `spread-transfer` (paced) | 256 | 10,000/s | 0% | 10,000 | 652 µs | 3.56 ms | 10,000 | 3.62 ms | 10.30 ms |
+
+---
+
+## 5. Core Engine, Recovery & Feature Benchmarks
 
 In-process benchmarks from `src/bin/bench.rs` and `replication/src/bin/repl-bench.rs` (5 s per point, disk `flush4k` p50 = 2 µs / p99 = 3 µs on `/tmp`).
 
@@ -108,7 +213,7 @@ In-process benchmarks from `src/bin/bench.rs` and `replication/src/bin/repl-benc
 
 ---
 
-## 4. WebAssembly Rules, `DynamicEngine`, Shadow Mode & Live Hot-Swap
+## 6. WebAssembly Rules, `DynamicEngine`, Shadow Mode & Live Hot-Swap
 
 From `wasm/src/bin/wasm-bench.rs` (3 s per point). `DynamicEngine` is the schema-driven JSON ↔ wire + Wasm engine embedded in Unsworn.
 
