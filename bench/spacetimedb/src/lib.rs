@@ -246,3 +246,67 @@ pub fn transfer(
     });
     Ok(())
 }
+
+/// Verifies in one in-memory pass that every account in `start..end` exists,
+/// satisfies `balance + debited == start_balance + credited`, and that the
+/// range's total debits and credits equal `(expected_debits, expected_credits)`.
+#[reducer]
+pub fn verify_range(
+    ctx: &ReducerContext,
+    start: u64,
+    end: u64,
+    start_balance: u64,
+    expected_debits: u64,
+    expected_credits: u64,
+) -> Result<(), String> {
+    let expected_len = end.saturating_sub(start);
+    let mut count = 0u64;
+    let mut debits = 0u128;
+    let mut credits = 0u128;
+    if expected_len <= 16 {
+        let table = ctx.db.account();
+        for id in start..end {
+            let Some(acc) = table.id().find(id) else {
+                return Err(format!("missing account {id}"));
+            };
+            if u128::from(acc.balance) + u128::from(acc.debited)
+                != u128::from(start_balance) + u128::from(acc.credited)
+            {
+                return Err(format!(
+                    "inconsistent account {}: balance={} debited={} credited={}",
+                    acc.id, acc.balance, acc.debited, acc.credited
+                ));
+            }
+            debits += u128::from(acc.debited);
+            credits += u128::from(acc.credited);
+            count += 1;
+        }
+    } else {
+        for acc in ctx.db.account().iter() {
+            if acc.id >= start && acc.id < end {
+                if u128::from(acc.balance) + u128::from(acc.debited)
+                    != u128::from(start_balance) + u128::from(acc.credited)
+                {
+                    return Err(format!(
+                        "inconsistent account {}: balance={} debited={} credited={}",
+                        acc.id, acc.balance, acc.debited, acc.credited
+                    ));
+                }
+                debits += u128::from(acc.debited);
+                credits += u128::from(acc.credited);
+                count += 1;
+            }
+        }
+    }
+    if count != expected_len {
+        return Err(format!(
+            "range {start}..{end}: got {count} accounts, expected {expected_len}"
+        ));
+    }
+    if debits != u128::from(expected_debits) || credits != u128::from(expected_credits) {
+        return Err(format!(
+            "range {start}..{end}: posted ({debits}, {credits}), expected ({expected_debits}, {expected_credits})"
+        ));
+    }
+    Ok(())
+}

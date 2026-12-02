@@ -48,7 +48,7 @@ LOADS=${LOADS:-"read:256:0 mixed-transfer:256:0 write-heavy-transfer:256:0
 PG_CONNECTIONS=${PG_CONNECTIONS:-16}
 PG_BATCHERS=${PG_BATCHERS:-2}
 REDIS_CONNECTIONS=${REDIS_CONNECTIONS:-2}
-STDB_CONNECTIONS=${STDB_CONNECTIONS:-64}
+STDB_CONNECTIONS=${STDB_CONNECTIONS:-16}
 TB_CLIENTS=${TB_CLIENTS:-1}
 TB_WRITERS=${TB_WRITERS:-1}
 TB_CACHE_GRID=${TB_CACHE_GRID:-4GiB}
@@ -64,7 +64,6 @@ RETRY_WINDOW_S=${RETRY_WINDOW_S:-600}
 ADDRESS=127.0.0.1:18080
 PG=dimedb-bench-pg-$$
 REDIS=dimedb-bench-redis-$$
-STDB=dimedb-bench-stdb-$$
 STDB_IMAGE=${STDB_IMAGE:-clockworklabs/spacetime:latest}
 STDB_PORT=${STDB_PORT:-13012}
 STDB_ADDRESS="127.0.0.1:$STDB_PORT"
@@ -74,6 +73,7 @@ TB_IMAGE=ghcr.io/tigerbeetle/tigerbeetle:0.17.9
 TB_ADDRESS=127.0.0.1:3010
 SERVER=
 TB_SERVER=
+STDB_SERVER=
 
 stop_server() {
     if [ -n "$SERVER" ]; then
@@ -86,16 +86,21 @@ stop_server() {
         wait "$TB_SERVER" 2>/dev/null || true
         TB_SERVER=
     fi
+    if [ -n "$STDB_SERVER" ]; then
+        kill "$STDB_SERVER" 2>/dev/null || true
+        wait "$STDB_SERVER" 2>/dev/null || true
+        STDB_SERVER=
+    fi
 }
 
 cleanup() {
     stop_server
-    docker rm -f "$PG" "$REDIS" "$STDB" >/dev/null 2>&1 || true
-    rm -rf "$DATA/http-$$" "$DATA/tb-$$"
+    docker rm -f "$PG" "$REDIS" >/dev/null 2>&1 || true
+    rm -rf "$DATA/http-$$" "$DATA/tb-$$" "$DATA/stdb-$$"
     if [ -d "$DATA" ]; then
         # The containers' files belong to other users.
         docker run --rm --network none -v "$DATA":/data busybox \
-            rm -rf "/data/pg-$$" "/data/redis-$$" "/data/stdb-$$" "/data/sock-$$" >/dev/null 2>&1 || true
+            rm -rf "/data/pg-$$" "/data/redis-$$" "/data/sock-$$" >/dev/null 2>&1 || true
     fi
 }
 trap cleanup EXIT
@@ -177,20 +182,35 @@ start_tigerbeetle() {
 }
 
 start_spacetimedb() {
-    mkdir -p "$DATA/stdb-$$"
-    chmod 777 "$DATA/stdb-$$"
-    docker run -d --name "$STDB" --entrypoint taskset \
-        -p "$STDB_ADDRESS":3000 \
-        -v "$DATA/stdb-$$":/data \
-        -v "$STDB_WASM":/bench.wasm:ro \
-        "$STDB_IMAGE" -c 0,1 spacetime start --listen-addr 0.0.0.0:3000 --data-dir /data --non-interactive >/dev/null
+    local dir=$DATA/stdb-$$ copy got
+    mkdir -p "$dir/data"
+    copy=$(docker create "$STDB_IMAGE")
+    docker cp "$copy":/opt/spacetime/spacetimedb-standalone "$dir/spacetimedb-standalone"
+    docker cp "$copy":/opt/spacetime/spacetimedb-cli "$dir/spacetimedb-cli"
+    docker rm "$copy" >/dev/null
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$dir/id_ecdsa" 2>/dev/null
+    openssl pkey -in "$dir/id_ecdsa" -pubout -out "$dir/id_ecdsa.pub" 2>/dev/null
+    taskset -c 0,1 "$dir/spacetimedb-standalone" start \
+        --listen-addr "$STDB_ADDRESS" --data-dir "$dir/data" \
+        --jwt-priv-key-path "$dir/id_ecdsa" --jwt-pub-key-path "$dir/id_ecdsa.pub" \
+        --non-interactive >"$dir/log" 2>&1 &
+    STDB_SERVER=$!
     for _ in $(seq 120); do
         curl -sf "http://$STDB_ADDRESS/v1/ping" >/dev/null 2>&1 && break
         sleep 0.2
     done
-    docker exec "$STDB" spacetime publish --server http://127.0.0.1:3000 \
-        --anonymous --yes -b /bench.wasm bench >/dev/null
-    echo "# $(docker exec "$STDB" spacetime --version | tail -1)" >>"$OUT"
+    if ! kill -0 "$STDB_SERVER" 2>/dev/null; then
+        cat "$dir/log" >&2
+        exit 1
+    fi
+    got=$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "/proc/$STDB_SERVER/status")
+    if [ "$got" != 0-1 ]; then
+        echo "spacetimedb may use CPUs $got" >&2
+        exit 1
+    fi
+    "$dir/spacetimedb-cli" publish --server "http://$STDB_ADDRESS" \
+        --anonymous --yes -b "$STDB_WASM" bench >/dev/null
+    echo "# $("$dir/spacetimedb-standalone" --version | tail -1), run directly (WebSocket BSATN)" >>"$OUT"
 }
 
 pinned() { # pinned <container>: fails unless it really is confined
@@ -248,7 +268,6 @@ measure() { # measure <system>
     case $system in
     postgres*) pinned "$PG" ;;
     redis) pinned "$REDIS" ;;
-    spacetimedb) pinned "$STDB" ;;
     esac
     for _ in $(seq 100); do
         curl -sf -o /dev/null "http://$ADDRESS/health" && break

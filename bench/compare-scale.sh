@@ -54,10 +54,12 @@ TB_ADDRESS=127.0.0.1:3010
 STDB_IMAGE=${STDB_IMAGE:-clockworklabs/spacetime:latest}
 STDB_PORT=${STDB_PORT:-13012}
 STDB_ADDRESS="127.0.0.1:$STDB_PORT"
-STDB_CONTAINER="dimedb-scale-stdb-$$"
 STDB_WASM="$ROOT/bench/spacetimedb/target/wasm32-unknown-unknown/release/dimedb_bench_spacetimedb.wasm"
 TB=
 TB_SERVER=
+STDB_BIN=
+STDB_CLI=
+STDB_SERVER=
 
 stop_tigerbeetle() {
     if [ -n "$TB_SERVER" ]; then
@@ -68,7 +70,11 @@ stop_tigerbeetle() {
 }
 
 stop_spacetimedb() {
-    docker rm -f "$STDB_CONTAINER" >/dev/null 2>&1 || true
+    if [ -n "$STDB_SERVER" ]; then
+        kill "$STDB_SERVER" 2>/dev/null || true
+        wait "$STDB_SERVER" 2>/dev/null || true
+        STDB_SERVER=
+    fi
 }
 
 cleanup() {
@@ -118,6 +124,12 @@ fi
 
 if "$need_stdb"; then
     docker image inspect "$STDB_IMAGE" >/dev/null 2>&1 || docker pull -q "$STDB_IMAGE" >/dev/null
+    copy=$(docker create "$STDB_IMAGE")
+    docker cp "$copy":/opt/spacetime/spacetimedb-standalone "$WORK/spacetimedb-standalone"
+    docker cp "$copy":/opt/spacetime/spacetimedb-cli "$WORK/spacetimedb-cli"
+    docker rm "$copy" >/dev/null
+    STDB_BIN=$WORK/spacetimedb-standalone
+    STDB_CLI=$WORK/spacetimedb-cli
 fi
 
 {
@@ -130,7 +142,7 @@ fi
             "net.core.rmem_max=$(cat /proc/sys/net/core/rmem_max) wmem_max=$(cat /proc/sys/net/core/wmem_max)"
     fi
     if "$need_stdb"; then
-        echo "# $(docker run --rm "$STDB_IMAGE" --version | tail -1)"
+        echo "# $("$STDB_BIN" --version | tail -1), run directly (WebSocket BSATN)"
     fi
     echo "# outstanding=$OUTSTANDING contention=$CONTENTION tigerbeetle modes=$TB_MODES"
     echo "# sqlite: cache MB ${SQLITE_CACHE_MB:-default}, checkpoint pages ${SQLITE_CHECKPOINT_PAGES:-default}; redb: cache MB ${REDB_CACHE_MB:-default}"
@@ -179,18 +191,22 @@ spacetimedb() { # spacetimedb <accounts>
     stop_spacetimedb
     rm -rf "$WORK/stdb"
     mkdir -p "$WORK/stdb"
-    chmod 777 "$WORK/stdb"
-    docker run -d --name "$STDB_CONTAINER" \
-        -p "$STDB_ADDRESS":3000 \
-        -v "$WORK/stdb":/data \
-        -v "$STDB_WASM":/bench.wasm:ro \
-        "$STDB_IMAGE" start --listen-addr 0.0.0.0:3000 --data-dir /data --non-interactive >/dev/null
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$WORK/stdb/id_ecdsa" 2>/dev/null
+    openssl pkey -in "$WORK/stdb/id_ecdsa" -pubout -out "$WORK/stdb/id_ecdsa.pub" 2>/dev/null
+    "$STDB_BIN" start --listen-addr "$STDB_ADDRESS" --data-dir "$WORK/stdb" \
+        --jwt-priv-key-path "$WORK/stdb/id_ecdsa" --jwt-pub-key-path "$WORK/stdb/id_ecdsa.pub" \
+        --non-interactive >"$WORK/stdb.log" 2>&1 &
+    STDB_SERVER=$!
     for _ in $(seq 120); do
         curl -sf "http://$STDB_ADDRESS/v1/ping" >/dev/null 2>&1 && break
         sleep 0.2
     done
-    docker exec "$STDB_CONTAINER" spacetime publish --server http://127.0.0.1:3000 \
-        --anonymous --yes -b /bench.wasm bench >/dev/null
+    if ! kill -0 "$STDB_SERVER" 2>/dev/null; then
+        cat "$WORK/stdb.log" >&2
+        exit 1
+    fi
+    "$STDB_CLI" publish --server "http://$STDB_ADDRESS" \
+        --anonymous --yes -b "$STDB_WASM" bench >/dev/null
     began=$SECONDS
     "$BIN/stload" seed "$STDB_ADDRESS" "$accounts"
     echo "# spacetimedb: $accounts accounts in $((SECONDS - began)) s" | tee -a "$OUT"
@@ -199,10 +215,10 @@ spacetimedb() { # spacetimedb <accounts>
     "$BIN/stload" run "$STDB_ADDRESS" "$accounts" spread "$(echo $OUTSTANDING | tr ' ' ,)" \
         "$SECONDS_EACH" "$(echo $CONTENTION | tr ' ' ,)" | tee -a "$OUT"
     local rss_mb
-    rss_mb=$(docker exec "$STDB_CONTAINER" sh -c "awk '/^VmHWM:/ {print int(\$2 / 1024)}' /proc/1/status" 2>/dev/null || echo 0)
+    rss_mb=$(awk '/^VmHWM:/ {print int($2 / 1024)}' "/proc/$STDB_SERVER/status" 2>/dev/null || echo 0)
     echo "# spacetimedb direct accounts=$accounts: peak_rss_mb=$rss_mb dir_mb=$(du -sm "$WORK/stdb" 2>/dev/null | cut -f1)" | tee -a "$OUT"
     stop_spacetimedb
-    docker run --rm --network none -v "$WORK":/work busybox rm -rf /work/stdb >/dev/null 2>&1 || rm -rf "$WORK/stdb"
+    rm -rf "$WORK/stdb"
 }
 
 tigerbeetle() { # tigerbeetle <accounts>
