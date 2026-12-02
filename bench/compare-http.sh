@@ -12,7 +12,7 @@
 # DIMEDB_LOG_MB sets dimeDB's log size (64), and RETRY_WINDOW_S how long it
 # keeps request IDs (600; 0 for ever).
 # SYSTEMS picks what runs ("dimedb tigerbeetle"; also "postgres",
-# "postgres-batch" and "redis"), LOADS what is measured
+# "postgres-batch", "redis" and "spacetimedb"), LOADS what is measured
 # ("scenario:connections:rate[:contention] ..."), OUT where raw results go.
 # Contention is the share of spread-transfer transfers, in percent, from a
 # random account to one hot account (0).
@@ -48,6 +48,7 @@ LOADS=${LOADS:-"read:256:0 mixed-transfer:256:0 write-heavy-transfer:256:0
 PG_CONNECTIONS=${PG_CONNECTIONS:-16}
 PG_BATCHERS=${PG_BATCHERS:-2}
 REDIS_CONNECTIONS=${REDIS_CONNECTIONS:-2}
+STDB_CONNECTIONS=${STDB_CONNECTIONS:-64}
 TB_CLIENTS=${TB_CLIENTS:-1}
 TB_WRITERS=${TB_WRITERS:-1}
 TB_CACHE_GRID=${TB_CACHE_GRID:-4GiB}
@@ -63,6 +64,11 @@ RETRY_WINDOW_S=${RETRY_WINDOW_S:-600}
 ADDRESS=127.0.0.1:18080
 PG=dimedb-bench-pg-$$
 REDIS=dimedb-bench-redis-$$
+STDB=dimedb-bench-stdb-$$
+STDB_IMAGE=${STDB_IMAGE:-clockworklabs/spacetime:latest}
+STDB_PORT=${STDB_PORT:-13012}
+STDB_ADDRESS="127.0.0.1:$STDB_PORT"
+STDB_WASM="$ROOT/bench/spacetimedb/target/wasm32-unknown-unknown/release/dimedb_bench_spacetimedb.wasm"
 # Must be the version of the client in bench/rivals/Cargo.toml.
 TB_IMAGE=ghcr.io/tigerbeetle/tigerbeetle:0.17.9
 TB_ADDRESS=127.0.0.1:3010
@@ -84,12 +90,12 @@ stop_server() {
 
 cleanup() {
     stop_server
-    docker rm -f "$PG" "$REDIS" >/dev/null 2>&1 || true
+    docker rm -f "$PG" "$REDIS" "$STDB" >/dev/null 2>&1 || true
     rm -rf "$DATA/http-$$" "$DATA/tb-$$"
     if [ -d "$DATA" ]; then
         # The containers' files belong to other users.
         docker run --rm --network none -v "$DATA":/data busybox \
-            rm -rf "/data/pg-$$" "/data/redis-$$" "/data/sock-$$" >/dev/null 2>&1 || true
+            rm -rf "/data/pg-$$" "/data/redis-$$" "/data/stdb-$$" "/data/sock-$$" >/dev/null 2>&1 || true
     fi
 }
 trap cleanup EXIT
@@ -170,6 +176,23 @@ start_tigerbeetle() {
         "net.core.rmem_max=$(cat /proc/sys/net/core/rmem_max)" >>"$OUT"
 }
 
+start_spacetimedb() {
+    mkdir -p "$DATA/stdb-$$"
+    chmod 777 "$DATA/stdb-$$"
+    docker run -d --name "$STDB" --entrypoint taskset \
+        -p "$STDB_ADDRESS":3000 \
+        -v "$DATA/stdb-$$":/data \
+        -v "$STDB_WASM":/bench.wasm:ro \
+        "$STDB_IMAGE" -c 0,1 spacetime start --listen-addr 0.0.0.0:3000 --data-dir /data --non-interactive >/dev/null
+    for _ in $(seq 120); do
+        curl -sf "http://$STDB_ADDRESS/v1/ping" >/dev/null 2>&1 && break
+        sleep 0.2
+    done
+    docker exec "$STDB" spacetime publish --server http://127.0.0.1:3000 \
+        --anonymous --yes -b /bench.wasm bench >/dev/null
+    echo "# $(docker exec "$STDB" spacetime --version | tail -1)" >>"$OUT"
+}
+
 pinned() { # pinned <container>: fails unless it really is confined
     local got
     got=$(docker exec "$1" sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/1/status)
@@ -211,6 +234,11 @@ measure() { # measure <system>
         store=$TB_ADDRESS
         taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 tigerbeetle "$store" "$TB_CLIENTS" "$TB_WRITERS" &
         ;;
+    spacetimedb)
+        start_spacetimedb
+        store=$STDB_ADDRESS
+        taskset -c 0,1 "$BIN/rival" "$ADDRESS" 2 spacetimedb "$store" "$STDB_CONNECTIONS" &
+        ;;
     *)
         echo "unknown system: $system" >&2
         exit 2
@@ -220,6 +248,7 @@ measure() { # measure <system>
     case $system in
     postgres*) pinned "$PG" ;;
     redis) pinned "$REDIS" ;;
+    spacetimedb) pinned "$STDB" ;;
     esac
     for _ in $(seq 100); do
         curl -sf -o /dev/null "http://$ADDRESS/health" && break
@@ -248,7 +277,18 @@ measure() { # measure <system>
     cleanup
 }
 
-docker image inspect "$TB_IMAGE" >/dev/null 2>&1 || docker pull -q "$TB_IMAGE" >/dev/null
+for system in $SYSTEMS; do
+    case $system in
+    tigerbeetle)
+        docker image inspect "$TB_IMAGE" >/dev/null 2>&1 || docker pull -q "$TB_IMAGE" >/dev/null
+        ;;
+    spacetimedb)
+        docker image inspect "$STDB_IMAGE" >/dev/null 2>&1 || docker pull -q "$STDB_IMAGE" >/dev/null
+        cargo build --manifest-path "$ROOT/bench/spacetimedb/Cargo.toml" \
+            --target wasm32-unknown-unknown --release
+        ;;
+    esac
+done
 
 for rep in $(seq "$REPS"); do
     echo "# repetition $rep, load before: $(cut -d' ' -f1-3 /proc/loadavg)" | tee -a "$OUT"

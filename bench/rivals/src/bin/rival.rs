@@ -1,12 +1,13 @@
 //! The same HTTP server and API as dimedb-server, with the accounts kept in
-//! Postgres, Redis or TigerBeetle instead. Seats are not implemented here.
+//! Postgres, Redis, TigerBeetle or SpacetimeDB instead. Seats are not implemented here.
 //!
 //! ```text
 //! rival <listen> <http workers> postgres       <socket dir> <connections>
 //! rival <listen> <http workers> postgres-batch <socket dir> <batchers>
 //! rival <listen> <http workers> redis          <socket>     <connections>
 //! rival <listen> <http workers> tigerbeetle    <address>    <clients> [writers]
-//! rival seed <postgres | postgres-batch | redis | tigerbeetle> <socket | address> <accounts>
+//! rival <listen> <http workers> spacetimedb    <address>    <connections>
+//! rival seed <postgres | postgres-batch | redis | tigerbeetle | spacetimedb> <socket | address> <accounts>
 //! ```
 //!
 //! The first `writers` TigerBeetle clients (1) write, in turn, and the others
@@ -42,6 +43,8 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::{NoTls, Statement};
 use uuid::Uuid;
 
+#[path = "../spacetime.rs"]
+mod spacetime;
 #[path = "../tiger.rs"]
 mod tiger;
 
@@ -81,6 +84,7 @@ enum Backend {
     Batched(Arc<Postgres>, Vec<UnboundedSender<Posting>>),
     Redis(Arc<Redis>),
     Tiger(Arc<Tiger>),
+    Spacetime(Arc<Spacetime>),
 }
 
 struct Rival {
@@ -134,6 +138,11 @@ impl Service for Rival {
                 let tiger = tiger.clone();
                 self.runtime
                     .spawn(async move { job.answer(tiger.call(call).await) });
+            }
+            (Backend::Spacetime(st), call) => {
+                let st = st.clone();
+                self.runtime
+                    .spawn(async move { job.answer(st.call(call).await) });
             }
         }
         None
@@ -1095,6 +1104,123 @@ impl Tiger {
     }
 }
 
+// ---- SpacetimeDB --------------------------------------------------------------
+
+struct Spacetime {
+    client: spacetime::SpacetimeClient,
+}
+
+impl Spacetime {
+    async fn connect(address: &str, connections: usize) -> Result<Self, Error> {
+        let client = spacetime::SpacetimeClient::connect(address, connections.max(1)).await?;
+        Ok(Self { client })
+    }
+
+    fn map_err(msg: &str) -> Result<Outcome<Reply>, Error> {
+        match msg {
+            "idempotency_key_reused" => Ok(Outcome::IdConflict),
+            "exists" => Ok(Outcome::Rejected(Reply::Exists)),
+            "no_such_account" => Ok(Outcome::Rejected(Reply::NoSuchAccount)),
+            "invalid" => Ok(Outcome::Rejected(Reply::Invalid)),
+            other => {
+                if let Some(bal) = other.strip_prefix("insufficient:")
+                    && let Ok(balance) = bal.parse::<u64>()
+                {
+                    return Ok(Outcome::Rejected(Reply::Insufficient { balance }));
+                }
+                Err(format!("unexpected SpacetimeDB error: {other}").into())
+            }
+        }
+    }
+
+    async fn balance(&self, id: u64) -> Result<Option<u64>, Error> {
+        let rows = self
+            .client
+            .sql(&format!("SELECT balance FROM account WHERE id = {id}"))
+            .await?;
+        Ok(rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|v| v.as_u64()))
+    }
+
+    async fn request_balance(&self, key: u128) -> Result<u64, Error> {
+        let rows = self
+            .client
+            .sql(&format!(
+                "SELECT balance FROM request_record WHERE id = {key}"
+            ))
+            .await?;
+        rows.first()
+            .and_then(|r| r.first())
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("missing request_record for {key}").into())
+    }
+
+    async fn call(&self, call: Call) -> Result<Late, Error> {
+        let (key, command) = match call {
+            Call::Write(key, command) => (key, command),
+            Call::Account(id) => return Ok(Late::Account(self.balance(id).await?)),
+            _ => return Err("not implemented".into()),
+        };
+        let (req_hi, req_lo) = spacetime::split_u128(key);
+        let (hash_hi, hash_lo) = spacetime::split_u128(hash(&command).as_u128());
+        let outcome = match command {
+            Command::CreateAccount { account, balance } => {
+                let args = format!("[{req_hi},{req_lo},{hash_hi},{hash_lo},{account},{balance}]");
+                match self.client.call_reducer("create_account", args).await? {
+                    Ok(()) => Outcome::Done(Reply::Ok),
+                    Err(msg) => Self::map_err(&msg)?,
+                }
+            }
+            Command::Debit { account, amount } => {
+                let args = format!("[{req_hi},{req_lo},{hash_hi},{hash_lo},{account},{amount}]");
+                match self.client.call_reducer("debit", args).await? {
+                    Ok(()) => {
+                        let balance = self.request_balance(key).await?;
+                        Outcome::Done(Reply::Balance(balance))
+                    }
+                    Err(msg) => Self::map_err(&msg)?,
+                }
+            }
+            Command::Credit { account, amount } => {
+                let args = format!("[{req_hi},{req_lo},{hash_hi},{hash_lo},{account},{amount}]");
+                match self.client.call_reducer("credit", args).await? {
+                    Ok(()) => {
+                        let balance = self.request_balance(key).await?;
+                        Outcome::Done(Reply::Balance(balance))
+                    }
+                    Err(msg) => Self::map_err(&msg)?,
+                }
+            }
+            Command::Fee {
+                account,
+                per_million,
+            } => {
+                let args =
+                    format!("[{req_hi},{req_lo},{hash_hi},{hash_lo},{account},{per_million}]");
+                match self.client.call_reducer("charge_fee", args).await? {
+                    Ok(()) => {
+                        let balance = self.request_balance(key).await?;
+                        Outcome::Done(Reply::Balance(balance))
+                    }
+                    Err(msg) => Self::map_err(&msg)?,
+                }
+            }
+            Command::Transfer { from, to, amount } => {
+                let args =
+                    format!("[{req_hi},{req_lo},{hash_hi},{hash_lo},{from},{to},{amount}]");
+                match self.client.call_reducer("transfer", args).await? {
+                    Ok(()) => Outcome::Done(Reply::Ok),
+                    Err(msg) => Self::map_err(&msg)?,
+                }
+            }
+            _ => return Err("not implemented".into()),
+        };
+        Ok(Late::Written(outcome))
+    }
+}
+
 // ---- Seeding ------------------------------------------------------------------
 
 /// Gives accounts `0..accounts` their opening balance.
@@ -1135,6 +1261,10 @@ async fn seed(kind: &str, socket: &str, accounts: u64) -> Result<(), Error> {
         "tigerbeetle" => {
             let client = tb::Client::new(0, socket)?;
             tiger::seed(&client, accounts, START).await?;
+        }
+        "spacetimedb" => {
+            let client = spacetime::SpacetimeClient::connect(socket, 4).await?;
+            client.seed(accounts, START).await?;
         }
         other => return Err(format!("unknown backend {other}").into()),
     }
@@ -1191,6 +1321,9 @@ fn main() -> Result<(), Error> {
             "redis" => Backend::Redis(Arc::new(Redis::connect(socket, connections).await?)),
             "tigerbeetle" => Backend::Tiger(Arc::new(
                 Tiger::connect(socket, connections, writers).await?,
+            )),
+            "spacetimedb" => Backend::Spacetime(Arc::new(
+                Spacetime::connect(socket, connections).await?,
             )),
             other => return Err(format!("unknown backend {other}").into()),
         })

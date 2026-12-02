@@ -1,0 +1,133 @@
+# 2026-12-02T03:15:03+00:00 reps=3 seconds=5
+# Linux 6.12.118+deb13-amd64, 4 vCPUs, AMD EPYC 9354P 32-Core Processor
+# ext4 rw,relatime,discard,errors=remount-ro
+# cargo 1.100.0 (3acc79c0c 2026-11-05)
+# repetition 1, load before: 0.49 0.19 0.13
+RESULT system=disk scenario=flush4k p50_us=753 p99_us=3303
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=1 transfers_s=1853 p50_us=420 p99_us=2009 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=16 transfers_s=19178 p50_us=701 p99_us=2451 batch=8.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=64 transfers_s=78089 p50_us=692 p99_us=2418 batch=32.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=256 transfers_s=254842 p50_us=802 p99_us=3016 batch=127.3 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=1000 transfers_s=546871 p50_us=1704 p99_us=4625 batch=276.8 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=10000 transfers_s=577298 p50_us=15979 p99_us=58084 batch=248.3 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=1 transfers_s=2347 p50_us=336 p99_us=1857 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=16 transfers_s=2935 p50_us=5074 p99_us=11173 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=64 transfers_s=2731 p50_us=22025 p99_us=39669 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=256 transfers_s=3044 p50_us=81615 p99_us=126199 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=1000 transfers_s=2348 p50_us=398514 p99_us=593009 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=10000 transfers_s=840 p50_us=3979132 p99_us=4283166 batch=1.0 verified=yes
+RESULT system=dimedb scenario=rush outstanding=10000 total_ms=4.0 winners=500 p50_us=1635 p99_us=2818 verified=yes
+RESULT system=dimedb scenario=rush outstanding=250 total_ms=15.8 winners=500 p50_us=224 p99_us=1678 verified=yes
+RESULT system=dimedb scenario=reads-transfer accounts=1000000 read_p50_ns=288 read_p99_block_ns=616 transfers_s=294145 p50_us=719 p99_us=2892 verified=yes
+# sqlite 3.54.1 journal_mode=wal synchronous=FULL
+RESULT system=sqlite scenario=hot-transfer mode=each outstanding=1 transfers_s=2783 p50_us=316 p99_us=1161 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=each outstanding=16 transfers_s=1638 p50_us=339 p99_us=4357 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=each outstanding=64 transfers_s=2091 p50_us=372 p99_us=2186 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=each outstanding=256 transfers_s=2073 p50_us=377 p99_us=2132741 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=1 transfers_s=2303 p50_us=379 p99_us=1337 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=16 transfers_s=21082 p50_us=696 p99_us=2078 batch=8.4 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=64 transfers_s=66127 p50_us=879 p99_us=2874 batch=32.4 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=256 transfers_s=151300 p50_us=1552 p99_us=5702 batch=128.8 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=1000 transfers_s=251951 p50_us=3874 p99_us=11697 batch=548.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=10000 transfers_s=240800 p50_us=39670 p99_us=65192 batch=1000.0 verified=yes
+RESULT system=sqlite scenario=rush outstanding=10000 total_ms=38.7 winners=500 p50_us=25119 p99_us=38187 verified=yes
+RESULT system=sqlite scenario=rush outstanding=250 total_ms=44.6 winners=500 p50_us=616 p99_us=3165 verified=yes
+# redb durability=Immediate cache_mb=default
+RESULT system=redb scenario=hot-transfer mode=each outstanding=1 transfers_s=2187 p50_us=407 p99_us=1270 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=each outstanding=16 transfers_s=2002 p50_us=440 p99_us=1481 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=each outstanding=64 transfers_s=2084 p50_us=428 p99_us=1345 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=each outstanding=256 transfers_s=1958 p50_us=441 p99_us=1996 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=1 transfers_s=1874 p50_us=475 p99_us=1404 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=16 transfers_s=12352 p50_us=1141 p99_us=3289 batch=8.2 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=64 transfers_s=44268 p50_us=1374 p99_us=2864 batch=32.1 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=256 transfers_s=75421 p50_us=2959 p99_us=9305 batch=128.7 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=1000 transfers_s=149186 p50_us=6608 p99_us=12076 batch=543.7 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=10000 transfers_s=190000 p50_us=52312 p99_us=64183 batch=1000.0 verified=yes
+RESULT system=redb scenario=rush outstanding=10000 total_ms=34.8 winners=500 p50_us=22877 p99_us=34322 verified=yes
+RESULT system=redb scenario=rush outstanding=250 total_ms=78.9 winners=500 p50_us=1772 p99_us=4485 verified=yes
+# repetition 2, load before: 1.29 0.87 0.44
+RESULT system=disk scenario=flush4k p50_us=347 p99_us=1656
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=1 transfers_s=2252 p50_us=359 p99_us=1575 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=16 transfers_s=20590 p50_us=652 p99_us=2438 batch=8.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=64 transfers_s=73191 p50_us=719 p99_us=2643 batch=32.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=256 transfers_s=227527 p50_us=860 p99_us=4052 batch=127.3 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=1000 transfers_s=535137 p50_us=1703 p99_us=4526 batch=291.6 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=10000 transfers_s=539246 p50_us=15800 p99_us=63810 batch=682.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=1 transfers_s=2195 p50_us=370 p99_us=1656 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=16 transfers_s=2265 p50_us=6074 p99_us=20566 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=64 transfers_s=2012 p50_us=30238 p99_us=60535 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=256 transfers_s=1921 p50_us=126793 p99_us=246285 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=1000 transfers_s=2217 p50_us=442096 p99_us=591725 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=10000 transfers_s=892 p50_us=4067770 p99_us=4193240 batch=1.0 verified=yes
+RESULT system=dimedb scenario=rush outstanding=10000 total_ms=3.0 winners=500 p50_us=1403 p99_us=2247 verified=yes
+RESULT system=dimedb scenario=rush outstanding=250 total_ms=9.7 winners=500 p50_us=90 p99_us=1323 verified=yes
+RESULT system=dimedb scenario=reads-transfer accounts=1000000 read_p50_ns=338 read_p99_block_ns=756 transfers_s=246561 p50_us=849 p99_us=3307 verified=yes
+# sqlite 3.54.1 journal_mode=wal synchronous=FULL
+RESULT system=sqlite scenario=hot-transfer mode=each outstanding=1 transfers_s=1390 p50_us=459 p99_us=3871 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=each outstanding=16 transfers_s=2129 p50_us=382 p99_us=1684 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=each outstanding=64 transfers_s=2128 p50_us=377 p99_us=2122 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=each outstanding=256 transfers_s=1759 p50_us=424 p99_us=2333534 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=1 transfers_s=1719 p50_us=465 p99_us=2068 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=16 transfers_s=12846 p50_us=1011 p99_us=3823 batch=8.4 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=64 transfers_s=48772 p50_us=1114 p99_us=3871 batch=32.6 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=256 transfers_s=126097 p50_us=1836 p99_us=6079 batch=128.6 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=1000 transfers_s=188319 p50_us=5002 p99_us=13389 batch=535.1 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=10000 transfers_s=238000 p50_us=40452 p99_us=63205 batch=1000.0 verified=yes
+RESULT system=sqlite scenario=rush outstanding=10000 total_ms=37.6 winners=500 p50_us=24176 p99_us=37082 verified=yes
+RESULT system=sqlite scenario=rush outstanding=250 total_ms=76.8 winners=500 p50_us=761 p99_us=8838 verified=yes
+# redb durability=Immediate cache_mb=default
+RESULT system=redb scenario=hot-transfer mode=each outstanding=1 transfers_s=1792 p50_us=460 p99_us=1778 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=each outstanding=16 transfers_s=1523 p50_us=533 p99_us=2688 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=each outstanding=64 transfers_s=1569 p50_us=526 p99_us=2643 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=each outstanding=256 transfers_s=1233 p50_us=648 p99_us=2038991 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=1 transfers_s=1439 p50_us=572 p99_us=2170 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=16 transfers_s=11787 p50_us=1188 p99_us=3529 batch=8.2 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=64 transfers_s=21522 p50_us=2488 p99_us=9412 batch=32.5 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=256 transfers_s=71681 p50_us=3330 p99_us=7142 batch=129.2 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=1000 transfers_s=146109 p50_us=6665 p99_us=12327 batch=536.9 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=10000 transfers_s=188200 p50_us=52766 p99_us=75195 batch=1000.0 verified=yes
+RESULT system=redb scenario=rush outstanding=10000 total_ms=31.9 winners=500 p50_us=19289 p99_us=31380 verified=yes
+RESULT system=redb scenario=rush outstanding=250 total_ms=70.6 winners=500 p50_us=1599 p99_us=3456 verified=yes
+# repetition 3, load before: 1.45 1.20 0.70
+RESULT system=disk scenario=flush4k p50_us=321 p99_us=2268
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=1 transfers_s=2390 p50_us=343 p99_us=1517 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=16 transfers_s=23511 p50_us=605 p99_us=1828 batch=8.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=64 transfers_s=82453 p50_us=665 p99_us=2210 batch=32.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=256 transfers_s=294307 p50_us=734 p99_us=2508 batch=127.1 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=1000 transfers_s=590092 p50_us=1567 p99_us=4170 batch=276.6 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=group outstanding=10000 transfers_s=573456 p50_us=16097 p99_us=45497 batch=266.3 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=1 transfers_s=2417 p50_us=348 p99_us=1393 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=16 transfers_s=2888 p50_us=5156 p99_us=11135 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=64 transfers_s=2988 p50_us=20537 p99_us=35302 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=256 transfers_s=3104 p50_us=79376 p99_us=145568 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=1000 transfers_s=2879 p50_us=345587 p99_us=433782 batch=1.0 verified=yes
+RESULT system=dimedb scenario=hot-transfer mode=single outstanding=10000 transfers_s=1749 p50_us=3191444 p99_us=3277900 batch=1.0 verified=yes
+RESULT system=dimedb scenario=rush outstanding=10000 total_ms=3.3 winners=500 p50_us=1534 p99_us=2471 verified=yes
+RESULT system=dimedb scenario=rush outstanding=250 total_ms=52.6 winners=500 p50_us=329 p99_us=6781 verified=yes
+RESULT system=dimedb scenario=reads-transfer accounts=1000000 read_p50_ns=358 read_p99_block_ns=694 transfers_s=274620 p50_us=771 p99_us=2963 verified=yes
+# sqlite 3.54.1 journal_mode=wal synchronous=FULL
+RESULT system=sqlite scenario=hot-transfer mode=each outstanding=1 transfers_s=2584 p50_us=328 p99_us=1331 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=each outstanding=16 transfers_s=2662 p50_us=326 p99_us=1246 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=each outstanding=64 transfers_s=2633 p50_us=330 p99_us=1402 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=each outstanding=256 transfers_s=2503 p50_us=339 p99_us=2032384 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=1 transfers_s=2380 p50_us=369 p99_us=1256 batch=1.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=16 transfers_s=19856 p50_us=732 p99_us=2241 batch=8.7 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=64 transfers_s=43302 p50_us=1092 p99_us=5513 batch=33.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=256 transfers_s=144209 p50_us=1668 p99_us=5622 batch=128.9 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=1000 transfers_s=234668 p50_us=4179 p99_us=11763 batch=545.0 verified=yes
+RESULT system=sqlite scenario=hot-transfer mode=batch outstanding=10000 transfers_s=268000 p50_us=36396 p99_us=51385 batch=1000.0 verified=yes
+RESULT system=sqlite scenario=rush outstanding=10000 total_ms=27.8 winners=500 p50_us=18435 p99_us=27327 verified=yes
+RESULT system=sqlite scenario=rush outstanding=250 total_ms=48.1 winners=500 p50_us=667 p99_us=4120 verified=yes
+# redb durability=Immediate cache_mb=default
+RESULT system=redb scenario=hot-transfer mode=each outstanding=1 transfers_s=2018 p50_us=423 p99_us=1484 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=each outstanding=16 transfers_s=1898 p50_us=452 p99_us=2002 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=each outstanding=64 transfers_s=1621 p50_us=518 p99_us=39015 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=each outstanding=256 transfers_s=1875 p50_us=454 p99_us=1836 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=1 transfers_s=1320 p50_us=538 p99_us=3137 batch=1.0 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=16 transfers_s=12014 p50_us=1170 p99_us=3425 batch=8.3 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=64 transfers_s=36444 p50_us=1591 p99_us=4205 batch=32.2 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=256 transfers_s=78233 p50_us=2991 p99_us=7423 batch=129.2 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=1000 transfers_s=159383 p50_us=6178 p99_us=11219 batch=539.5 verified=yes
+RESULT system=redb scenario=hot-transfer mode=batch outstanding=10000 transfers_s=197200 p50_us=50316 p99_us=64387 batch=1000.0 verified=yes
+RESULT system=redb scenario=rush outstanding=10000 total_ms=44.9 winners=500 p50_us=27084 p99_us=44401 verified=yes
+RESULT system=redb scenario=rush outstanding=250 total_ms=68.8 winners=500 p50_us=1466 p99_us=4732 verified=yes

@@ -4,8 +4,8 @@
 #
 #   bench/compare.sh [repetitions] [seconds per measurement]
 #
-# SYSTEMS="dimedb sqlite postgres redis" picks what runs; OUT=file picks where
-# the raw results go.
+# SYSTEMS="dimedb sqlite postgres redis" picks what runs ("redb" can also be
+# added); OUT=file picks where the raw results go.
 #
 # Needs cargo. Only the selected server backends need Docker; each runs in a
 # throwaway container with no network and a private directory on the same disk.
@@ -46,6 +46,7 @@ for system in $SYSTEMS; do
     case $system in
     dimedb) ;;
     sqlite) (cd "$ROOT" && cargo build --release -p rivals --bin sqlite) ;;
+    redb) (cd "$ROOT" && cargo build --release -p rivals --bin redb) ;;
     postgres|redis) ;; # docker run pulls its selected image if missing
     *) echo "unknown system: $system" >&2; exit 2 ;;
     esac
@@ -225,6 +226,10 @@ for rep in $(seq "$REPS"); do
         sqlite)
             "$BIN/sqlite" run "$DATA/sqlite-$$" "$SECONDS_EACH" | tee -a "$OUT"
             rm -rf "$DATA/sqlite-$$"
+            ;;
+        redb)
+            "$BIN/redb" run "$DATA/redb-$$" "$SECONDS_EACH" | tee -a "$OUT"
+            rm -rf "$DATA/redb-$$"
             ;;
         postgres) postgres ;;
         redis) redis_ ;;

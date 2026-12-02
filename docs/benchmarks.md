@@ -89,8 +89,8 @@ Contention is the fraction of transfers from random accounts to one hot account
 
 | Variable | Script | Default |
 |---|---|---|
-| `SYSTEMS` | `compare-scale.sh` | `dimedb tigerbeetle`; also `sqlite`, `tigerbeetle-own` |
-| `SYSTEMS` | `compare-http.sh` | `dimedb tigerbeetle`; also `postgres`, `postgres-batch`, `redis` |
+| `SYSTEMS` | `compare-scale.sh` | `dimedb tigerbeetle`; also `sqlite`, `redb`, `spacetimedb`, `tigerbeetle-own` |
+| `SYSTEMS` | `compare-http.sh` | `dimedb tigerbeetle`; also `postgres`, `postgres-batch`, `redis`, `spacetimedb` |
 | `ACCOUNTS_LIST` | `compare-scale.sh` | `1000000 10000000` |
 | `OUTSTANDING` | `compare-scale.sh` | `1 1000 10000` |
 | `CONTENTION` | `compare-scale.sh` | `0 10 50 90` |

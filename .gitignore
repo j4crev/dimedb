@@ -1,6 +1,7 @@
 /target
 /data
 /wasm/guest-rules/target
+/bench/spacetimedb/target
 /bindings/node/target
 /bindings/node/node_modules
 /bindings/node/*.node
