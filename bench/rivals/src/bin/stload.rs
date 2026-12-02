@@ -1,5 +1,6 @@
 //! Direct load generator for SpacetimeDB, without the dimeDB HTTP proxy layer:
-//! speaks directly to SpacetimeDB's HTTP reducer API (`/v1/database/bench/call/transfer`).
+//! speaks SpacetimeDB's native binary WebSocket protocol (`v2.bsatn.spacetimedb`)
+//! directly to `spacetimedb-standalone` with pipelined `CallReducer` frames.
 //!
 //! ```text
 //! stload seed <address> <accounts>
@@ -19,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use spacetime::{Error, SpacetimeClient, split_u128};
+use spacetime::{Error, SpacetimeClient, encode_7_u64, split_u128};
 
 #[path = "../spacetime.rs"]
 mod spacetime;
@@ -73,8 +74,8 @@ async fn pay(
         let req_id = u128::from(next_id.fetch_add(1, Ordering::Relaxed));
         let (req_hi, req_lo) = split_u128(req_id);
         // Hash uniquely identifies (source, destination, amount=1).
-        let args = format!("[{req_hi},{req_lo},{source},{destination},{source},{destination},1]");
-        match client.call_reducer("transfer", args).await? {
+        let args = encode_7_u64(req_hi, req_lo, source, destination, source, destination, 1);
+        match client.call_reducer("transfer", &args).await? {
             Ok(()) => {}
             Err(msg) => return Err(format!("transfer rejected: {msg}").into()),
         }
@@ -86,45 +87,23 @@ async fn pay(
     }
 }
 
-/// Sum posted debits and credits across `range` via SQL in chunks.
-async fn posted(client: &SpacetimeClient, range: Range<u64>) -> Result<(u128, u128), Error> {
-    const CHUNK: u64 = 10_000;
-    let (mut debits, mut credits) = (0u128, 0u128);
-    let mut start = range.start;
-    while start < range.end {
-        let end = start.saturating_add(CHUNK).min(range.end);
-        let rows = client
-            .sql(&format!(
-                "SELECT id, balance, debited, credited FROM account WHERE id >= {start} AND id < {end}"
-            ))
-            .await?;
-        let expected_len = (end - start) as usize;
-        if rows.len() != expected_len {
-            return Err(format!(
-                "range {start}..{end}: got {} accounts, expected {expected_len}",
-                rows.len()
-            )
-            .into());
-        }
-        for row in rows {
-            let id = row[0].as_u64().ok_or("bad id")?;
-            let balance = row[1].as_u64().ok_or("bad balance")?;
-            let debited = row[2].as_u64().ok_or("bad debited")?;
-            let credited = row[3].as_u64().ok_or("bad credited")?;
-            if u128::from(balance) + u128::from(debited)
-                != u128::from(START) + u128::from(credited)
-            {
-                return Err(format!(
-                    "inconsistent account {id}: balance={balance} debited={debited} credited={credited}"
-                )
-                .into());
-            }
-            debits += u128::from(debited);
-            credits += u128::from(credited);
-        }
-        start = end;
+/// Verify every account in `range` in a single in-module pass (`verify_range`).
+async fn verify_range(
+    client: &SpacetimeClient,
+    range: Range<u64>,
+    expected_debits: u64,
+    expected_credits: u64,
+) -> Result<(), Error> {
+    let mut args = [0u8; 40];
+    args[0..8].copy_from_slice(&range.start.to_le_bytes());
+    args[8..16].copy_from_slice(&range.end.to_le_bytes());
+    args[16..24].copy_from_slice(&START.to_le_bytes());
+    args[24..32].copy_from_slice(&expected_debits.to_le_bytes());
+    args[32..40].copy_from_slice(&expected_credits.to_le_bytes());
+    match client.call_reducer("verify_range", &args).await? {
+        Ok(()) => Ok(()),
+        Err(msg) => Err(format!("verification failed: {msg}").into()),
     }
-    Ok((debits, credits))
 }
 
 fn percentile(sorted: &[u64], p: usize) -> u64 {
@@ -168,18 +147,16 @@ async fn run(
     let max_out = levels.iter().copied().max().unwrap_or(1) as usize;
     let client = Arc::new(SpacetimeClient::connect(address, max_out.min(64)).await?);
     let groups = if hot {
-        vec![(0..1, 1u128, 0u128), (1..2, 0u128, 1u128)]
+        vec![(0..1, 1u64, 0u64), (1..2, 0u64, 1u64)]
     } else {
-        vec![(0..accounts, 1u128, 1u128)]
+        vec![(0..accounts, 1u64, 1u64)]
     };
-    let mut baselines = Vec::new();
-    for (range, debit, credit) in groups {
-        let before = posted(&client, range.clone()).await?;
-        baselines.push((range, debit, credit, before));
+    for (range, _, _) in &groups {
+        verify_range(&client, range.clone(), 0, 0).await?;
     }
 
     let next_id = Arc::new(AtomicU64::new(1));
-    let mut confirmed = 0u128;
+    let mut confirmed = 0u64;
     let mut results = Vec::new();
     for &contention in &contentions {
         for &outstanding in &levels {
@@ -203,7 +180,7 @@ async fn run(
                 all.confirmed += done.confirmed;
                 all.latencies.extend(done.latencies);
             }
-            confirmed += u128::from(all.confirmed);
+            confirmed += all.confirmed;
             all.latencies.sort_unstable();
             if all.latencies.is_empty() {
                 return Err("nothing was confirmed while measuring".into());
@@ -216,15 +193,8 @@ async fn run(
             ));
         }
     }
-    for (range, debit, credit, before) in baselines {
-        let expected = (before.0 + debit * confirmed, before.1 + credit * confirmed);
-        let after = posted(&client, range.clone()).await?;
-        if after != expected {
-            return Err(format!(
-                "accounts {range:?}: posted {after:?}, expected {expected:?} after {confirmed} transfers"
-            )
-            .into());
-        }
+    for (range, debit, credit) in groups {
+        verify_range(&client, range, debit * confirmed, credit * confirmed).await?;
     }
     for result in results {
         println!("{result}");

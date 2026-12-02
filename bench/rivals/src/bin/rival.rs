@@ -1136,24 +1136,24 @@ impl Spacetime {
     async fn balance(&self, id: u64) -> Result<Option<u64>, Error> {
         let rows = self
             .client
-            .sql(&format!("SELECT balance FROM account WHERE id = {id}"))
+            .query_rows(&format!("SELECT * FROM account WHERE id = {id}"))
             .await?;
+        // Account layout: id: u64 (0..8), balance: u64 (8..16), debited: u64, credited: u64
         Ok(rows
             .first()
-            .and_then(|r| r.first())
-            .and_then(|v| v.as_u64()))
+            .and_then(|r| r.get(8..16))
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap())))
     }
 
     async fn request_balance(&self, key: u128) -> Result<u64, Error> {
         let rows = self
             .client
-            .sql(&format!(
-                "SELECT balance FROM request_record WHERE id = {key}"
-            ))
+            .query_rows(&format!("SELECT * FROM request_record WHERE id = {key}"))
             .await?;
+        // RequestRecord layout: id: u128 (0..16), hash: u128 (16..32), balance: u64 (32..40)
         rows.first()
-            .and_then(|r| r.first())
-            .and_then(|v| v.as_u64())
+            .and_then(|r| r.get(32..40))
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
             .ok_or_else(|| format!("missing request_record for {key}").into())
     }
 
@@ -1167,15 +1167,17 @@ impl Spacetime {
         let (hash_hi, hash_lo) = spacetime::split_u128(hash(&command).as_u128());
         let outcome = match command {
             Command::CreateAccount { account, balance } => {
-                let args = format!("[{req_hi},{req_lo},{hash_hi},{hash_lo},{account},{balance}]");
-                match self.client.call_reducer("create_account", args).await? {
+                let args =
+                    spacetime::encode_6_u64(req_hi, req_lo, hash_hi, hash_lo, account, balance);
+                match self.client.call_reducer("create_account", &args).await? {
                     Ok(()) => Outcome::Done(Reply::Ok),
                     Err(msg) => Self::map_err(&msg)?,
                 }
             }
             Command::Debit { account, amount } => {
-                let args = format!("[{req_hi},{req_lo},{hash_hi},{hash_lo},{account},{amount}]");
-                match self.client.call_reducer("debit", args).await? {
+                let args =
+                    spacetime::encode_6_u64(req_hi, req_lo, hash_hi, hash_lo, account, amount);
+                match self.client.call_reducer("debit", &args).await? {
                     Ok(()) => {
                         let balance = self.request_balance(key).await?;
                         Outcome::Done(Reply::Balance(balance))
@@ -1184,8 +1186,9 @@ impl Spacetime {
                 }
             }
             Command::Credit { account, amount } => {
-                let args = format!("[{req_hi},{req_lo},{hash_hi},{hash_lo},{account},{amount}]");
-                match self.client.call_reducer("credit", args).await? {
+                let args =
+                    spacetime::encode_6_u64(req_hi, req_lo, hash_hi, hash_lo, account, amount);
+                match self.client.call_reducer("credit", &args).await? {
                     Ok(()) => {
                         let balance = self.request_balance(key).await?;
                         Outcome::Done(Reply::Balance(balance))
@@ -1198,8 +1201,8 @@ impl Spacetime {
                 per_million,
             } => {
                 let args =
-                    format!("[{req_hi},{req_lo},{hash_hi},{hash_lo},{account},{per_million}]");
-                match self.client.call_reducer("charge_fee", args).await? {
+                    spacetime::encode_6_u64(req_hi, req_lo, hash_hi, hash_lo, account, per_million);
+                match self.client.call_reducer("charge_fee", &args).await? {
                     Ok(()) => {
                         let balance = self.request_balance(key).await?;
                         Outcome::Done(Reply::Balance(balance))
@@ -1209,8 +1212,8 @@ impl Spacetime {
             }
             Command::Transfer { from, to, amount } => {
                 let args =
-                    format!("[{req_hi},{req_lo},{hash_hi},{hash_lo},{from},{to},{amount}]");
-                match self.client.call_reducer("transfer", args).await? {
+                    spacetime::encode_7_u64(req_hi, req_lo, hash_hi, hash_lo, from, to, amount);
+                match self.client.call_reducer("transfer", &args).await? {
                     Ok(()) => Outcome::Done(Reply::Ok),
                     Err(msg) => Self::map_err(&msg)?,
                 }
