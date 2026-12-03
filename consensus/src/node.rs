@@ -75,6 +75,9 @@ impl std::error::Error for CallError {}
 /// Callback that compiles a replicated Wasm rules bundle into a [`Checker<P>`].
 pub type RuleCompiler<P> = Arc<dyn Fn(&[u8]) -> Result<Checker<P>, String> + Send + Sync>;
 
+/// Callback invoked on every node when a [`RaftPayload::AppBlob`] entry commits at `raft_index`.
+pub type AppBlobHandler = Arc<dyn Fn(u64, &[u8]) + Send + Sync>;
+
 /// Configuration for [`ConsensusNode::open`].
 #[derive(Clone)]
 pub struct ClusterConfig<P: Program> {
@@ -85,6 +88,9 @@ pub struct ClusterConfig<P: Program> {
     pub peers: HashMap<NodeId, String>,
     /// Pre-shared authentication token (required for non-loopback `listen_addr`).
     pub auth_token: Option<String>,
+    /// Encrypt inter-node Raft TCP traffic with X25519 + PSK + ChaCha20-Poly1305
+    /// whenever `auth_token` is set. Default: `true`.
+    pub encrypt_transport: bool,
     /// Logical Raft tick interval. Default: 20 ms (election timeout 300–600 ms).
     pub tick_interval: Duration,
     /// Election timeout in ticks (randomized in `[t, 2*t)`). Default: 15.
@@ -98,6 +104,8 @@ pub struct ClusterConfig<P: Program> {
     pub options: Options,
     /// Optional compiler for cluster-replicated `RuleSwap` Wasm bundles.
     pub rule_compiler: Option<RuleCompiler<P>>,
+    /// Optional handler invoked atomically on every node when a `RaftPayload::AppBlob` commits.
+    pub on_app_blob: Option<AppBlobHandler>,
     /// Optional initial checker (e.g. initial Wasm rules) to install on startup
     /// if no persisted `raft/rules.wasm` exists yet.
     pub initial_rules_wasm: Option<Vec<u8>>,
@@ -117,12 +125,14 @@ impl<P: Program> ClusterConfig<P> {
             listen_addr: listen_addr.into(),
             peers,
             auth_token: None,
+            encrypt_transport: true,
             tick_interval: Duration::from_millis(20),
             election_timeout_ticks: 15,
             heartbeat_interval_ticks: 3,
             compact_threshold: 1024,
             options: Options::default(),
             rule_compiler: None,
+            on_app_blob: None,
             initial_rules_wasm: None,
             scope: None,
         }
@@ -197,6 +207,10 @@ enum ClientReq<P: Program> {
     SwapRules {
         wasm_bytes: Vec<u8>,
         reply: ReplyTarget<Result<(), CallError>>,
+    },
+    ProposeAppBlob {
+        bytes: Vec<u8>,
+        reply: ReplyTarget<Result<u64, CallError>>,
     },
 }
 
@@ -384,6 +398,7 @@ impl<P: Program> EventQueue<P> {
                     reply.send(Err(CallError::Stopped));
                 }
                 ClientReq::SwapRules { reply, .. } => reply.send(Err(CallError::Stopped)),
+                ClientReq::ProposeAppBlob { reply, .. } => reply.send(Err(CallError::Stopped)),
             }
         }
     }
@@ -432,6 +447,7 @@ struct SharedState<P: Program> {
     lookup_cv: Condvar,
     events: Arc<EventQueue<P>>,
     scope: Option<store::ScopeEnter>,
+    feed_subs: Mutex<Vec<mpsc::SyncSender<Arc<ShipBatch>>>>,
 }
 
 impl<P: Program> SharedState<P> {
@@ -582,11 +598,13 @@ impl<P: Program> ConsensusNode<P> {
             lookup_cv: Condvar::new(),
             events: events.clone(),
             scope: cfg.scope.clone(),
+            feed_subs: Mutex::new(Vec::new()),
         });
 
         // Start TCP transport delivering inbound Raft RPCs into the bounded inbound queue.
         let mut tcfg = TransportConfig::new(&cfg.listen_addr, cfg.peers.clone());
         tcfg.auth_token = cfg.auth_token.clone();
+        tcfg.encrypt_transport = cfg.encrypt_transport;
         let events_in = events.clone();
         let transport = TcpTransport::start(
             tcfg,
@@ -620,6 +638,7 @@ impl<P: Program> ConsensusNode<P> {
             let tick_interval = cfg.tick_interval;
             let compact_threshold = cfg.compact_threshold;
             let rule_compiler = cfg.rule_compiler.clone();
+            let on_app_blob = cfg.on_app_blob.clone();
             let raft_dir_path = raft_dir_path.clone();
             thread::Builder::new()
                 .name(format!("dimedb-raft-{}", cfg.node_id))
@@ -632,6 +651,7 @@ impl<P: Program> ConsensusNode<P> {
                         cs.now_ms,
                         active_wasm,
                         rule_compiler,
+                        on_app_blob,
                         raft_dir_path,
                         options,
                         tick_interval,
@@ -746,6 +766,19 @@ impl<P: Program> ConsensusNode<P> {
     pub fn read_local<R>(&self, f: impl FnOnce(&P::State) -> R) -> R {
         let guard = self.shared.published.load();
         f(&guard.state)
+    }
+
+    /// Subscribes to live committed WAL batches as this node applies them
+    /// (fires on BOTH leaders and followers in strict Raft commit order).
+    pub fn subscribe(&self) -> dimedb::feed::FeedSubscription<P> {
+        let (tx, sub) = dimedb::feed::FeedSubscription::channel();
+        let mut subs = self
+            .shared
+            .feed_subs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        subs.push(tx);
+        sub
     }
 
     /// Linearizable read via Raft `ReadIndex` on the leader.
@@ -871,6 +904,23 @@ impl<P: Program> ConsensusNode<P> {
         ConsensusPending(slot)
     }
 
+    /// Replicates a generic application blob across the cluster atomically via Raft,
+    /// returning the committed Raft log index.
+    pub fn propose_app_blob(&self, bytes: Vec<u8>) -> Result<u64, CallError> {
+        if self.is_stopped() {
+            return Err(CallError::Stopped);
+        }
+        let (tx, rx) = mpsc::channel();
+        self.shared
+            .events
+            .push_client_blocking(ClientReq::ProposeAppBlob {
+                bytes,
+                reply: ReplyTarget::Sync(tx),
+            })
+            .map_err(|_| CallError::Stopped)?;
+        rx.recv().map_err(|_| CallError::Stopped)?
+    }
+
     /// Initiates a graceful leadership transfer to a caught-up follower (e.g.
     /// before shutdown or rolling deploy).
     pub fn transfer_leadership(&self, target: Option<NodeId>) {
@@ -954,6 +1004,9 @@ enum PendingProposal<P: Program> {
     },
     RuleSwap {
         reply: ReplyTarget<Result<(), CallError>>,
+    },
+    AppBlob {
+        reply: ReplyTarget<Result<u64, CallError>>,
     },
 }
 
@@ -1101,6 +1154,11 @@ struct RaftLoopExitGuard<'a, P: Program> {
 impl<P: Program> Drop for RaftLoopExitGuard<'_, P> {
     fn drop(&mut self) {
         self.shared.stopped.store(true, Ordering::Release);
+        self.shared
+            .feed_subs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.shared.events.close_and_fail_all(self.leader_id);
         for (_, pending) in self.pending_proposals.drain() {
             match pending {
@@ -1113,6 +1171,7 @@ impl<P: Program> Drop for RaftLoopExitGuard<'_, P> {
                     }
                 }
                 PendingProposal::RuleSwap { reply } => reply.send(Err(CallError::Stopped)),
+                PendingProposal::AppBlob { reply } => reply.send(Err(CallError::Stopped)),
             }
         }
         for (_, reply) in self.pending_reads.drain() {
@@ -1133,6 +1192,7 @@ fn raft_loop<P: Program>(
     mut now_ms_floor: u64,
     mut active_wasm: Option<Vec<u8>>,
     rule_compiler: Option<RuleCompiler<P>>,
+    on_app_blob: Option<AppBlobHandler>,
     raft_dir_path: PathBuf,
     options: Options,
     tick_interval: Duration,
@@ -1316,6 +1376,11 @@ fn raft_loop<P: Program>(
                         w.set_checker(Some(checker));
                     }
                 }
+                RaftPayload::AppBlob(bytes) => {
+                    if let Some(handler) = on_app_blob.as_ref() {
+                        handler(entry.index, &bytes);
+                    }
+                }
             }
 
             if let Some(pending) = pending_proposals.remove(&entry.index) {
@@ -1330,6 +1395,9 @@ fn raft_loop<P: Program>(
                     }
                     PendingProposal::RuleSwap { reply } => {
                         reply.send(Ok(()));
+                    }
+                    PendingProposal::AppBlob { reply } => {
+                        reply.send(Ok(entry.index));
                     }
                 }
             }
@@ -1377,6 +1445,9 @@ fn raft_loop<P: Program>(
                             }
                         }
                         PendingProposal::RuleSwap { reply } => {
+                            reply.send(Err(CallError::NotLeader(new_leader)));
+                        }
+                        PendingProposal::AppBlob { reply } => {
                             reply.send(Err(CallError::NotLeader(new_leader)));
                         }
                     }
@@ -2009,6 +2080,50 @@ fn raft_loop<P: Program>(
                         }
                     }
                 }
+                NextEvent::Client(ClientReq::ProposeAppBlob { bytes, reply }) => {
+                    if raft.role() != Role::Leader || raft.is_transferring() {
+                        let lid = if raft.is_transferring() {
+                            None
+                        } else {
+                            raft.leader_id()
+                        };
+                        reply.send(Err(CallError::NotLeader(lid)));
+                    } else {
+                        match raft.propose(RaftPayload::AppBlob(bytes)) {
+                            Ok((Some(raft_idx), ready)) => {
+                                pending_proposals
+                                    .insert(raft_idx, PendingProposal::AppBlob { reply });
+                                if !process_ready(
+                                    ready,
+                                    &mut raft,
+                                    &mut store,
+                                    &mut ids,
+                                    &mut writer,
+                                    &mut applied_seq,
+                                    &mut now_ms_floor,
+                                    &mut last_applied_index,
+                                    &mut last_applied_term,
+                                    &mut last_compacted_index,
+                                    &mut active_wasm,
+                                    &mut snapshot_building,
+                                    &mut pending_snap_peers,
+                                    &mut pending_proposals,
+                                    &mut pending_reads,
+                                ) {
+                                    break;
+                                }
+                            }
+                            Ok((None, _)) => {
+                                reply.send(Err(CallError::NotLeader(raft.leader_id())))
+                            }
+                            Err(_) => {
+                                shared.stopped.store(true, Ordering::Release);
+                                reply.send(Err(CallError::Stopped));
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2127,6 +2242,16 @@ fn apply_committed_batch<P: Program>(
         ids.insert(req_id, rec);
     }
     shared.published.publish(&changes, last_seq);
+    {
+        let mut subs = shared
+            .feed_subs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !subs.is_empty() {
+            let arc_batch = Arc::new(batch.clone());
+            subs.retain(|tx| tx.try_send(arc_batch.clone()).is_ok());
+        }
+    }
     *applied_seq = last_seq;
     shared.applied_seq.store(last_seq, Ordering::Release);
     shared.now_ms.store(*now_ms_floor, Ordering::Release);

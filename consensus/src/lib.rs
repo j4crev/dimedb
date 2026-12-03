@@ -20,7 +20,8 @@ pub mod snapshot;
 pub mod transport;
 
 pub use crate::node::{
-    CallError, ClusterConfig, ConsensusNode, ConsensusPending, ReadConsistency, RuleCompiler,
+    AppBlobHandler, CallError, ClusterConfig, ConsensusNode, ConsensusPending, ReadConsistency,
+    RuleCompiler,
 };
 pub use crate::raft::{Message, RaftConfig, RaftCore, Ready, Role, SnapshotData};
 pub use crate::raft_log::{HardState, LogEntry, NodeId, RaftPayload, RaftStorage};

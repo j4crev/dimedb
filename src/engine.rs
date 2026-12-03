@@ -50,6 +50,11 @@ pub struct Options {
     pub snapshots: SnapshotPolicy,
     /// Maximum number of concurrent file-searching workers for [`Engine::lookup_async`].
     pub max_concurrent_lookups: usize,
+    /// When `true`, any panic inside the writer critical section immediately aborts
+    /// the process instead of unwinding—allowing hosts compiled with `panic = "unwind"`
+    /// (such as single-binary `bebox` servers running native Rust handlers) to catch
+    /// handler panics safely while still guaranteeing state-mutation integrity.
+    pub abort_on_writer_panic: bool,
 }
 
 impl Default for Options {
@@ -61,6 +66,19 @@ impl Default for Options {
             max_pending_logs: Some(4),
             snapshots: SnapshotPolicy::default(),
             max_concurrent_lookups: 4,
+            abort_on_writer_panic: false,
+        }
+    }
+}
+
+/// Drop guard that immediately aborts the process if a panic unwinds out of
+/// `dimedb`'s writer critical section while `abort_on_writer_panic` is enabled.
+struct AbortOnPanic(bool);
+
+impl Drop for AbortOnPanic {
+    fn drop(&mut self) {
+        if self.0 && std::thread::panicking() {
+            std::process::abort();
         }
     }
 }
@@ -432,6 +450,7 @@ struct Shared<P: Program> {
     /// Highest sequence number already flushed to disk and published to readers.
     flushed_seq: AtomicU64,
     stopped: AtomicBool,
+    abort_on_writer_panic: bool,
     house: Mutex<House>,
     /// There is a new log, or it is time to stop.
     chores: Condvar,
@@ -633,6 +652,7 @@ impl<P: Program> Engine<P> {
             published: AtomicPublisher::from_publisher(publisher),
             flushed_seq: AtomicU64::new(initial_seq),
             stopped: AtomicBool::new(false),
+            abort_on_writer_panic: options.abort_on_writer_panic,
             house: Mutex::new(House {
                 generation: store.generation(),
                 handled: 0,
@@ -801,6 +821,7 @@ impl<P: Program> Engine<P> {
         mut rest: impl Iterator<Item = (u128, P::Command, u128, Ticket<P::Reply>)>,
     ) -> Result<(), Stopped> {
         let shared = &*self.shared;
+        let _abort_guard = AbortOnPanic(shared.abort_on_writer_panic);
         let mut immediate = Vec::new();
         while let Some((request_id, command, command_hash, mut ticket)) = rest.next() {
             let mut cold = core::ColdResolution::Unchecked;
