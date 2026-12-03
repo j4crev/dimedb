@@ -28,6 +28,8 @@ pub enum RaftPayload {
     Batch(ShipBatch),
     /// Cluster-wide atomic WebAssembly rule hot-swap bytecode.
     RuleSwap(Vec<u8>),
+    /// Generic cluster-replicated application payload (e.g., hot-swappable app cartridge).
+    AppBlob(Vec<u8>),
 }
 
 impl RaftPayload {
@@ -44,6 +46,11 @@ impl RaftPayload {
             }
             RaftPayload::RuleSwap(bytes) => {
                 out.push(2);
+                put_u32(out, bytes.len() as u32);
+                out.extend_from_slice(bytes);
+            }
+            RaftPayload::AppBlob(bytes) => {
+                out.push(3);
                 put_u32(out, bytes.len() as u32);
                 out.extend_from_slice(bytes);
             }
@@ -72,6 +79,11 @@ impl RaftPayload {
                 let bytes = r.take(len)?.to_vec();
                 Some(RaftPayload::RuleSwap(bytes))
             }
+            3 => {
+                let len = r.u32()? as usize;
+                let bytes = r.take(len)?.to_vec();
+                Some(RaftPayload::AppBlob(bytes))
+            }
             _ => None,
         }
     }
@@ -80,7 +92,7 @@ impl RaftPayload {
         match self {
             RaftPayload::Noop => 1,
             RaftPayload::Batch(b) => 25 + b.payload.len(),
-            RaftPayload::RuleSwap(bytes) => 5 + bytes.len(),
+            RaftPayload::RuleSwap(bytes) | RaftPayload::AppBlob(bytes) => 5 + bytes.len(),
         }
     }
 }

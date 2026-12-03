@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use dimedb::disk::{Dir, FileDir};
+use dimedb::feed::{ChangeEvent, FeedSubscription};
 use dimedb::log::OpenError;
 use dimedb::store::{ScopeEnter, StoredSchema};
 use dimedb::table::{Chunk, Tables};
@@ -1795,6 +1797,23 @@ impl DynamicEngine {
         options: Options,
         wasm_config: WasmConfig,
     ) -> Result<Self, String> {
+        let file_dir = FileDir::open(dir).map_err(|e| e.to_string())?;
+        Self::start_with_rules(file_dir, schema, wasm_bytes, options, wasm_config)
+    }
+
+    /// Starts a `DynamicEngine` on any [`Dir`] backend (real filesystem or
+    /// in-memory / simulated disk for deterministic testing).
+    pub fn start_with_rules<D>(
+        dir: D,
+        schema: DynamicSchema,
+        wasm_bytes: Option<&[u8]>,
+        options: Options,
+        wasm_config: WasmConfig,
+    ) -> Result<Self, String>
+    where
+        D: Dir + Clone + Send + Sync + 'static,
+        D::File: Send,
+    {
         schema.validate()?;
         let codec = DynamicCodec::from_schema(&schema)?;
         let schema = Arc::new(schema);
@@ -1810,7 +1829,7 @@ impl DynamicEngine {
             ));
         }
         let scope = make_scope_enter(codec.clone());
-        let engine = Engine::<DynamicProgram>::open_with_scope(dir, options, Some(scope))
+        let engine = Engine::<DynamicProgram>::start_with_scope(dir, options, Some(scope))
             .map_err(|e: OpenError| e.to_string())?;
         let wasm_checker = match wasm_bytes {
             Some(bytes) => {
@@ -1833,6 +1852,15 @@ impl DynamicEngine {
             codec,
             wasm_config,
         })
+    }
+
+    /// Subscribes to live committed row mutations decoded according to this engine's schema.
+    pub fn subscribe_changes(&self) -> DynamicFeedSubscription {
+        DynamicFeedSubscription {
+            inner: self.engine.subscribe(),
+            schema: self.schema.clone(),
+            codec: self.codec.clone(),
+        }
     }
 
     pub fn schema(&self) -> &DynamicSchema {
@@ -2125,6 +2153,87 @@ impl DynamicEngine {
     }
 }
 
+/// One decoded row mutation emitted by [`DynamicFeedSubscription`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicRowChange {
+    pub table: String,
+    pub key: JsonValue,
+    /// `Some(row)` for a Put, `None` for a Delete.
+    pub row: Option<JsonValue>,
+}
+
+/// One committed transaction decoded from a [`DynamicEngine`]'s live change feed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicChangeEvent {
+    pub seq: u64,
+    pub now_ms: u64,
+    pub request_id: u128,
+    pub changes: Vec<DynamicRowChange>,
+}
+
+/// Live decoded change-feed subscription for a [`DynamicEngine`] or `DynamicClusterNode`.
+pub struct DynamicFeedSubscription {
+    inner: FeedSubscription<DynamicProgram>,
+    schema: Arc<DynamicSchema>,
+    codec: Arc<DynamicCodec>,
+}
+
+impl DynamicFeedSubscription {
+    fn decode_event(&self, ev: ChangeEvent<DynamicProgram>) -> DynamicChangeEvent {
+        let mut changes = Vec::with_capacity(ev.changes.len());
+        for w in ev.changes {
+            let (tag, key_bytes, val_opt) = match w {
+                DynamicWrite::Put { table, key, val } => (table, key, Some(val)),
+                DynamicWrite::Delete { table, key } => (table, key, None),
+            };
+            let Some(table) = self.schema.tables.iter().find(|t| t.tag == tag) else {
+                continue;
+            };
+            let mut kr = Reader::new(&key_bytes);
+            let Some(key) = decode_json_value(&table.key, &mut kr) else {
+                continue;
+            };
+            let row = match val_opt {
+                Some(v) => decode_row_json(table, &v).ok(),
+                None => None,
+            };
+            changes.push(DynamicRowChange {
+                table: table.name.clone(),
+                key,
+                row,
+            });
+        }
+        DynamicChangeEvent {
+            seq: ev.seq,
+            now_ms: ev.now_ms,
+            request_id: ev.request_id,
+            changes,
+        }
+    }
+
+    /// Blocks until the next committed change event arrives, or returns `None`
+    /// once the engine closes.
+    pub fn recv(&mut self) -> Option<DynamicChangeEvent> {
+        let _g = enter_dynamic_codec(self.codec.clone());
+        self.inner.recv().ok().map(|ev| self.decode_event(ev))
+    }
+
+    /// Blocks for up to `timeout` waiting for the next committed change event.
+    pub fn recv_timeout(&mut self, timeout: std::time::Duration) -> Option<DynamicChangeEvent> {
+        let _g = enter_dynamic_codec(self.codec.clone());
+        self.inner
+            .recv_timeout(timeout)
+            .ok()
+            .map(|ev| self.decode_event(ev))
+    }
+
+    /// Non-blocking poll for the next committed change event.
+    pub fn try_recv(&mut self) -> Option<DynamicChangeEvent> {
+        let _g = enter_dynamic_codec(self.codec.clone());
+        self.inner.try_recv().ok().map(|ev| self.decode_event(ev))
+    }
+}
+
 #[cfg(feature = "consensus")]
 pub use consensus_dynamic::{DynamicClusterConfig, DynamicClusterError, DynamicClusterNode};
 
@@ -2143,9 +2252,9 @@ mod consensus_dynamic {
     use serde_json::{Value as JsonValue, json};
 
     use super::{
-        DynamicCodec, DynamicCommand, DynamicProgram, DynamicSchema, DynamicState,
-        decode_json_value, decode_row_json, encode_command, encode_json_value, lookup_to_json,
-        make_raw_wasm_checker, make_scope_enter, outcome_to_json,
+        DynamicCodec, DynamicCommand, DynamicFeedSubscription, DynamicProgram, DynamicSchema,
+        DynamicState, decode_json_value, decode_row_json, encode_command, encode_json_value,
+        lookup_to_json, make_raw_wasm_checker, make_scope_enter, outcome_to_json,
     };
     use crate::{CompiledRules, WasmConfig};
 
@@ -2289,6 +2398,24 @@ mod consensus_dynamic {
 
         pub fn node_id(&self) -> NodeId {
             self.node.node_id()
+        }
+
+        pub fn schema(&self) -> &DynamicSchema {
+            &self.schema
+        }
+
+        /// Subscribes to live committed row mutations applied on this cluster node
+        /// (fires on both leaders and followers in strict Raft commit order).
+        pub fn subscribe_changes(&self) -> DynamicFeedSubscription {
+            DynamicFeedSubscription {
+                inner: self.node.subscribe(),
+                schema: self.schema.clone(),
+                codec: self.codec.clone(),
+            }
+        }
+
+        pub fn close(self) {
+            self.node.close();
         }
 
         pub fn role(&self) -> Role {

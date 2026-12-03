@@ -155,7 +155,7 @@ impl<P: Program> FeedSubscription<P> {
         self
     }
 
-    pub(crate) fn channel() -> (SyncSender<Arc<ShipBatch>>, Self) {
+    pub fn channel() -> (SyncSender<Arc<ShipBatch>>, Self) {
         let (tx, rx) = mpsc::sync_channel(FEED_CHANNEL_CAP);
         (tx, FeedSubscription::new(rx))
     }

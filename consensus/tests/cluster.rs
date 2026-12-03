@@ -14,6 +14,7 @@ use dimedb::{Lookup, Outcome};
 use dimedb_consensus::{CallError, ClusterConfig, ConsensusNode, NodeId, ReadConsistency};
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+static PORT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(label: &str) -> PathBuf {
     let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -27,11 +28,18 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // Allocate distinct ports strictly below the OS ephemeral client range
+    // (`>= 32768` on Linux, macOS, and Windows) so concurrent outbound
+    // `TcpStream::connect` loops in parallel cluster tests never claim an
+    // unbound peer port as a client source port or trigger loopback self-connects.
+    let pid_offset = (std::process::id() as u64).wrapping_mul(97) % 10_000;
+    loop {
+        let step = PORT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = 15_000u16 + ((pid_offset + step) % 15_000) as u16;
+        if TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+            return candidate;
+        }
+    }
 }
 
 struct TestCluster {
@@ -42,29 +50,49 @@ struct TestCluster {
 
 impl TestCluster {
     fn start(label: &str, compact_threshold: u64) -> Self {
-        let mut dirs = HashMap::new();
-        let mut addrs = HashMap::new();
-        for id in 1u64..=3 {
-            dirs.insert(id, temp_dir(&format!("{label}-n{id}")));
-            addrs.insert(id, format!("127.0.0.1:{}", free_port()));
+        for attempt in 0..5 {
+            let mut dirs = HashMap::new();
+            let mut addrs = HashMap::new();
+            for id in 1u64..=3 {
+                dirs.insert(id, temp_dir(&format!("{label}-a{attempt}-n{id}")));
+                addrs.insert(id, format!("127.0.0.1:{}", free_port()));
+            }
+            let mut nodes = HashMap::new();
+            let mut bind_collision = false;
+            for id in 1u64..=3 {
+                let peers: HashMap<NodeId, String> = addrs
+                    .iter()
+                    .filter(|&(&k, _)| k != id)
+                    .map(|(&k, v)| (k, v.clone()))
+                    .collect();
+                let mut cfg = ClusterConfig::<App>::new(id, addrs[&id].clone(), peers);
+                cfg.options.log_size = 64 * 1024;
+                cfg.compact_threshold = compact_threshold;
+                cfg.tick_interval = Duration::from_millis(15);
+                cfg.election_timeout_ticks = 12;
+                cfg.heartbeat_interval_ticks = 3;
+                match ConsensusNode::open(&dirs[&id], cfg) {
+                    Ok(node) => {
+                        nodes.insert(id, node);
+                    }
+                    Err(dimedb::log::OpenError::Io(ref e))
+                        if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 4 =>
+                    {
+                        bind_collision = true;
+                        break;
+                    }
+                    Err(e) => panic!("ConsensusNode::open failed for node {id}: {e:?}"),
+                }
+            }
+            if !bind_collision {
+                return TestCluster { dirs, addrs, nodes };
+            }
+            drop(nodes);
+            for dir in dirs.values() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
-        let mut nodes = HashMap::new();
-        for id in 1u64..=3 {
-            let peers: HashMap<NodeId, String> = addrs
-                .iter()
-                .filter(|&(&k, _)| k != id)
-                .map(|(&k, v)| (k, v.clone()))
-                .collect();
-            let mut cfg = ClusterConfig::<App>::new(id, addrs[&id].clone(), peers);
-            cfg.options.log_size = 64 * 1024;
-            cfg.compact_threshold = compact_threshold;
-            cfg.tick_interval = Duration::from_millis(15);
-            cfg.election_timeout_ticks = 12;
-            cfg.heartbeat_interval_ticks = 3;
-            let node = ConsensusNode::open(&dirs[&id], cfg).unwrap();
-            nodes.insert(id, node);
-        }
-        TestCluster { dirs, addrs, nodes }
+        unreachable!("exhausted TestCluster::start port retry attempts")
     }
 
     fn wait_for_leader(&self, timeout: Duration) -> NodeId {
