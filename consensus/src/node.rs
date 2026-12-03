@@ -212,7 +212,15 @@ enum ClientReq<P: Program> {
         bytes: Vec<u8>,
         reply: ReplyTarget<Result<u64, CallError>>,
     },
+    ProposeMultiCommit {
+        request_id: u128,
+        command: P::Command,
+        app_blob: Vec<u8>,
+        reply: MultiCommitReply<P::Reply>,
+    },
 }
+
+type MultiCommitReply<R> = ReplyTarget<Result<(u64, Outcome<R>), CallError>>;
 
 enum ControlEvent {
     TransferLeadership {
@@ -399,6 +407,7 @@ impl<P: Program> EventQueue<P> {
                 }
                 ClientReq::SwapRules { reply, .. } => reply.send(Err(CallError::Stopped)),
                 ClientReq::ProposeAppBlob { reply, .. } => reply.send(Err(CallError::Stopped)),
+                ClientReq::ProposeMultiCommit { reply, .. } => reply.send(Err(CallError::Stopped)),
             }
         }
     }
@@ -921,6 +930,31 @@ impl<P: Program> ConsensusNode<P> {
         rx.recv().map_err(|_| CallError::Stopped)?
     }
 
+    /// Single-Cluster Mode atomic multi-engine commit: judges `(request_id, command)`
+    /// against `dimedb` and, if accepted, commits BOTH the `dimedb` batch AND `app_blob`
+    /// (e.g. a `rodedb` `ReplicationFrame`) inside a single `RaftPayload::MultiCommit` entry.
+    pub fn propose_multi_commit(
+        &self,
+        request_id: u128,
+        command: P::Command,
+        app_blob: Vec<u8>,
+    ) -> Result<(u64, Outcome<P::Reply>), CallError> {
+        if self.is_stopped() {
+            return Err(CallError::Stopped);
+        }
+        let (tx, rx) = mpsc::channel();
+        self.shared
+            .events
+            .push_client_blocking(ClientReq::ProposeMultiCommit {
+                request_id,
+                command,
+                app_blob,
+                reply: ReplyTarget::Sync(tx),
+            })
+            .map_err(|_| CallError::Stopped)?;
+        rx.recv().map_err(|_| CallError::Stopped)?
+    }
+
     /// Initiates a graceful leadership transfer to a caught-up follower (e.g.
     /// before shutdown or rolling deploy).
     pub fn transfer_leadership(&self, target: Option<NodeId>) {
@@ -1007,6 +1041,10 @@ enum PendingProposal<P: Program> {
     },
     AppBlob {
         reply: ReplyTarget<Result<u64, CallError>>,
+    },
+    MultiCommit {
+        outcome: Outcome<P::Reply>,
+        reply: MultiCommitReply<P::Reply>,
     },
 }
 
@@ -1172,6 +1210,7 @@ impl<P: Program> Drop for RaftLoopExitGuard<'_, P> {
                 }
                 PendingProposal::RuleSwap { reply } => reply.send(Err(CallError::Stopped)),
                 PendingProposal::AppBlob { reply } => reply.send(Err(CallError::Stopped)),
+                PendingProposal::MultiCommit { reply, .. } => reply.send(Err(CallError::Stopped)),
             }
         }
         for (_, reply) in self.pending_reads.drain() {
@@ -1381,6 +1420,31 @@ fn raft_loop<P: Program>(
                         handler(entry.index, &bytes);
                     }
                 }
+                RaftPayload::MultiCommit { batch, app_blob } => {
+                    if let Err(e) = apply_committed_batch::<P>(
+                        store,
+                        ids,
+                        applied_seq,
+                        now_ms_floor,
+                        &shared,
+                        options.limits.retry_window_ms,
+                        &batch,
+                    ) {
+                        eprintln!(
+                            "dimedb-consensus: fatal error applying MultiCommit batch: {e}"
+                        );
+                        shared.stopped.store(true, Ordering::Release);
+                        return false;
+                    }
+                    if let Some(w) = writer.as_mut() {
+                        w.set_stored_ms(store.stored_ms());
+                    }
+                    if !app_blob.is_empty()
+                        && let Some(handler) = on_app_blob.as_ref()
+                    {
+                        handler(entry.index, &app_blob);
+                    }
+                }
             }
 
             if let Some(pending) = pending_proposals.remove(&entry.index) {
@@ -1398,6 +1462,9 @@ fn raft_loop<P: Program>(
                     }
                     PendingProposal::AppBlob { reply } => {
                         reply.send(Ok(entry.index));
+                    }
+                    PendingProposal::MultiCommit { outcome, reply } => {
+                        reply.send(Ok((entry.index, outcome)));
                     }
                 }
             }
@@ -1448,6 +1515,9 @@ fn raft_loop<P: Program>(
                             reply.send(Err(CallError::NotLeader(new_leader)));
                         }
                         PendingProposal::AppBlob { reply } => {
+                            reply.send(Err(CallError::NotLeader(new_leader)));
+                        }
+                        PendingProposal::MultiCommit { reply, .. } => {
                             reply.send(Err(CallError::NotLeader(new_leader)));
                         }
                     }
@@ -2122,6 +2192,102 @@ fn raft_loop<P: Program>(
                                 break;
                             }
                         }
+                    }
+                }
+                NextEvent::Client(ClientReq::ProposeMultiCommit {
+                    request_id,
+                    command,
+                    app_blob,
+                    reply,
+                }) => {
+                    if raft.role() != Role::Leader || raft.is_transferring() {
+                        let lid = if raft.is_transferring() {
+                            None
+                        } else {
+                            raft.leader_id()
+                        };
+                        reply.send(Err(CallError::NotLeader(lid)));
+                    } else if let Some(w) = writer.as_mut() {
+                        w.set_stored_ms(store.stored_ms());
+                        w.set_full(shared.full.load(Ordering::Acquire));
+                        let now = now_ms();
+                        match w.submit_with_flushed(0, request_id, &command, now, applied_seq) {
+                            Ok(Some((_, outcome))) => {
+                                // Immediate duplicate/rejected/expired outcome -> do NOT commit app_blob!
+                                reply.send(Ok((0, outcome)));
+                            }
+                            Ok(None) => {
+                                if let Some(batch) = w.take_batch() {
+                                    let parts = batch.into_parts();
+                                    let outcome = parts
+                                        .waiters
+                                        .into_iter()
+                                        .next()
+                                        .map(|(_, o)| o)
+                                        .unwrap_or(Outcome::Unknown);
+                                    let accepted = matches!(outcome, Outcome::Done(_));
+                                    if !accepted && parts.count == 0 {
+                                        reply.send(Ok((0, outcome)));
+                                    } else {
+                                        let ship = ShipBatch {
+                                            first_seq: parts.first_seq,
+                                            count: parts.count,
+                                            time_ms: parts.time_ms.max(parts.refused_ms),
+                                            payload: parts.payload,
+                                        };
+                                        let payload = if accepted {
+                                            RaftPayload::MultiCommit {
+                                                batch: ship,
+                                                app_blob,
+                                            }
+                                        } else {
+                                            RaftPayload::Batch(ship)
+                                        };
+                                        match raft.propose(payload) {
+                                            Ok((Some(raft_idx), ready)) => {
+                                                pending_proposals.insert(
+                                                    raft_idx,
+                                                    PendingProposal::MultiCommit { outcome, reply },
+                                                );
+                                                if !process_ready(
+                                                    ready,
+                                                    &mut raft,
+                                                    &mut store,
+                                                    &mut ids,
+                                                    &mut writer,
+                                                    &mut applied_seq,
+                                                    &mut now_ms_floor,
+                                                    &mut last_applied_index,
+                                                    &mut last_applied_term,
+                                                    &mut last_compacted_index,
+                                                    &mut active_wasm,
+                                                    &mut snapshot_building,
+                                                    &mut pending_snap_peers,
+                                                    &mut pending_proposals,
+                                                    &mut pending_reads,
+                                                ) {
+                                                    break;
+                                                }
+                                            }
+                                            Ok((None, _)) => reply
+                                                .send(Err(CallError::NotLeader(raft.leader_id()))),
+                                            Err(_) => {
+                                                shared.stopped.store(true, Ordering::Release);
+                                                reply.send(Err(CallError::Stopped));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    reply.send(Ok((0, Outcome::Unknown)));
+                                }
+                            }
+                            Err(_) => {
+                                reply.send(Err(CallError::NotLeader(raft.leader_id())));
+                            }
+                        }
+                    } else {
+                        reply.send(Err(CallError::NotLeader(raft.leader_id())));
                     }
                 }
             }

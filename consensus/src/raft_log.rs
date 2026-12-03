@@ -30,6 +30,13 @@ pub enum RaftPayload {
     RuleSwap(Vec<u8>),
     /// Generic cluster-replicated application payload (e.g., hot-swappable app cartridge).
     AppBlob(Vec<u8>),
+    /// Single-Cluster Mode atomic multi-engine commit carrying BOTH a `dimedb` WAL
+    /// batch and a companion engine payload (e.g. a `rodedb` `ReplicationFrame`)
+    /// committed at the exact same Raft log index.
+    MultiCommit {
+        batch: ShipBatch,
+        app_blob: Vec<u8>,
+    },
 }
 
 impl RaftPayload {
@@ -53,6 +60,16 @@ impl RaftPayload {
                 out.push(3);
                 put_u32(out, bytes.len() as u32);
                 out.extend_from_slice(bytes);
+            }
+            RaftPayload::MultiCommit { batch: b, app_blob } => {
+                out.push(4);
+                put_u64(out, b.first_seq);
+                put_u32(out, b.count);
+                put_u64(out, b.time_ms);
+                put_u32(out, b.payload.len() as u32);
+                out.extend_from_slice(&b.payload);
+                put_u32(out, app_blob.len() as u32);
+                out.extend_from_slice(app_blob);
             }
         }
     }
@@ -84,6 +101,24 @@ impl RaftPayload {
                 let bytes = r.take(len)?.to_vec();
                 Some(RaftPayload::AppBlob(bytes))
             }
+            4 => {
+                let first_seq = r.u64()?;
+                let count = r.u32()?;
+                let time_ms = r.u64()?;
+                let len = r.u32()? as usize;
+                let payload = r.take(len)?.to_vec();
+                let blob_len = r.u32()? as usize;
+                let app_blob = r.take(blob_len)?.to_vec();
+                Some(RaftPayload::MultiCommit {
+                    batch: ShipBatch {
+                        first_seq,
+                        count,
+                        time_ms,
+                        payload,
+                    },
+                    app_blob,
+                })
+            }
             _ => None,
         }
     }
@@ -93,6 +128,9 @@ impl RaftPayload {
             RaftPayload::Noop => 1,
             RaftPayload::Batch(b) => 25 + b.payload.len(),
             RaftPayload::RuleSwap(bytes) | RaftPayload::AppBlob(bytes) => 5 + bytes.len(),
+            RaftPayload::MultiCommit { batch, app_blob } => {
+                29 + batch.payload.len() + app_blob.len()
+            }
         }
     }
 }
