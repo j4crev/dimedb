@@ -802,8 +802,13 @@ mod encrypted_transport_tests {
     use crate::raft::Message;
 
     fn free_addr() -> String {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().to_string()
+        static NEXT_PORT: AtomicUsize = AtomicUsize::new(29_100);
+        loop {
+            let port = 29_100u16 + (NEXT_PORT.fetch_add(1, Ordering::Relaxed) % 2_000) as u16;
+            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return format!("127.0.0.1:{port}");
+            }
+        }
     }
 
     #[test]

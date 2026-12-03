@@ -2171,7 +2171,7 @@ pub struct DynamicChangeEvent {
     pub changes: Vec<DynamicRowChange>,
 }
 
-/// Live decoded change-feed subscription for a [`DynamicEngine`] or [`DynamicClusterNode`].
+/// Live decoded change-feed subscription for a [`DynamicEngine`] or `DynamicClusterNode`.
 pub struct DynamicFeedSubscription {
     inner: FeedSubscription<DynamicProgram>,
     schema: Arc<DynamicSchema>,
