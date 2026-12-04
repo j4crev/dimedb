@@ -19,6 +19,7 @@ use dimedb::wire::{Reader, put_u32, put_u64};
 const SNAP_MAGIC_V1: [u8; 8] = *b"dmsnp001";
 const SNAP_MAGIC_V2: [u8; 8] = *b"dmsnp002";
 const RULES_ENTRY: &str = "@rules.wasm";
+const APP_SNAPSHOT_ENTRY: &str = "@app_snapshot";
 
 fn trimmed_prefix_len(bytes: &[u8]) -> usize {
     let mut end = bytes.len();
@@ -70,6 +71,18 @@ pub fn pack_dir(dir: &Path) -> io::Result<Vec<u8>> {
 /// Packs all regular database files in `dir` along with optional active
 /// `rules.wasm` bytecode into a sparse-aware CRC32C-verified archive.
 pub fn pack_dir_with_rules(dir: &Path, rules_wasm: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    pack_dir_with_extras(dir, rules_wasm, None)
+}
+
+/// Packs all regular database files in `dir` along with optional active
+/// `rules.wasm` bytecode and an optional companion application snapshot blob
+/// (e.g. a `rodedb` CoW snapshot in Single-Cluster Mode) into a sparse-aware
+/// CRC32C-verified archive.
+pub fn pack_dir_with_extras(
+    dir: &Path,
+    rules_wasm: Option<&[u8]>,
+    app_snapshot: Option<&[u8]>,
+) -> io::Result<Vec<u8>> {
     let mut names = Vec::new();
     for item in fs::read_dir(dir)? {
         let item = item?;
@@ -84,7 +97,8 @@ pub fn pack_dir_with_rules(dir: &Path, rules_wasm: Option<&[u8]>) -> io::Result<
     }
     names.sort();
 
-    let total_entries = names.len() + usize::from(rules_wasm.is_some());
+    let total_entries =
+        names.len() + usize::from(rules_wasm.is_some()) + usize::from(app_snapshot.is_some());
     let mut out = Vec::new();
     out.extend_from_slice(&SNAP_MAGIC_V2);
     put_u32(&mut out, total_entries as u32);
@@ -110,6 +124,15 @@ pub fn pack_dir_with_rules(dir: &Path, rules_wasm: Option<&[u8]>) -> io::Result<
         out.extend_from_slice(wasm);
     }
 
+    if let Some(app_snap) = app_snapshot {
+        let name_b = APP_SNAPSHOT_ENTRY.as_bytes();
+        put_u32(&mut out, name_b.len() as u32);
+        out.extend_from_slice(name_b);
+        put_u64(&mut out, app_snap.len() as u64);
+        put_u64(&mut out, app_snap.len() as u64);
+        out.extend_from_slice(app_snap);
+    }
+
     let crc = crc32c::crc32c(&out);
     put_u32(&mut out, crc);
     Ok(out)
@@ -118,13 +141,23 @@ pub fn pack_dir_with_rules(dir: &Path, rules_wasm: Option<&[u8]>) -> io::Result<
 /// Validates and unpacks a snapshot archive into `target_dir`, replacing any
 /// existing database files while preserving the `raft/` subdirectory and `LOCK`.
 pub fn unpack_into_dir(data: &[u8], target_dir: &Path) -> io::Result<()> {
-    let _ = unpack_into_dir_with_rules(data, target_dir)?;
+    let _ = unpack_into_dir_with_extras(data, target_dir)?;
     Ok(())
 }
 
 /// Validates and unpacks a snapshot archive (and optional `raft/rules.wasm`)
 /// durably into `target_dir`, returning the unpacked Wasm rules if present.
 pub fn unpack_into_dir_with_rules(data: &[u8], target_dir: &Path) -> io::Result<Option<Vec<u8>>> {
+    let (rules_wasm, _) = unpack_into_dir_with_extras(data, target_dir)?;
+    Ok(rules_wasm)
+}
+
+/// Validates and unpacks a snapshot archive durably into `target_dir`, returning
+/// `(rules_wasm, app_snapshot)` if present in the bundle.
+pub fn unpack_into_dir_with_extras(
+    data: &[u8],
+    target_dir: &Path,
+) -> io::Result<(Option<Vec<u8>>, Option<Vec<u8>>)> {
     if data.len() < 16 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -160,6 +193,7 @@ pub fn unpack_into_dir_with_rules(data: &[u8], target_dir: &Path) -> io::Result<
         as usize;
     let mut files: Vec<(String, u64, &[u8])> = Vec::with_capacity(count.min(4096));
     let mut rules_wasm: Option<Vec<u8>> = None;
+    let mut app_snapshot: Option<Vec<u8>> = None;
 
     for _ in 0..count {
         let name_len = r
@@ -203,6 +237,16 @@ pub fn unpack_into_dir_with_rules(data: &[u8], target_dir: &Path) -> io::Result<
                 ));
             }
             rules_wasm = Some(content.to_vec());
+            continue;
+        }
+        if name == APP_SNAPSHOT_ENTRY {
+            if logical_len != content.len() as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt app_snapshot entry",
+                ));
+            }
+            app_snapshot = Some(content.to_vec());
             continue;
         }
         if name.is_empty()
@@ -291,5 +335,5 @@ pub fn unpack_into_dir_with_rules(data: &[u8], target_dir: &Path) -> io::Result<
         sync_dir(target_dir)?;
     }
 
-    Ok(rules_wasm)
+    Ok((rules_wasm, app_snapshot))
 }
