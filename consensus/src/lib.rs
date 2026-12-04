@@ -21,7 +21,7 @@ pub mod transport;
 
 pub use crate::node::{
     AppBlobHandler, AppSnapshotExporter, AppSnapshotInstaller, CallError, ClusterConfig,
-    ConsensusNode, ConsensusPending, ReadConsistency, RuleCompiler,
+    ConsensusNode, ConsensusPending, ReadConsistency, RuleCompiler, SnapshotInstalledHandler,
 };
 pub use crate::raft::{Message, RaftConfig, RaftCore, Ready, Role, SnapshotData};
 pub use crate::raft_log::{HardState, LogEntry, NodeId, RaftPayload, RaftStorage};

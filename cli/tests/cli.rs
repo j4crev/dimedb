@@ -154,10 +154,8 @@ tag = 1
 "#;
 
 fn tmp_dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "dimedb-cli-{name}-{}",
-        std::process::id()
-    ));
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("dimedb-cli-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
     d
 }
@@ -172,26 +170,51 @@ fn schema_diff_classifies_additive_and_breaking_changes() {
     assert!(d_same.is_empty());
 
     let d_add = diff::diff(&v1, &v1_add);
-    assert!(!d_add.has_breaking(), "additive diff was breaking: {d_add:?}");
-    assert!(d_add.changes.iter().any(|c| c.target == "table.audit" && c.severity == Severity::Additive));
-    assert!(d_add.changes.iter().any(|c| c.target == "table.accounts.index" && c.severity == Severity::Additive));
+    assert!(
+        !d_add.has_breaking(),
+        "additive diff was breaking: {d_add:?}"
+    );
+    assert!(
+        d_add
+            .changes
+            .iter()
+            .any(|c| c.target == "table.audit" && c.severity == Severity::Additive)
+    );
+    assert!(
+        d_add
+            .changes
+            .iter()
+            .any(|c| c.target == "table.accounts.index" && c.severity == Severity::Additive)
+    );
     let plan_add = d_add.render_plan();
     assert!(plan_add.contains("SAFE (additive changes only)"));
 
     // Adding a trailing field (even with `default = ...`) changes wire layout and MUST be BREAKING (`C6.4`).
     let mut v1_trailing_field = v1.clone();
-    v1_trailing_field.tables[0].fields.push(dimedb_cli::schema::FieldDef {
-        name: "note".into(),
-        ty: "String".into(),
-        default: Some("\"\"".into()),
-    });
+    v1_trailing_field.tables[0]
+        .fields
+        .push(dimedb_cli::schema::FieldDef {
+            name: "note".into(),
+            ty: "String".into(),
+            default: Some("\"\"".into()),
+        });
     let d_field = diff::diff(&v1, &v1_trailing_field);
     assert!(d_field.has_breaking());
-    assert!(d_field.changes.iter().any(|c| c.target == "table.accounts.note" && c.severity == Severity::Breaking));
+    assert!(
+        d_field
+            .changes
+            .iter()
+            .any(|c| c.target == "table.accounts.note" && c.severity == Severity::Breaking)
+    );
 
     let d_brk = diff::diff(&v1, &v1_brk);
     assert!(d_brk.has_breaking());
-    assert!(d_brk.changes.iter().any(|c| c.target == "limits.retry_window_ms" && c.severity == Severity::Breaking));
+    assert!(
+        d_brk
+            .changes
+            .iter()
+            .any(|c| c.target == "limits.retry_window_ms" && c.severity == Severity::Breaking)
+    );
     let plan_brk = d_brk.render_plan();
     assert!(plan_brk.contains("BREAKING"));
 }
@@ -232,7 +255,11 @@ struct LedgerState {
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 enum LedgerCmd {
     #[dimedb(tag = 1)]
-    Create { id: u64, owner: String, balance: u64 },
+    Create {
+        id: u64,
+        owner: String,
+        balance: u64,
+    },
     #[dimedb(tag = 2)]
     Delete { id: u64 },
 }
@@ -265,9 +292,10 @@ impl Program for LedgerProg {
                 ))],
                 LedgerReply::Balance { amount: *balance },
             ),
-            LedgerCmd::Delete { id } => {
-                Verdict::Accept(vec![LedgerWrite::Accounts(Row::Delete(*id))], LedgerReply::Ok)
-            }
+            LedgerCmd::Delete { id } => Verdict::Accept(
+                vec![LedgerWrite::Accounts(Row::Delete(*id))],
+                LedgerReply::Ok,
+            ),
         }
     }
 }
@@ -339,11 +367,9 @@ fn export_to_sqlite_jsonl_and_feed_from_real_db() {
 
     let conn = Connection::open(&sqlite_path).unwrap();
     let (id, owner, balance): (i64, String, i64) = conn
-        .query_row(
-            "SELECT _key, owner, balance FROM accounts",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+        .query_row("SELECT _key, owner, balance FROM accounts", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .unwrap();
     assert_eq!((id, owner, balance), (1, "Alice".into(), 400));
 
@@ -364,7 +390,8 @@ fn export_to_sqlite_jsonl_and_feed_from_real_db() {
     let ev_count = export::export_feed_jsonl(&schema, &db_dir, 1, &mut feed_buf).unwrap();
     assert_eq!(ev_count, 4);
     let feed_str = String::from_utf8(feed_buf).unwrap();
-    let last_ev: serde_json::Value = serde_json::from_str(feed_str.lines().last().unwrap()).unwrap();
+    let last_ev: serde_json::Value =
+        serde_json::from_str(feed_str.lines().last().unwrap()).unwrap();
     assert_eq!(last_ev["seq"], 4);
     assert_eq!(last_ev["changes"][0]["op"], "delete");
     assert_eq!(last_ev["changes"][0]["key"], 2);
@@ -484,7 +511,10 @@ fn check(db: &mut Db, cmd: Command, _now_ms: u64) -> Verdict<Reply> {
         .arg(&lib_path)
         .status()
         .expect("invoke rustc for wasm32-unknown-unknown");
-    assert!(status.success(), "generated wasm-rust SDK must compile cleanly to wasm32");
+    assert!(
+        status.success(),
+        "generated wasm-rust SDK must compile cleanly to wasm32"
+    );
     assert!(fs::metadata(&wasm_path).unwrap().len() > 0);
 }
 
@@ -616,12 +646,20 @@ preset = "ledger"
     )
     .unwrap();
 
-    eng.call_json("CreateAccount", 1, &json!({ "account": 256, "balance": 100 }))
-        .unwrap();
+    eng.call_json(
+        "CreateAccount",
+        1,
+        &json!({ "account": 256, "balance": 100 }),
+    )
+    .unwrap();
     eng.call_json("CreateAccount", 2, &json!({ "account": 10, "balance": 40 }))
         .unwrap();
-    eng.call_json("Transfer", 3, &json!({ "from": 256, "to": 10, "amount": 25 }))
-        .unwrap();
+    eng.call_json(
+        "Transfer",
+        3,
+        &json!({ "from": 256, "to": 10, "amount": 25 }),
+    )
+    .unwrap();
 
     // Inspect stored schema (`diff --db` / `plan --db` path) while `DynamicEngine` is live!
     let ro = dimedb::disk::ReadOnlyDir::open(&db_dir).unwrap();
@@ -643,10 +681,14 @@ preset = "ledger"
     assert_eq!(stats_closed.rows, 2);
     let conn = Connection::open(&sqlite_path).unwrap();
     let bal_10: i64 = conn
-        .query_row("SELECT balance FROM accounts WHERE _key = 10", [], |r| r.get(0))
+        .query_row("SELECT balance FROM accounts WHERE _key = 10", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     let bal_256: i64 = conn
-        .query_row("SELECT balance FROM accounts WHERE _key = 256", [], |r| r.get(0))
+        .query_row("SELECT balance FROM accounts WHERE _key = 256", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert_eq!(bal_10, 65);
     assert_eq!(bal_256, 75);

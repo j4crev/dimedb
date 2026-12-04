@@ -146,13 +146,7 @@ impl<'a> CompiledSchema<'a> {
             for f in &v.fields {
                 field_tys.push((f.name.as_str(), WireType::parse(&f.ty)?));
             }
-            replies_by_tag.insert(
-                v.tag,
-                CompiledVariant {
-                    def: v,
-                    field_tys,
-                },
-            );
+            replies_by_tag.insert(v.tag, CompiledVariant { def: v, field_tys });
         }
         Ok(CompiledSchema {
             by_tag,
@@ -238,9 +232,9 @@ fn reconstruct_snapshot(
                     .ok_or_else(|| format!("unknown table tag {tag} in {}", sf.name))?;
                 let map = tables.entry(tag).or_default();
                 for _ in 0..rows {
-                    let (k, vals) = compiled.decode_row(t, &mut cr).ok_or_else(|| {
-                        format!("failed to decode slice row in `{}`", t.def.name)
-                    })?;
+                    let (k, vals) = compiled
+                        .decode_row(t, &mut cr)
+                        .ok_or_else(|| format!("failed to decode slice row in `{}`", t.def.name))?;
                     map.insert(k, vals);
                 }
             }
@@ -330,9 +324,17 @@ pub fn export_to_sqlite(
         let mut cols = vec![format!("\"_key\" {} PRIMARY KEY", key_ty.sqlite_affinity())];
         for f in &t.fields {
             let fty = WireType::parse(&f.ty).map_err(io::Error::other)?;
-            cols.push(format!("{} {}", quote_ident(&f.name), fty.sqlite_affinity()));
+            cols.push(format!(
+                "{} {}",
+                quote_ident(&f.name),
+                fty.sqlite_affinity()
+            ));
         }
-        let ddl = format!("CREATE TABLE {} ({})", quote_ident(&t.name), cols.join(", "));
+        let ddl = format!(
+            "CREATE TABLE {} ({})",
+            quote_ident(&t.name),
+            cols.join(", ")
+        );
         tx.execute(&ddl, [])?;
 
         let placeholders: Vec<&str> = std::iter::repeat_n("?", 1 + t.fields.len()).collect();

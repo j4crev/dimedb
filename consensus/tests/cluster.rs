@@ -143,7 +143,13 @@ fn three_node_rpo_zero_automatic_failover_and_idempotent_retry() {
     // Writes on follower must return NotLeader with leader hint.
     let follower_id = (1u64..=3).find(|&id| id != leader_id).unwrap();
     let err = cluster.nodes[&follower_id]
-        .call(1, Command::CreateAccount { account: 1, balance: 100 })
+        .call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: 100,
+            },
+        )
         .unwrap_err();
     assert!(matches!(err, CallError::NotLeader(_)));
 
@@ -151,13 +157,25 @@ fn three_node_rpo_zero_automatic_failover_and_idempotent_retry() {
     let leader = &cluster.nodes[&leader_id];
     assert_eq!(
         leader
-            .call(101, Command::CreateAccount { account: 7, balance: 100 })
+            .call(
+                101,
+                Command::CreateAccount {
+                    account: 7,
+                    balance: 100
+                }
+            )
             .unwrap(),
         Outcome::Done(Reply::Ok)
     );
     assert_eq!(
         leader
-            .call(102, Command::Debit { account: 7, amount: 30 })
+            .call(
+                102,
+                Command::Debit {
+                    account: 7,
+                    amount: 30
+                }
+            )
             .unwrap(),
         Outcome::Done(Reply::Balance(70))
     );
@@ -182,19 +200,34 @@ fn three_node_rpo_zero_automatic_failover_and_idempotent_retry() {
     // Idempotent retry of request_id=102 on the new leader must NOT double-debit!
     assert_eq!(
         new_leader
-            .call(102, Command::Debit { account: 7, amount: 30 })
+            .call(
+                102,
+                Command::Debit {
+                    account: 7,
+                    amount: 30
+                }
+            )
             .unwrap(),
         Outcome::Done(Reply::Balance(70))
     );
     assert_eq!(new_leader.read(|s| s.accounts[&7].balance).unwrap(), 70);
 
     // Lookup of request_id=102 on the new leader returns Done(Balance(70)).
-    assert_eq!(new_leader.lookup(102).unwrap(), Lookup::Done(Reply::Balance(70)));
+    assert_eq!(
+        new_leader.lookup(102).unwrap(),
+        Lookup::Done(Reply::Balance(70))
+    );
 
     // New writes succeed on the new leader.
     assert_eq!(
         new_leader
-            .call(103, Command::Debit { account: 7, amount: 20 })
+            .call(
+                103,
+                Command::Debit {
+                    account: 7,
+                    amount: 20
+                }
+            )
             .unwrap(),
         Outcome::Done(Reply::Balance(50))
     );
@@ -220,7 +253,13 @@ fn graceful_leadership_transfer() {
     let target_id = (1u64..=3).find(|&id| id != leader_id).unwrap();
 
     cluster.nodes[&leader_id]
-        .call(1, Command::CreateAccount { account: 1, balance: 500 })
+        .call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: 500,
+            },
+        )
         .unwrap();
 
     cluster.nodes[&leader_id].transfer_leadership(Some(target_id));
@@ -236,7 +275,13 @@ fn graceful_leadership_transfer() {
 
     assert_eq!(
         cluster.nodes[&target_id]
-            .call(2, Command::Debit { account: 1, amount: 50 })
+            .call(
+                2,
+                Command::Debit {
+                    account: 1,
+                    amount: 50
+                }
+            )
             .unwrap(),
         Outcome::Done(Reply::Balance(450))
     );
@@ -255,11 +300,23 @@ fn install_snapshot_catches_up_lagging_follower() {
     // Commit 25 writes on the remaining 2-node quorum so leader compacts past index 20.
     let leader = &cluster.nodes[&leader_id];
     leader
-        .call(1, Command::CreateAccount { account: 42, balance: 1000 })
+        .call(
+            1,
+            Command::CreateAccount {
+                account: 42,
+                balance: 1000,
+            },
+        )
         .unwrap();
     for i in 2u128..=25 {
         leader
-            .call(i, Command::Debit { account: 42, amount: 10 })
+            .call(
+                i,
+                Command::Debit {
+                    account: 42,
+                    amount: 10,
+                },
+            )
             .unwrap();
     }
     assert_eq!(leader.read(|s| s.accounts[&42].balance).unwrap(), 760);
@@ -281,8 +338,8 @@ fn install_snapshot_catches_up_lagging_follower() {
 
 #[test]
 fn cluster_wide_rule_swap_survives_failover() {
-    use std::sync::Arc;
     use dimedb::{Program, Verdict};
+    use std::sync::Arc;
 
     // Rule compiler: bytes [1] => default App::check, bytes [2] => reject all Debits with Invalid.
     let compiler: dimedb_consensus::RuleCompiler<App> = Arc::new(|bytes: &[u8]| match bytes {
@@ -329,13 +386,25 @@ fn cluster_wide_rule_swap_survives_failover() {
     // With rule v1, CreateAccount and Debit both succeed.
     assert_eq!(
         nodes[&leader_id]
-            .call(1, Command::CreateAccount { account: 9, balance: 100 })
+            .call(
+                1,
+                Command::CreateAccount {
+                    account: 9,
+                    balance: 100
+                }
+            )
             .unwrap(),
         Outcome::Done(Reply::Ok)
     );
     assert_eq!(
         nodes[&leader_id]
-            .call(2, Command::Debit { account: 9, amount: 10 })
+            .call(
+                2,
+                Command::Debit {
+                    account: 9,
+                    amount: 10
+                }
+            )
             .unwrap(),
         Outcome::Done(Reply::Balance(90))
     );
@@ -344,7 +413,13 @@ fn cluster_wide_rule_swap_survives_failover() {
     nodes[&leader_id].swap_rules(vec![2]).unwrap();
     assert_eq!(
         nodes[&leader_id]
-            .call(3, Command::Debit { account: 9, amount: 10 })
+            .call(
+                3,
+                Command::Debit {
+                    account: 9,
+                    amount: 10
+                }
+            )
             .unwrap(),
         Outcome::Rejected(Reply::Invalid)
     );
@@ -356,13 +431,22 @@ fn cluster_wide_rule_swap_survives_failover() {
         if let Some(&id) = nodes.iter().find(|(_, n)| n.is_leader()).map(|(id, _)| id) {
             break id;
         }
-        assert!(std::time::Instant::now() < deadline, "no new leader elected");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no new leader elected"
+        );
         std::thread::sleep(Duration::from_millis(15));
     };
     assert_ne!(new_leader_id, leader_id);
     assert_eq!(
         nodes[&new_leader_id]
-            .call(4, Command::Debit { account: 9, amount: 10 })
+            .call(
+                4,
+                Command::Debit {
+                    account: 9,
+                    amount: 10
+                }
+            )
             .unwrap(),
         Outcome::Rejected(Reply::Invalid)
     );
@@ -413,7 +497,13 @@ fn concurrent_writes_and_reads_on_three_node_cluster() {
                 for i in 0..ops_per_worker {
                     let req_id = 1_000 + (w * ops_per_worker + i) as u128;
                     let out = node
-                        .call(req_id, Command::Debit { account, amount: 10 })
+                        .call(
+                            req_id,
+                            Command::Debit {
+                                account,
+                                amount: 10,
+                            },
+                        )
                         .unwrap();
                     assert!(
                         matches!(out, Outcome::Done(Reply::Balance(_))),
@@ -467,8 +557,8 @@ fn concurrent_writes_and_reads_on_three_node_cluster() {
 
 #[test]
 fn rule_swap_survives_compaction_and_install_snapshot_c3() {
-    use std::sync::Arc;
     use dimedb::{Program, Verdict};
+    use std::sync::Arc;
 
     let compiler: dimedb_consensus::RuleCompiler<App> = Arc::new(|bytes: &[u8]| match bytes {
         [1] => Ok(Box::new(|state, cmd, now| App::check(state, cmd, now))),
@@ -571,7 +661,13 @@ fn rule_swap_survives_compaction_and_install_snapshot_c3() {
     }
     assert_eq!(
         nodes[&lagging_id]
-            .call(999, Command::Debit { account: 1, amount: 10 })
+            .call(
+                999,
+                Command::Debit {
+                    account: 1,
+                    amount: 10
+                }
+            )
             .unwrap(),
         Outcome::Rejected(Reply::Invalid)
     );
@@ -634,7 +730,13 @@ fn slowloris_unauthenticated_connections_do_not_starve_peers_h1() {
 
     assert_eq!(
         nodes[&leader_id]
-            .call(1, Command::CreateAccount { account: 5, balance: 250 })
+            .call(
+                1,
+                Command::CreateAccount {
+                    account: 5,
+                    balance: 250
+                }
+            )
             .unwrap(),
         Outcome::Done(Reply::Ok)
     );
@@ -672,8 +774,14 @@ fn consensus_enforces_disk_limit_h5() {
     }
 
     assert_eq!(
-        node.call(1, Command::CreateAccount { account: 1, balance: 100 })
-            .unwrap(),
+        node.call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: 100
+            }
+        )
+        .unwrap(),
         Outcome::DiskFull
     );
 

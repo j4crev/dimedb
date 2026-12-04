@@ -51,10 +51,8 @@ fn rules_v2() -> &'static [u8] {
 }
 
 fn tmp_dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "wasm-test-{name}-{}",
-        std::process::id()
-    ));
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("wasm-test-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
     d
 }
@@ -70,39 +68,179 @@ fn small_opts() -> Options {
 fn full_app_command_parity_including_seats_indexes_and_deletes() {
     let mut native_state = State::default();
     let mut wasm_state = State::default();
-    let mut rt = WasmRuntime::<App>::new(rules_v1(), WasmConfig::default(), Reply::Invalid).unwrap();
+    let mut rt =
+        WasmRuntime::<App>::new(rules_v1(), WasmConfig::default(), Reply::Invalid).unwrap();
 
     let script: Vec<(u64, Command)> = vec![
         // Seats + ByBuyer index + expiry + Confirm + Cancel (delete)
         (1000, Command::CreateSeats { count: 0 }),
         (1000, Command::CreateSeats { count: 10 }),
-        (1000, Command::Reserve { seat: 10, buyer: 1, hold_ms: 500 }),
-        (1000, Command::Reserve { seat: 0, buyer: 1, hold_ms: 0 }),
-        (1000, Command::Reserve { seat: 0, buyer: 1, hold_ms: 500 }),
-        (1000, Command::Reserve { seat: 0, buyer: 2, hold_ms: 500 }), // taken
-        (1000, Command::Reserve { seat: 1, buyer: 1, hold_ms: 500 }),
-        (1000, Command::Reserve { seat: 2, buyer: 1, hold_ms: 500 }),
-        (1000, Command::Reserve { seat: 3, buyer: 1, hold_ms: 500 }),
-        (1000, Command::Reserve { seat: 4, buyer: 1, hold_ms: 500 }), // TooManySeats (4)
-        (1100, Command::Confirm { seat: 0, buyer: 2 }),               // NotHolder
-        (1100, Command::Confirm { seat: 0, buyer: 1 }),               // Sold
-        (1100, Command::Cancel { seat: 1, buyer: 1 }),                // Delete row
-        (1100, Command::Cancel { seat: 0, buyer: 1 }),                // Already sold -> NotHolder
-        (1200, Command::Reserve { seat: 4, buyer: 1, hold_ms: 500 }), // Now 3 live -> Ok
+        (
+            1000,
+            Command::Reserve {
+                seat: 10,
+                buyer: 1,
+                hold_ms: 500,
+            },
+        ),
+        (
+            1000,
+            Command::Reserve {
+                seat: 0,
+                buyer: 1,
+                hold_ms: 0,
+            },
+        ),
+        (
+            1000,
+            Command::Reserve {
+                seat: 0,
+                buyer: 1,
+                hold_ms: 500,
+            },
+        ),
+        (
+            1000,
+            Command::Reserve {
+                seat: 0,
+                buyer: 2,
+                hold_ms: 500,
+            },
+        ), // taken
+        (
+            1000,
+            Command::Reserve {
+                seat: 1,
+                buyer: 1,
+                hold_ms: 500,
+            },
+        ),
+        (
+            1000,
+            Command::Reserve {
+                seat: 2,
+                buyer: 1,
+                hold_ms: 500,
+            },
+        ),
+        (
+            1000,
+            Command::Reserve {
+                seat: 3,
+                buyer: 1,
+                hold_ms: 500,
+            },
+        ),
+        (
+            1000,
+            Command::Reserve {
+                seat: 4,
+                buyer: 1,
+                hold_ms: 500,
+            },
+        ), // TooManySeats (4)
+        (1100, Command::Confirm { seat: 0, buyer: 2 }), // NotHolder
+        (1100, Command::Confirm { seat: 0, buyer: 1 }), // Sold
+        (1100, Command::Cancel { seat: 1, buyer: 1 }),  // Delete row
+        (1100, Command::Cancel { seat: 0, buyer: 1 }),  // Already sold -> NotHolder
+        (
+            1200,
+            Command::Reserve {
+                seat: 4,
+                buyer: 1,
+                hold_ms: 500,
+            },
+        ), // Now 3 live -> Ok
         // After t=1600, holds at t=1000 (until 1500) expired!
-        (1600, Command::Reserve { seat: 2, buyer: 2, hold_ms: 500 }), // Expired hold taken over
+        (
+            1600,
+            Command::Reserve {
+                seat: 2,
+                buyer: 2,
+                hold_ms: 500,
+            },
+        ), // Expired hold taken over
         // Accounts, Debit, Credit, Fee, Transfer
-        (1600, Command::CreateAccount { account: 1, balance: 1000 }),
-        (1600, Command::CreateAccount { account: 1, balance: 50 }), // Exists
-        (1600, Command::CreateAccount { account: 2, balance: 200 }),
-        (1600, Command::Debit { account: 1, amount: 250 }),
-        (1600, Command::Debit { account: 1, amount: 9000 }), // Insufficient
-        (1600, Command::Credit { account: 2, amount: 50 }),
-        (1600, Command::Fee { account: 1, per_million: 10_000 }), // 1% fee
-        (1600, Command::Fee { account: 1, per_million: 0 }),      // Invalid
-        (1600, Command::Transfer { from: 1, to: 2, amount: 100 }),
-        (1600, Command::Transfer { from: 1, to: 1, amount: 10 }), // Invalid
-        (1600, Command::Transfer { from: 1, to: 99, amount: 10 }), // NoSuchAccount
+        (
+            1600,
+            Command::CreateAccount {
+                account: 1,
+                balance: 1000,
+            },
+        ),
+        (
+            1600,
+            Command::CreateAccount {
+                account: 1,
+                balance: 50,
+            },
+        ), // Exists
+        (
+            1600,
+            Command::CreateAccount {
+                account: 2,
+                balance: 200,
+            },
+        ),
+        (
+            1600,
+            Command::Debit {
+                account: 1,
+                amount: 250,
+            },
+        ),
+        (
+            1600,
+            Command::Debit {
+                account: 1,
+                amount: 9000,
+            },
+        ), // Insufficient
+        (
+            1600,
+            Command::Credit {
+                account: 2,
+                amount: 50,
+            },
+        ),
+        (
+            1600,
+            Command::Fee {
+                account: 1,
+                per_million: 10_000,
+            },
+        ), // 1% fee
+        (
+            1600,
+            Command::Fee {
+                account: 1,
+                per_million: 0,
+            },
+        ), // Invalid
+        (
+            1600,
+            Command::Transfer {
+                from: 1,
+                to: 2,
+                amount: 100,
+            },
+        ),
+        (
+            1600,
+            Command::Transfer {
+                from: 1,
+                to: 1,
+                amount: 10,
+            },
+        ), // Invalid
+        (
+            1600,
+            Command::Transfer {
+                from: 1,
+                to: 99,
+                amount: 10,
+            },
+        ), // NoSuchAccount
     ];
 
     for (i, (now_ms, cmd)) in script.into_iter().enumerate() {
@@ -152,21 +290,45 @@ fn multiple_independent_engines_hotswap_and_rollback() {
     .unwrap();
 
     assert_eq!(
-        db_a.call(1, Command::CreateAccount { account: 1, balance: 150 }),
+        db_a.call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: 150
+            }
+        ),
         Ok(Outcome::Done(Reply::Ok))
     );
     assert_eq!(
-        db_b.call(1, Command::CreateAccount { account: 1, balance: 150 }),
+        db_b.call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: 150
+            }
+        ),
         Ok(Outcome::Done(Reply::Ok))
     );
 
     // Same debit: accepted by v1 on db_a, rejected by v2 on db_b.
     assert_eq!(
-        db_a.call(2, Command::Debit { account: 1, amount: 80 }),
+        db_a.call(
+            2,
+            Command::Debit {
+                account: 1,
+                amount: 80
+            }
+        ),
         Ok(Outcome::Done(Reply::Balance(70)))
     );
     assert_eq!(
-        db_b.call(2, Command::Debit { account: 1, amount: 80 }),
+        db_b.call(
+            2,
+            Command::Debit {
+                account: 1,
+                amount: 80
+            }
+        ),
         Ok(Outcome::Rejected(Reply::Insufficient { balance: 150 }))
     );
 
@@ -178,14 +340,26 @@ fn multiple_independent_engines_hotswap_and_rollback() {
     ))
     .unwrap();
     assert_eq!(
-        db_a.call(3, Command::Debit { account: 1, amount: 10 }),
+        db_a.call(
+            3,
+            Command::Debit {
+                account: 1,
+                amount: 10
+            }
+        ),
         Ok(Outcome::Rejected(Reply::Insufficient { balance: 70 }))
     );
 
     // Roll back db_a to native `App::check` via `set_checker(None)`.
     db_a.set_checker(None).unwrap();
     assert_eq!(
-        db_a.call(4, Command::Debit { account: 1, amount: 10 }),
+        db_a.call(
+            4,
+            Command::Debit {
+                account: 1,
+                amount: 10
+            }
+        ),
         Ok(Outcome::Done(Reply::Balance(60)))
     );
     assert_eq!(db_a.read(|s| s.accounts[&1].balance), 60);
@@ -229,17 +403,35 @@ fn shadow_mode_compares_verdicts_without_affecting_primary() {
 
     // CreateAccount: both native and v2 accept identically.
     assert_eq!(
-        db.call(1, Command::CreateAccount { account: 1, balance: 150 }),
+        db.call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: 150
+            }
+        ),
         Ok(Outcome::Done(Reply::Ok))
     );
     // Debit 40 (150 -> 110 >= 100): both accept identically.
     assert_eq!(
-        db.call(2, Command::Debit { account: 1, amount: 40 }),
+        db.call(
+            2,
+            Command::Debit {
+                account: 1,
+                amount: 40
+            }
+        ),
         Ok(Outcome::Done(Reply::Balance(110)))
     );
     // Debit 30 (110 -> 80 < 100): native accepts, v2 shadow rejects!
     assert_eq!(
-        db.call(3, Command::Debit { account: 1, amount: 30 }),
+        db.call(
+            3,
+            Command::Debit {
+                account: 1,
+                amount: 30
+            }
+        ),
         Ok(Outcome::Done(Reply::Balance(80)))
     );
 
@@ -248,7 +440,10 @@ fn shadow_mode_compares_verdicts_without_affecting_primary() {
     assert_eq!(report.mismatches(), 1);
     let diffs = report.take_mismatches();
     assert_eq!(diffs.len(), 1);
-    assert!(matches!(diffs[0].primary, Verdict::Accept(_, Reply::Balance(80))));
+    assert!(matches!(
+        diffs[0].primary,
+        Verdict::Accept(_, Reply::Balance(80))
+    ));
     assert_eq!(
         diffs[0].shadow,
         Verdict::Reject(Reply::Insufficient { balance: 110 })
@@ -308,14 +503,24 @@ fields = [{ name = "balance", type = "u64" }]
 
     let schema = DynamicSchema::from_toml(APP_SCHEMA).unwrap();
     let dir = tmp_dir("dynamic");
-    let eng = DynamicEngine::open(&dir, schema, rules_v1(), small_opts(), WasmConfig::default())
-        .unwrap();
+    let eng = DynamicEngine::open(
+        &dir,
+        schema,
+        rules_v1(),
+        small_opts(),
+        WasmConfig::default(),
+    )
+    .unwrap();
 
     let id1 = parse_request_id(&json!("01937000-0000-7000-8000-000000000001")).unwrap();
     let id2 = parse_request_id(&json!("01937000-0000-7000-8000-000000000002")).unwrap();
 
     let r1 = eng
-        .call_json("CreateAccount", id1, &json!({ "account": 7, "balance": 150 }))
+        .call_json(
+            "CreateAccount",
+            id1,
+            &json!({ "account": 7, "balance": 150 }),
+        )
         .unwrap();
     assert_eq!(r1, json!({ "outcome": "done", "reply": { "kind": "Ok" } }));
 
@@ -335,7 +540,10 @@ fields = [{ name = "balance", type = "u64" }]
 
     // Read row as JSON
     let row = eng.get_json("accounts", &json!(7)).unwrap().unwrap();
-    assert_eq!(row, json!({ "balance": 120, "credited": 150, "debited": 30 }));
+    assert_eq!(
+        row,
+        json!({ "balance": 120, "credited": 150, "debited": 30 })
+    );
 
     // Hot-swap to v2 (min-balance-100)
     eng.hot_swap(rules_v2()).unwrap();
@@ -372,7 +580,10 @@ name = "t"
 tag = 255
 key = "u64"
 "#;
-    assert_eq!(DynamicSchema::from_toml(tag_255).unwrap().tables[0].tag, 255);
+    assert_eq!(
+        DynamicSchema::from_toml(tag_255).unwrap().tables[0].tag,
+        255
+    );
 
     let dup_tag = r#"
 [app]
@@ -401,7 +612,10 @@ fn wasm_memory_and_write_limits_are_enforced() {
         },
         Reply::Invalid,
     );
-    assert!(err.is_err(), "expected instantiation to fail under 1-byte memory limit");
+    assert!(
+        err.is_err(),
+        "expected instantiation to fail under 1-byte memory limit"
+    );
 
     // Zero allowed writes: `host_emit_put` rejects with -3 so CreateAccount cannot emit writes.
     let mut rt = WasmRuntime::<App>::new(
@@ -625,12 +839,22 @@ tag = 1
 
     let dir = tmp_dir("dynamic-list-find");
     let schema = DynamicSchema::from_toml(schema_toml).unwrap();
-    let eng = DynamicEngine::open(&dir, schema, rules_v1(), Options::default(), WasmConfig::default())
-        .unwrap();
+    let eng = DynamicEngine::open(
+        &dir,
+        schema,
+        rules_v1(),
+        Options::default(),
+        WasmConfig::default(),
+    )
+    .unwrap();
 
     for (id, bal) in [(256u64, 500u64), (10, 250), (512, 500), (20, 100)] {
         let res = eng
-            .call_json("CreateAccount", u128::from(id), &json!({ "account": id, "balance": bal }))
+            .call_json(
+                "CreateAccount",
+                u128::from(id),
+                &json!({ "account": id, "balance": bal }),
+            )
             .unwrap();
         assert_eq!(res["outcome"], "done");
     }
@@ -654,7 +878,9 @@ tag = 1
     assert!(page2["next_cursor"].is_null());
 
     // Secondary index find on `balance = 500` -> returns ONLY matching keys [256, 512] (`C5`)!
-    let found = eng.find_json("accounts", "balance", &json!(500), 10).unwrap();
+    let found = eng
+        .find_json("accounts", "balance", &json!(500), 10)
+        .unwrap();
     let found_rows = found["rows"].as_array().unwrap();
     assert_eq!(found_rows.len(), 2);
     assert_eq!(found_rows[0]["key"], 256);

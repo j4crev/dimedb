@@ -14,7 +14,11 @@ use dimedb_cli::export;
 use dimedb_cli::schema::Schema;
 
 #[derive(Parser)]
-#[command(name = "dimedb", version, about = "Schema, plan/diff/gen, feed and export CLI for dimeDB")]
+#[command(
+    name = "dimedb",
+    version,
+    about = "Schema, plan/diff/gen, feed and export CLI for dimeDB"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -85,13 +89,15 @@ enum Cmd {
     },
 }
 
-fn load_old_schema(old: Option<PathBuf>, db: Option<PathBuf>) -> Result<Schema, Box<dyn std::error::Error>> {
+fn load_old_schema(
+    old: Option<PathBuf>,
+    db: Option<PathBuf>,
+) -> Result<Schema, Box<dyn std::error::Error>> {
     match (old, db) {
         (Some(p), None) => Ok(Schema::from_file(&p, false)?.0),
         (None, Some(dir_path)) => {
             let dir = ReadOnlyDir::open(&dir_path)?;
-            let stored = store::read_schema(&dir)?
-                .ok_or("database has no stored schema file")?;
+            let stored = store::read_schema(&dir)?.ok_or("database has no stored schema file")?;
             let toml = stored
                 .schema_toml
                 .ok_or("database stored layout hashes but no dimedb.toml text")?;

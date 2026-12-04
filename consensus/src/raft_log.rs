@@ -33,10 +33,7 @@ pub enum RaftPayload {
     /// Single-Cluster Mode atomic multi-engine commit carrying BOTH a `dimedb` WAL
     /// batch and a companion engine payload (e.g. a `rodedb` `ReplicationFrame`)
     /// committed at the exact same Raft log index.
-    MultiCommit {
-        batch: ShipBatch,
-        app_blob: Vec<u8>,
-    },
+    MultiCommit { batch: ShipBatch, app_blob: Vec<u8> },
 }
 
 impl RaftPayload {

@@ -260,8 +260,7 @@ impl SimCluster {
 
     fn encode_sim_snapshot(entries: &BTreeMap<u64, RaftPayload>, up_to: u64) -> Vec<u8> {
         use dimedb::wire::put_u64;
-        let subset: Vec<(&u64, &RaftPayload)> =
-            entries.range(..=up_to).collect();
+        let subset: Vec<(&u64, &RaftPayload)> = entries.range(..=up_to).collect();
         let mut out = Vec::new();
         put_u64(&mut out, subset.len() as u64);
         for (&idx, payload) in subset {
@@ -600,7 +599,14 @@ fn sim_read_index_and_leadership_transfer() {
         sim.tick += 1;
         let ids: Vec<NodeId> = sim.nodes.keys().copied().collect();
         for id in ids {
-            let r = sim.nodes.get_mut(&id).unwrap().as_mut().unwrap().tick().unwrap();
+            let r = sim
+                .nodes
+                .get_mut(&id)
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .tick()
+                .unwrap();
             if r.read_ready.contains(&99) {
                 read_confirmed = true;
             }
@@ -912,7 +918,8 @@ fn sim_transfer_leadership_sends_timeout_now_on_install_snapshot_resp() {
         resp_ready
             .messages
             .iter()
-            .any(|(to, m)| *to == 3 && matches!(m, Message::TimeoutNow { term: t, .. } if *t == term)),
+            .any(|(to, m)| *to == 3
+                && matches!(m, Message::TimeoutNow { term: t, .. } if *t == term)),
         "leader must emit TimeoutNow immediately on catching-up InstallSnapshotResp"
     );
 }

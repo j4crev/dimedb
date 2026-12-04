@@ -865,7 +865,9 @@ impl<D: Dir> RaftCore<D> {
                     ));
                     return Ok(ready);
                 }
-                if term > cur_term || self.role != Role::Follower || self.leader_id != Some(leader_id)
+                if term > cur_term
+                    || self.role != Role::Follower
+                    || self.leader_id != Some(leader_id)
                 {
                     self.become_follower(term, Some(leader_id), &mut ready)?;
                 }
@@ -1054,7 +1056,9 @@ impl<D: Dir> RaftCore<D> {
                     ));
                     return Ok(ready);
                 }
-                if term > cur_term || self.role != Role::Follower || self.leader_id != Some(leader_id)
+                if term > cur_term
+                    || self.role != Role::Follower
+                    || self.leader_id != Some(leader_id)
                 {
                     self.become_follower(term, Some(leader_id), &mut ready)?;
                 }

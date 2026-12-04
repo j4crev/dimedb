@@ -150,7 +150,7 @@ impl<P: Program> FeedSubscription<P> {
         }
     }
 
-    pub(crate) fn with_backlog(mut self, backlog: Vec<ChangeEvent<P>>) -> Self {
+    pub fn with_backlog(mut self, backlog: Vec<ChangeEvent<P>>) -> Self {
         self.backlog = VecDeque::from(backlog);
         self
     }
@@ -312,7 +312,10 @@ impl LogShipper {
 }
 
 /// Reads committed [`ShipBatch`]es from `dir` with `last_seq() > from_seq`.
-pub(crate) fn read_raw_batches<D: Dir>(dir: &D, from_seq: u64) -> Result<Vec<ShipBatch>, OpenError> {
+pub(crate) fn read_raw_batches<D: Dir>(
+    dir: &D,
+    from_seq: u64,
+) -> Result<Vec<ShipBatch>, OpenError> {
     let frames = store::read_raw_logs_from(dir, from_seq)?;
     let mut out = Vec::with_capacity(frames.len());
     for frame in frames {

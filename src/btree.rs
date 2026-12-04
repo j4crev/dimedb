@@ -331,7 +331,10 @@ impl<K: Clone, V> Clone for InternalNode<K, V> {
 
 const TAG_INTERNAL: usize = 1;
 
-type NodeMarker<K, V> = (NonNull<NodeBox<LeafNode<K, V>>>, NonNull<NodeBox<InternalNode<K, V>>>);
+type NodeMarker<K, V> = (
+    NonNull<NodeBox<LeafNode<K, V>>>,
+    NonNull<NodeBox<InternalNode<K, V>>>,
+);
 
 /// 1-bit tagged raw pointer to either a `NodeBox<LeafNode<K, V>>` (bit 0 = 0)
 /// or a `NodeBox<InternalNode<K, V>>` (bit 0 = 1). Occupies one word (8 bytes)
@@ -1261,11 +1264,7 @@ impl<K, V> NodePtr<K, V> {
     }
 
     #[cfg(test)]
-    fn get_mut<'a>(
-        ctx: &mut WriteCtx<'_, K, V>,
-        slot: &'a mut Self,
-        key: &K,
-    ) -> Option<&'a mut V>
+    fn get_mut<'a>(ctx: &mut WriteCtx<'_, K, V>, slot: &'a mut Self, key: &K) -> Option<&'a mut V>
     where
         K: Ord + Clone,
         V: Clone,
@@ -1397,11 +1396,7 @@ impl<K, V> NodePtr<K, V> {
                                 }),
                             );
                         }
-                        let mid = split_point(
-                            new_children.len(),
-                            idx + 1,
-                            INTERNAL_MIN_CHILDREN,
-                        );
+                        let mid = split_point(new_children.len(), idx + 1, INTERNAL_MIN_CHILDREN);
                         let right_children = new_children.split_off(mid);
                         let mut right_keys = new_keys.split_off(mid - 1);
                         let promoted = right_keys.remove(0);
@@ -1575,11 +1570,7 @@ fn insert_internal_unique<K: Ord + Clone, V: Clone, const RETURN_OLD: bool>(
             if internal.keys.len() <= INTERNAL_MAX_KEYS {
                 return InsertOutcome::Inserted;
             }
-            let mid = split_point(
-                internal.children.len(),
-                idx + 1,
-                INTERNAL_MIN_CHILDREN,
-            );
+            let mid = split_point(internal.children.len(), idx + 1, INTERNAL_MIN_CHILDREN);
             let right_children = internal.children.split_off(mid);
             let mut right_keys = internal.keys.split_off(mid - 1);
             let promoted = right_keys.remove(0);
@@ -1882,11 +1873,7 @@ impl<K, V> BulkBuilder<K, V> {
                     );
                 }
                 (None, Some((first, node))) => {
-                    self.push_to_level(
-                        depth + 1,
-                        first,
-                        NodePtr::internal(Self::BULK_BIRTH, node),
-                    );
+                    self.push_to_level(depth + 1, first, NodePtr::internal(Self::BULK_BIRTH, node));
                 }
                 (Some((prev_first, mut prev_node)), Some((mut cur_first, mut cur_node))) => {
                     if cur_node.children.len() < INTERNAL_MIN_CHILDREN {
@@ -2118,14 +2105,18 @@ impl<K, V> CowBTreeMap<K, V> {
                 }
                 // Pull recycled node boxes returned by the flusher once per batch.
                 if !inner.free_leaves.is_empty() && self.local_free_leaves.len() < POOL_CAP {
-                    let take = (POOL_CAP - self.local_free_leaves.len()).min(inner.free_leaves.len());
+                    let take =
+                        (POOL_CAP - self.local_free_leaves.len()).min(inner.free_leaves.len());
                     let start = inner.free_leaves.len() - take;
-                    self.local_free_leaves.extend(inner.free_leaves.drain(start..));
+                    self.local_free_leaves
+                        .extend(inner.free_leaves.drain(start..));
                 }
                 if !inner.free_internals.is_empty() && self.local_free_internals.len() < POOL_CAP {
-                    let take = (POOL_CAP - self.local_free_internals.len()).min(inner.free_internals.len());
+                    let take = (POOL_CAP - self.local_free_internals.len())
+                        .min(inner.free_internals.len());
                     let start = inner.free_internals.len() - take;
-                    self.local_free_internals.extend(inner.free_internals.drain(start..));
+                    self.local_free_internals
+                        .extend(inner.free_internals.drain(start..));
                 }
                 let next = cur_clone.max(inner.last_write_epoch) + 1;
                 inner.last_write_epoch = next;
@@ -3023,10 +3014,7 @@ mod tests {
                 < mem::size_of::<InternalNode<(u64, u64), ()>>()
         );
         // Tagged `NodePtr` is a single pointer word.
-        assert_eq!(
-            mem::size_of::<NodePtr<u64, u64>>(),
-            mem::size_of::<usize>()
-        );
+        assert_eq!(mem::size_of::<NodePtr<u64, u64>>(), mem::size_of::<usize>());
     }
 
     #[test]

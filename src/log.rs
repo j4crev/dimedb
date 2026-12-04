@@ -375,7 +375,9 @@ impl<'a, D: Disk> LogReader<'a, D> {
         }
         // Any unaligned trailing bytes must be zero-padded to the next block on repair.
         if at < self.len {
-            self.dirty_until = self.dirty_until.max(self.len.next_multiple_of(BLOCK as u64));
+            self.dirty_until = self
+                .dirty_until
+                .max(self.len.next_multiple_of(BLOCK as u64));
         }
         Ok(None)
     }
@@ -659,7 +661,8 @@ impl<D: Disk> Log<D> {
             return Err(OpenError::Corrupt("a log shrank".into()));
         }
         let max_batch = head.max_batch.min(MAX_BATCH as u64) as usize;
-        let mut reader = LogReader::new(&mut disk, len, head.id, max_batch, faults.ignore_crc, false);
+        let mut reader =
+            LogReader::new(&mut disk, len, head.id, max_batch, faults.ignore_crc, false);
         let mut next_seq = head.first_seq;
         let mut next_batch = 1u64;
         let mut end = BLOCK as u64;
@@ -738,7 +741,8 @@ impl<D: Disk> Log<D> {
             return Err(OpenError::Corrupt("a log shrank".into()));
         }
         let max_batch = head.max_batch.min(MAX_BATCH as u64) as usize;
-        let mut reader = LogReader::new(&mut disk, len, head.id, max_batch, faults.ignore_crc, false);
+        let mut reader =
+            LogReader::new(&mut disk, len, head.id, max_batch, faults.ignore_crc, false);
         let mut next_seq = first_seq;
         let mut next_batch = 1u64;
         let mut time_ms = 0u64;
@@ -850,7 +854,8 @@ impl<D: Disk> Log<D> {
             return Err(OpenError::Corrupt("a log shrank".into()));
         }
         let max_batch = head.max_batch.min(MAX_BATCH as u64) as usize;
-        let mut reader = LogReader::new(&mut disk, len, head.id, max_batch, faults.ignore_crc, false);
+        let mut reader =
+            LogReader::new(&mut disk, len, head.id, max_batch, faults.ignore_crc, false);
         let mut next_seq = head.first_seq;
         let mut next_batch = 1u64;
         let mut end = BLOCK as u64;
@@ -955,8 +960,7 @@ impl<D: Disk> Log<D> {
         if head.version > prog_ver {
             return Err(OpenError::Version(format!(
                 "log {generation} was written by version {} of the program, later than this one, {}",
-                head.version,
-                prog_ver
+                head.version, prog_ver
             )));
         }
         let len = disk.len()?;

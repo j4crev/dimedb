@@ -324,7 +324,11 @@ fn over_rows<S: Tables>(state: &S, writes: &[S::Write], max: u64) -> bool {
 /// Dynamic rule evaluator that can replace [`Program::check`] at runtime
 /// (for example, a WebAssembly rule module or a shadow-mode wrapper).
 pub type Checker<P> = Box<
-    dyn FnMut(&<P as Program>::State, &<P as Program>::Command, u64) -> Verdict<Write<P>, <P as Program>::Reply>
+    dyn FnMut(
+            &<P as Program>::State,
+            &<P as Program>::Command,
+            u64,
+        ) -> Verdict<Write<P>, <P as Program>::Reply>
         + Send,
 >;
 
@@ -638,9 +642,7 @@ impl<P: Program, T> Writer<P, T> {
 
     /// Where a request ID was recorded, and what it was answered.
     pub fn recorded(&self, request_id: u128) -> Option<(u64, P::Reply)> {
-        self.ids
-            .get(request_id)
-            .map(|r| (r.seq, r.reply.clone()))
+        self.ids.get(request_id).map(|r| (r.seq, r.reply.clone()))
     }
 
     /// True if replies are waiting in the current batch.
@@ -712,7 +714,9 @@ impl<P: Program, T> Writer<P, T> {
         if let Some(window) = self.limits.retry_window_ms {
             self.now_ms = self.now_ms.max(now_ms);
             let forget_to = if self.full {
-                self.stored_ms.saturating_sub(window).max(self.durable_horizon)
+                self.stored_ms
+                    .saturating_sub(window)
+                    .max(self.durable_horizon)
             } else {
                 self.now_ms.saturating_sub(window)
             };
@@ -956,7 +960,9 @@ impl<P: Program, T> Writer<P, T> {
                 }
             }
             let forget_to = if self.full {
-                self.stored_ms.saturating_sub(window).max(self.durable_horizon)
+                self.stored_ms
+                    .saturating_sub(window)
+                    .max(self.durable_horizon)
             } else {
                 oldest
             };
@@ -1177,7 +1183,9 @@ pub(crate) fn commit_in_place<P: Program, T, D: Dir>(
             release(token, outcome);
         }
         if batch.io_failed {
-            return Err(io::Error::other("disk read failed during request-ID lookup"));
+            return Err(io::Error::other(
+                "disk read failed during request-ID lookup",
+            ));
         }
         return Ok(None);
     }
@@ -1192,7 +1200,12 @@ pub(crate) fn commit_in_place<P: Program, T, D: Dir>(
             release(token, outcome);
         }
     }
-    let stored = store.append_in_place(batch.first_seq, batch.count, &mut batch.frame, batch.time_ms);
+    let stored = store.append_in_place(
+        batch.first_seq,
+        batch.count,
+        &mut batch.frame,
+        batch.time_ms,
+    );
     if let Err(e) = stored {
         for (token, _) in batch.waiters.drain(..) {
             release(token, Outcome::Unknown);
@@ -1206,7 +1219,9 @@ pub(crate) fn commit_in_place<P: Program, T, D: Dir>(
         release(token, outcome);
     }
     if batch.io_failed {
-        return Err(io::Error::other("disk read failed during request-ID lookup"));
+        return Err(io::Error::other(
+            "disk read failed during request-ID lookup",
+        ));
     }
     Ok(changed.then_some((batch.first_seq, batch.count, batch.time_ms, payload_len)))
 }

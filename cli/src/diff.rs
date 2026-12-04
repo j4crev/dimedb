@@ -96,7 +96,13 @@ impl SchemaDiff {
         let _ = writeln!(out, "| Severity | Target | Change |");
         let _ = writeln!(out, "|---|---|---|");
         for c in &self.changes {
-            let _ = writeln!(out, "| {} | `{}` | {} |", c.severity.label(), c.target, c.description);
+            let _ = writeln!(
+                out,
+                "| {} | `{}` | {} |",
+                c.severity.label(),
+                c.target,
+                c.description
+            );
         }
         out
     }

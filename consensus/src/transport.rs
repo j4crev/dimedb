@@ -95,7 +95,12 @@ impl EncryptedSession {
         Ok((head, ct))
     }
 
-    fn decrypt_frame(&mut self, head: &[u8; 16], seq: u64, ciphertext: &[u8]) -> io::Result<Vec<u8>> {
+    fn decrypt_frame(
+        &mut self,
+        head: &[u8; 16],
+        seq: u64,
+        ciphertext: &[u8],
+    ) -> io::Result<Vec<u8>> {
         if seq != self.next_seq {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -230,9 +235,7 @@ impl TcpTransport {
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(&cfg.listen_addr)?;
         let local_addr = listener.local_addr()?;
-        if !local_addr.ip().is_loopback()
-            && cfg.auth_token.as_deref().is_none_or(str::is_empty)
-        {
+        if !local_addr.ip().is_loopback() && cfg.auth_token.as_deref().is_none_or(str::is_empty) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "consensus transport on a non-loopback address requires a non-empty auth_token",
@@ -320,8 +323,7 @@ impl TcpTransport {
                         if thread::Builder::new()
                             .name("dimedb-raft-in".into())
                             .spawn(move || {
-                                let mut hs_guard =
-                                    counted_hs.then(|| SlotGuard(active_handshakes));
+                                let mut hs_guard = counted_hs.then(|| SlotGuard(active_handshakes));
                                 let _conn_guard = SlotGuard(active_conns);
                                 let _ = serve_inbound(
                                     &mut stream,
@@ -507,6 +509,41 @@ fn read_exact_interruptible(
     Ok(true)
 }
 
+fn read_vec_chunked(
+    stream: &mut TcpStream,
+    total_len: usize,
+    stop: &AtomicBool,
+    deadline: Option<Duration>,
+) -> io::Result<Option<Vec<u8>>> {
+    const CHUNK: usize = 64 * 1024;
+    let mut out = Vec::with_capacity(total_len.min(CHUNK));
+    let start = Instant::now();
+    let mut remaining = total_len;
+    let mut scratch = [0u8; CHUNK];
+    while remaining > 0 {
+        let rem_timeout = match deadline {
+            Some(d) => {
+                let elapsed = start.elapsed();
+                if elapsed >= d {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "consensus frame read timed out",
+                    ));
+                }
+                Some(d - elapsed)
+            }
+            None => None,
+        };
+        let step = remaining.min(CHUNK);
+        if !read_exact_interruptible(stream, &mut scratch[..step], stop, false, rem_timeout)? {
+            return Ok(None);
+        }
+        out.extend_from_slice(&scratch[..step]);
+        remaining -= step;
+    }
+    Ok(Some(out))
+}
+
 fn serve_inbound(
     stream: &mut TcpStream,
     expected_token: Option<&[u8]>,
@@ -517,7 +554,9 @@ fn serve_inbound(
     on_message: &(dyn Fn(Message) + Send + Sync),
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
-    let poll_quantum = io_timeout.min(Duration::from_millis(200)).max(Duration::from_millis(10));
+    let poll_quantum = io_timeout
+        .min(Duration::from_millis(200))
+        .max(Duration::from_millis(10));
     stream.set_read_timeout(Some(poll_quantum))?;
     stream.set_write_timeout(Some(io_timeout))?;
 
@@ -553,6 +592,12 @@ fn serve_inbound(
             let pk_r = PublicKey::from(&sk_r).to_bytes();
             let n_r = random_32()?;
             let ss = sk_r.diffie_hellman(&PublicKey::from(pk_i)).to_bytes();
+            if ct_eq(&ss, &[0u8; 32]) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "rejected low-order X25519 public key in consensus handshake",
+                ));
+            }
             let tag_r = compute_responder_tag(expected, &ss, &pk_i, &n_i, &pk_r, &n_r);
             let mut reply = [0u8; 100];
             reply[0..4].copy_from_slice(&ENC_HS_MAGIC);
@@ -564,7 +609,9 @@ fn serve_inbound(
 
             let session_key = derive_session_key(expected, &ss, &pk_i, &n_i, &pk_r, &n_r);
             enc_session = Some(EncryptedSession::new(session_key));
-            *handshake_guard = None;
+            // Keep `handshake_guard` held until the first AEAD frame decrypts under
+            // `session_key` (which binds the responder's fresh `n_r` + `pk_r`), so
+            // replaying a captured 100-byte initiator `hello` cannot exhaust `max_conns`!
         } else {
             let mut hdr = [0u8; 6];
             if !read_exact_interruptible(stream, &mut hdr, stop, false, Some(hs_timeout))? {
@@ -610,13 +657,22 @@ fn serve_inbound(
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
+        let frame_timeout = if first_frame {
+            io_timeout.min(MAX_HANDSHAKE_TIMEOUT)
+        } else {
+            io_timeout
+        };
         let body = if let Some(enc) = enc_session.as_mut() {
             let mut head = [0u8; 16];
-            if !read_exact_interruptible(stream, &mut head, stop, !first_frame, Some(io_timeout))? {
+            if !read_exact_interruptible(
+                stream,
+                &mut head,
+                stop,
+                !first_frame,
+                Some(frame_timeout),
+            )? {
                 return Ok(());
             }
-            first_frame = false;
-            *handshake_guard = None;
             let magic = u32::from_le_bytes(head[0..4].try_into().unwrap());
             let ct_len = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
             let seq = u64::from_le_bytes(head[8..16].try_into().unwrap());
@@ -626,20 +682,26 @@ fn serve_inbound(
                     "invalid encrypted consensus frame header",
                 ));
             }
-            let mut ct = vec![0u8; ct_len];
-            if !read_exact_interruptible(stream, &mut ct, stop, false, Some(io_timeout))? {
+            let Some(ct) = read_vec_chunked(stream, ct_len, stop, Some(frame_timeout))? else {
                 return Ok(());
-            }
-            enc.decrypt_frame(&head, seq, &ct)?
-        } else {
-            let mut head = [0u8; 12];
-            // Require the first frame to arrive within `io_timeout` too so idle 0-byte
-            // sockets on loopback cannot hold connection slots indefinitely.
-            if !read_exact_interruptible(stream, &mut head, stop, !first_frame, Some(io_timeout))? {
-                return Ok(());
-            }
+            };
+            let pt = enc.decrypt_frame(&head, seq, &ct)?;
             first_frame = false;
             *handshake_guard = None;
+            pt
+        } else {
+            let mut head = [0u8; 12];
+            // Require the first frame to arrive within `frame_timeout` too so idle 0-byte
+            // sockets on loopback cannot hold connection slots indefinitely.
+            if !read_exact_interruptible(
+                stream,
+                &mut head,
+                stop,
+                !first_frame,
+                Some(frame_timeout),
+            )? {
+                return Ok(());
+            }
             let mut hr = Reader::new(&head);
             let magic = hr.u32().unwrap();
             let len = hr.u32().unwrap() as usize;
@@ -650,16 +712,17 @@ fn serve_inbound(
                     "invalid consensus frame header",
                 ));
             }
-            let mut body = vec![0u8; len];
-            if !read_exact_interruptible(stream, &mut body, stop, false, Some(io_timeout))? {
+            let Some(body) = read_vec_chunked(stream, len, stop, Some(frame_timeout))? else {
                 return Ok(());
-            }
+            };
             if crc32c::crc32c(&body) != crc {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "consensus frame checksum mismatch",
                 ));
             }
+            first_frame = false;
+            *handshake_guard = None;
             body
         };
 
@@ -685,14 +748,12 @@ fn connect_peer(
     connect_timeout: Duration,
     io_timeout: Duration,
 ) -> io::Result<PeerConn> {
-    let sock_addr: SocketAddr = addr
-        .parse()
-        .or_else(|_| {
-            use std::net::ToSocketAddrs;
-            addr.to_socket_addrs()?
-                .next()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no socket addr"))
-        })?;
+    let sock_addr: SocketAddr = addr.parse().or_else(|_| {
+        use std::net::ToSocketAddrs;
+        addr.to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no socket addr"))
+    })?;
     let mut stream = TcpStream::connect_timeout(&sock_addr, connect_timeout)?;
     if stream.local_addr().ok() == Some(sock_addr) {
         return Err(io::Error::new(
@@ -730,6 +791,12 @@ fn connect_peer(
             let n_r: [u8; 32] = reply[36..68].try_into().unwrap();
             let tag_r: [u8; 32] = reply[68..100].try_into().unwrap();
             let ss = sk_i.diffie_hellman(&PublicKey::from(pk_r)).to_bytes();
+            if ct_eq(&ss, &[0u8; 32]) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "rejected low-order X25519 public key in consensus handshake",
+                ));
+            }
             let expected_tag_r = compute_responder_tag(tok, &ss, &pk_i, &n_i, &pk_r, &n_r);
             if !ct_eq(&tag_r, &expected_tag_r) {
                 return Err(io::Error::new(
@@ -770,8 +837,14 @@ fn outbound_loop(
         };
         let was_cached = conn.is_some();
         if conn.is_none() {
-            conn = connect_peer(addr, auth_token, encrypt_transport, connect_timeout, io_timeout)
-                .ok();
+            conn = connect_peer(
+                addr,
+                auth_token,
+                encrypt_transport,
+                connect_timeout,
+                io_timeout,
+            )
+            .ok();
         }
         if let Some(peer) = conn.as_mut()
             && write_frame(&mut peer.stream, peer.session.as_mut(), &msg).is_err()

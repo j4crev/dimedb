@@ -115,10 +115,7 @@ impl WsConn {
                     Ok(_) => continue,
                 };
                 if let Some((req_id, reply)) = decode_server_message(&data) {
-                    let waiter = pending_reader
-                        .lock()
-                        .expect("pending lock")
-                        .remove(&req_id);
+                    let waiter = pending_reader.lock().expect("pending lock").remove(&req_id);
                     if let Some(w) = waiter {
                         let _ = w.send(reply);
                     }

@@ -2336,7 +2336,13 @@ fn slow_read_does_not_block_writes_or_replies() {
     // All 50 writes must commit and reply without waiting on the slow reader.
     for i in 2..=51u128 {
         assert_eq!(
-            db.call(i, Command::Credit { account: 1, amount: 1 }),
+            db.call(
+                i,
+                Command::Credit {
+                    account: 1,
+                    amount: 1
+                }
+            ),
             Ok(Outcome::Done(Reply::Balance(100 + (i as u64 - 1))))
         );
     }
@@ -2518,7 +2524,10 @@ fn tiered_ids_demote_to_bloom_and_recover_cold_retries_from_disk() {
     let immediate = rw
         .submit_with_flushed(0, cold_id, &same_cmd, now, reopened.publisher.seq())
         .unwrap();
-    assert_eq!(immediate, Some((0, Outcome::Done(Reply::Balance(cold_bal)))));
+    assert_eq!(
+        immediate,
+        Some((0, Outcome::Done(Reply::Balance(cold_bal))))
+    );
     let immediate = rw
         .submit_with_flushed(1, cold_id, &diff_cmd, now, reopened.publisher.seq())
         .unwrap();
@@ -2670,10 +2679,7 @@ fn cold_id_retry_on_submit_resolves_off_writer_lock() {
 
     let t0 = now();
     let cold_id = id_at(t0, 1);
-    assert_eq!(
-        db.call(cold_id, CREATE),
-        Ok(Outcome::Done(Reply::Ok))
-    );
+    assert_eq!(db.call(cold_id, CREATE), Ok(Outcome::Done(Reply::Ok)));
     // Write enough entries to rotate at least one log so `ids-0` is produced.
     for i in 2..300u64 {
         assert!(matches!(

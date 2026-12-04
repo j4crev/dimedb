@@ -15,10 +15,8 @@ use dimedb::{Engine, Options, Outcome, Program, Verdict};
 use dimedb_replication::{ReplicationConfig, ReplicationServer, Standby};
 
 fn tmp_dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "repl-{name}-{}",
-        std::process::id()
-    ));
+    let d =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("repl-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
     d
 }
@@ -62,11 +60,23 @@ fn standby_replicates_over_channel_without_running_rules_and_promotes() {
 
     let checks_before = CHECK_CALLS.load(Ordering::Relaxed);
     assert_eq!(
-        primary.call(101, Command::CreateAccount { account: 1, balance: 500 }),
+        primary.call(
+            101,
+            Command::CreateAccount {
+                account: 1,
+                balance: 500
+            }
+        ),
         Ok(Outcome::Done(Reply::Ok))
     );
     assert_eq!(
-        primary.call(102, Command::Debit { account: 1, amount: 120 }),
+        primary.call(
+            102,
+            Command::Debit {
+                account: 1,
+                amount: 120
+            }
+        ),
         Ok(Outcome::Done(Reply::Balance(380)))
     );
     let checks_after_primary = CHECK_CALLS.load(Ordering::Relaxed);
@@ -85,14 +95,26 @@ fn standby_replicates_over_channel_without_running_rules_and_promotes() {
     // Retrying pre-failover request_id 102 on the promoted primary returns the
     // exact cached reply and does NOT debit twice!
     assert_eq!(
-        promoted.call(102, Command::Debit { account: 1, amount: 120 }),
+        promoted.call(
+            102,
+            Command::Debit {
+                account: 1,
+                amount: 120
+            }
+        ),
         Ok(Outcome::Done(Reply::Balance(380)))
     );
     assert_eq!(promoted.read(|s| s.accounts[&1].balance), 380);
 
     // New writes work on the promoted primary.
     assert_eq!(
-        promoted.call(103, Command::Debit { account: 1, amount: 80 }),
+        promoted.call(
+            103,
+            Command::Debit {
+                account: 1,
+                amount: 80
+            }
+        ),
         Ok(Outcome::Done(Reply::Balance(300)))
     );
     assert_eq!(promoted.read(|s| s.accounts[&1].balance), 300);
@@ -105,12 +127,24 @@ fn standby_bootstraps_from_backup_and_replicates_over_tcp_for_cutover() {
 
     let primary = Engine::<App>::open(&primary_dir, small_opts()).unwrap();
     assert_eq!(
-        primary.call(1, Command::CreateAccount { account: 1, balance: 10_000 }),
+        primary.call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: 10_000
+            }
+        ),
         Ok(Outcome::Done(Reply::Ok))
     );
     for i in 2..=25u128 {
         assert!(matches!(
-            primary.call(i, Command::Debit { account: 1, amount: 10 }),
+            primary.call(
+                i,
+                Command::Debit {
+                    account: 1,
+                    amount: 10
+                }
+            ),
             Ok(Outcome::Done(Reply::Balance(_)))
         ));
     }
@@ -125,7 +159,13 @@ fn standby_bootstraps_from_backup_and_replicates_over_tcp_for_cutover() {
     // Write more batches on primary while standby follows over TCP.
     for i in 26..=60u128 {
         assert!(matches!(
-            primary.call(i, Command::Debit { account: 1, amount: 10 }),
+            primary.call(
+                i,
+                Command::Debit {
+                    account: 1,
+                    amount: 10
+                }
+            ),
             Ok(Outcome::Done(Reply::Balance(_)))
         ));
     }
@@ -149,7 +189,13 @@ fn standby_bootstraps_from_backup_and_replicates_over_tcp_for_cutover() {
     assert_eq!(new_primary.read(|s| s.accounts[&1].balance), expected_bal);
     // Pre-cutover request ID is preserved.
     assert_eq!(
-        new_primary.call(60, Command::Debit { account: 1, amount: 10 }),
+        new_primary.call(
+            60,
+            Command::Debit {
+                account: 1,
+                amount: 10
+            }
+        ),
         Ok(Outcome::Done(Reply::Balance(expected_bal)))
     );
     // Schema file was preserved across backup + replication + promotion.
@@ -165,7 +211,13 @@ fn tcp_replication_requires_token_off_loopback_and_enforces_auth() {
 
     let primary = Engine::<App>::open(&primary_dir, small_opts()).unwrap();
     primary
-        .call(1, Command::CreateAccount { account: 1, balance: 500 })
+        .call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: 500,
+            },
+        )
         .unwrap();
 
     // Non-loopback without auth_token is rejected.
@@ -219,12 +271,24 @@ fn standby_housekeeper_slices_and_prunes_old_logs_h3() {
     standby.follow_channel(rx);
 
     primary
-        .call(1, Command::CreateAccount { account: 1, balance: 1_000_000 })
+        .call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: 1_000_000,
+            },
+        )
         .unwrap();
     // Write enough batches to rotate 16 KiB logs many times (>10 logs).
     for i in 2..=250u128 {
         primary
-            .call(i, Command::Debit { account: 1, amount: 1 })
+            .call(
+                i,
+                Command::Debit {
+                    account: 1,
+                    amount: 1,
+                },
+            )
             .unwrap();
     }
     assert!(standby.wait_for_seq(250, Duration::from_secs(5)));
@@ -253,7 +317,13 @@ fn standby_housekeeper_slices_and_prunes_old_logs_h3() {
     assert_eq!(promoted.read(|s| s.accounts[&1].balance), 1_000_000 - 249);
     // Retrying a pre-promotion request ID still returns the cached reply via `ids-*` files.
     assert_eq!(
-        promoted.call(250, Command::Debit { account: 1, amount: 1 }),
+        promoted.call(
+            250,
+            Command::Debit {
+                account: 1,
+                amount: 1
+            }
+        ),
         Ok(Outcome::Done(Reply::Balance(1_000_000 - 249)))
     );
 }
@@ -276,11 +346,23 @@ fn standby_reconnects_automatically_across_server_restarts_and_reports_health_h3
     assert!(standby.is_following());
 
     primary
-        .call(1, Command::CreateAccount { account: 1, balance: 1_000 })
+        .call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: 1_000,
+            },
+        )
         .unwrap();
     for i in 2..=10u128 {
         primary
-            .call(i, Command::Debit { account: 1, amount: 5 })
+            .call(
+                i,
+                Command::Debit {
+                    account: 1,
+                    amount: 5,
+                },
+            )
             .unwrap();
     }
     assert!(standby.wait_for_seq(10, Duration::from_secs(3)));
@@ -297,7 +379,13 @@ fn standby_reconnects_automatically_across_server_restarts_and_reports_health_h3
 
     for i in 11..=25u128 {
         primary
-            .call(i, Command::Debit { account: 1, amount: 5 })
+            .call(
+                i,
+                Command::Debit {
+                    account: 1,
+                    amount: 5,
+                },
+            )
             .unwrap();
     }
 
@@ -321,7 +409,13 @@ fn standby_reconnects_automatically_across_server_restarts_and_reports_health_h3
         standby.last_error()
     );
     primary
-        .call(26, Command::Debit { account: 1, amount: 5 })
+        .call(
+            26,
+            Command::Debit {
+                account: 1,
+                amount: 5,
+            },
+        )
         .unwrap();
     assert!(standby.wait_for_seq(26, Duration::from_secs(3)));
     assert_eq!(standby.last_error(), None);
@@ -343,17 +437,32 @@ fn backfill_pruned_gap_propagates_error_instead_of_streaming_gapped_live_batches
 
     let primary = Engine::<App>::open(&primary_dir, opts).unwrap();
     primary
-        .call(1, Command::CreateAccount { account: 1, balance: 1_000_000 })
+        .call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: 1_000_000,
+            },
+        )
         .unwrap();
     for i in 2..=250u128 {
         primary
-            .call(i, Command::Debit { account: 1, amount: 1 })
+            .call(
+                i,
+                Command::Debit {
+                    account: 1,
+                    amount: 1,
+                },
+            )
             .unwrap();
     }
     // Wait until primary has pruned log-0 so `seq = 1` is no longer in any `log-*` file.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while primary_dir.join("log-0000000000000000").exists() {
-        assert!(std::time::Instant::now() < deadline, "primary never pruned log-0");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "primary never pruned log-0"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 
@@ -370,7 +479,13 @@ fn backfill_pruned_gap_propagates_error_instead_of_streaming_gapped_live_batches
     let mut lagging = Standby::<App>::open(&standby_dir, opts).unwrap();
     lagging.follow_tcp(server.local_addr()).unwrap();
     primary
-        .call(251, Command::Debit { account: 1, amount: 1 })
+        .call(
+            251,
+            Command::Debit {
+                account: 1,
+                amount: 1,
+            },
+        )
         .unwrap();
     assert!(!lagging.wait_for_seq(1, Duration::from_millis(300)));
     assert_eq!(lagging.applied_seq(), 0);
