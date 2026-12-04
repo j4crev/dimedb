@@ -34,7 +34,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dimedb::app::{Command, SEATS_PER_BUYER};
 use dimedb::wire::{Encode, hash128};
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    WriteTransaction,
+};
 
 const START: u64 = 1_000_000_000_000;
 const HOT: u64 = 1;
@@ -89,7 +92,10 @@ fn numbers(name: &str, default: &str) -> Vec<u64> {
     let list: Vec<u64> = text
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|w| !w.is_empty())
-        .map(|w| w.parse().unwrap_or_else(|_| panic!("{name}: bad number {w}")))
+        .map(|w| {
+            w.parse()
+                .unwrap_or_else(|_| panic!("{name}: bad number {w}"))
+        })
         .collect();
     assert!(!list.is_empty(), "{name} must not be empty");
     list
@@ -575,7 +581,10 @@ fn spread(dir: &Path, accounts: u64, seconds: u64) -> Result<(), Error> {
     assert!(seconds > 0, "seconds must be positive");
     let levels = numbers("OUTSTANDING", "1 16 256 1000 10000");
     let contentions = numbers("CONTENTION", "0");
-    assert!(levels.iter().all(|&n| n > 0), "OUTSTANDING must be positive");
+    assert!(
+        levels.iter().all(|&n| n > 0),
+        "OUTSTANDING must be positive"
+    );
     assert!(
         contentions.iter().all(|&c| c <= 100),
         "CONTENTION is a percentage, 0 to 100"

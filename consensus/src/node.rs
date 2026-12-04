@@ -86,6 +86,11 @@ pub type AppSnapshotExporter = Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + 
 /// atomically install the companion state-machine snapshot before advancing Raft state.
 pub type AppSnapshotInstaller = Arc<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync>;
 
+/// Callback invoked on a follower immediately after a Raft `InstallSnapshot`
+/// finishes replacing local `dimedb` state at `new_seq` (e.g. so hosts can
+/// invalidate derived caches).
+pub type SnapshotInstalledHandler = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// Configuration for [`ConsensusNode::open`].
 #[derive(Clone)]
 pub struct ClusterConfig<P: Program> {
@@ -118,6 +123,8 @@ pub struct ClusterConfig<P: Program> {
     pub on_export_app_snapshot: Option<AppSnapshotExporter>,
     /// Optional callback installing companion application state (e.g. `rodedb`) on `InstallSnapshot`.
     pub on_install_app_snapshot: Option<AppSnapshotInstaller>,
+    /// Optional callback invoked after `InstallSnapshot` replaces local `dimedb` state.
+    pub on_snapshot_installed: Option<SnapshotInstalledHandler>,
     /// Optional initial checker (e.g. initial Wasm rules) to install on startup
     /// if no persisted `raft/rules.wasm` exists yet.
     pub initial_rules_wasm: Option<Vec<u8>>,
@@ -147,6 +154,7 @@ impl<P: Program> ClusterConfig<P> {
             on_app_blob: None,
             on_export_app_snapshot: None,
             on_install_app_snapshot: None,
+            on_snapshot_installed: None,
             initial_rules_wasm: None,
             scope: None,
         }
@@ -315,7 +323,10 @@ impl<P: Program> EventQueue<P> {
     fn push_client_blocking(&self, req: ClientReq<P>) -> Result<(), ClientReq<P>> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         while !g.closed && g.client.len() >= MAX_CLIENT_QUEUE {
-            g = self.space_cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+            g = self
+                .space_cv
+                .wait(g)
+                .unwrap_or_else(PoisonError::into_inner);
         }
         if g.closed {
             return Err(req);
@@ -508,6 +519,11 @@ impl<P: Program> SharedState<P> {
 
 fn create_dir_private(path: &Path) -> io::Result<()> {
     if path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        }
         return Ok(());
     }
     let mut b = DirBuilder::new();
@@ -537,7 +553,11 @@ fn write_rules_wasm_durable(raft_dir_path: &Path, wasm_bytes: &[u8]) -> io::Resu
     File::open(raft_dir_path)?.sync_all()
 }
 
-fn compute_disk_full<D: Dir>(dir: &D, options: &Options, last_slice_bytes: u64) -> io::Result<bool> {
+fn compute_disk_full<D: Dir>(
+    dir: &D,
+    options: &Options,
+    last_slice_bytes: u64,
+) -> io::Result<bool> {
     let Some(limit) = options.disk_limit else {
         return Ok(false);
     };
@@ -664,6 +684,7 @@ impl<P: Program> ConsensusNode<P> {
             let on_app_blob = cfg.on_app_blob.clone();
             let on_export_app_snapshot = cfg.on_export_app_snapshot.clone();
             let on_install_app_snapshot = cfg.on_install_app_snapshot.clone();
+            let on_snapshot_installed = cfg.on_snapshot_installed.clone();
             let raft_dir_path = raft_dir_path.clone();
             thread::Builder::new()
                 .name(format!("dimedb-raft-{}", cfg.node_id))
@@ -679,6 +700,7 @@ impl<P: Program> ConsensusNode<P> {
                         on_app_blob,
                         on_export_app_snapshot,
                         on_install_app_snapshot,
+                        on_snapshot_installed,
                         raft_dir_path,
                         options,
                         tick_interval,
@@ -808,6 +830,19 @@ impl<P: Program> ConsensusNode<P> {
         sub
     }
 
+    /// Subscribes to the committed change feed starting at `from_seq`,
+    /// backfilling any committed events still in local log files before
+    /// streaming live events.
+    pub fn subscribe_from(
+        &self,
+        from_seq: u64,
+    ) -> Result<dimedb::feed::FeedSubscription<P>, OpenError> {
+        let sub = self.subscribe();
+        let _g = self.shared.scope.as_ref().map(|f| f());
+        let backlog = dimedb::feed::read_feed::<P, FileDir>(&self.shared.file_dir, from_seq)?;
+        Ok(sub.with_backlog(backlog))
+    }
+
     /// Linearizable read via Raft `ReadIndex` on the leader.
     pub fn read<R>(&self, f: impl FnOnce(&P::State) -> R) -> Result<R, CallError> {
         if self.is_stopped() {
@@ -910,10 +945,7 @@ impl<P: Program> ConsensusNode<P> {
     }
 
     /// Async version of [`ConsensusNode::swap_rules`].
-    pub fn swap_rules_async(
-        &self,
-        wasm_bytes: Vec<u8>,
-    ) -> ConsensusPending<Result<(), CallError>> {
+    pub fn swap_rules_async(&self, wasm_bytes: Vec<u8>) -> ConsensusPending<Result<(), CallError>> {
         let slot = Slot::new();
         if self.is_stopped() {
             slot.resolve(Err(CallError::Stopped));
@@ -949,7 +981,10 @@ impl<P: Program> ConsensusNode<P> {
     }
 
     /// Async counterpart to [`Self::propose_app_blob`].
-    pub fn propose_app_blob_async(&self, bytes: Vec<u8>) -> ConsensusPending<Result<u64, CallError>> {
+    pub fn propose_app_blob_async(
+        &self,
+        bytes: Vec<u8>,
+    ) -> ConsensusPending<Result<u64, CallError>> {
         let slot = Slot::new();
         if self.is_stopped() {
             slot.resolve(Err(CallError::Stopped));
@@ -1297,6 +1332,7 @@ fn raft_loop<P: Program>(
     on_app_blob: Option<AppBlobHandler>,
     on_export_app_snapshot: Option<AppSnapshotExporter>,
     on_install_app_snapshot: Option<AppSnapshotInstaller>,
+    on_snapshot_installed: Option<SnapshotInstalledHandler>,
     raft_dir_path: PathBuf,
     options: Options,
     tick_interval: Duration,
@@ -1380,9 +1416,10 @@ fn raft_loop<P: Program>(
                         return false;
                     }
                 };
-                if let (Some(app_snap), Some(installer)) =
-                    (unpacked_app_snap.as_deref(), on_install_app_snapshot.as_ref())
-                    && let Err(e) = installer(app_snap)
+                if let (Some(app_snap), Some(installer)) = (
+                    unpacked_app_snap.as_deref(),
+                    on_install_app_snapshot.as_ref(),
+                ) && let Err(e) = installer(app_snap)
                 {
                     eprintln!("dimedb-consensus: failed to install companion app snapshot: {e}");
                     if let Ok(fin) = raft.finish_install_snapshot(&snap, false) {
@@ -1411,9 +1448,7 @@ fn raft_loop<P: Program>(
                         shared.published.publish_snapshot(cs.state, seq);
                         shared.now_ms.store(cs.now_ms, Ordering::Release);
                         shared.horizon.store(ids.horizon(), Ordering::Release);
-                        shared
-                            .kept_from
-                            .store(store.kept_from(), Ordering::Release);
+                        shared.kept_from.store(store.kept_from(), Ordering::Release);
                         if let Ok(full) = compute_disk_full(
                             &shared.file_dir,
                             &options,
@@ -1422,8 +1457,7 @@ fn raft_loop<P: Program>(
                             shared.full.store(full, Ordering::Release);
                         }
                         {
-                            let mut h =
-                                shared.house.lock().unwrap_or_else(PoisonError::into_inner);
+                            let mut h = shared.house.lock().unwrap_or_else(PoisonError::into_inner);
                             h.generation = store.generation();
                             h.handled = Some(store.generation());
                         }
@@ -1446,6 +1480,9 @@ fn raft_loop<P: Program>(
                             outbound.send(dst, msg);
                         }
                         shared.applied_seq.store(new_seq, Ordering::Release);
+                        if let Some(cb) = on_snapshot_installed.as_ref() {
+                            cb(new_seq);
+                        }
                     }
                     Err(e) => {
                         eprintln!("dimedb-consensus: failed to finalize snapshot state: {e}");
@@ -1508,9 +1545,7 @@ fn raft_loop<P: Program>(
                         options.limits.retry_window_ms,
                         &batch,
                     ) {
-                        eprintln!(
-                            "dimedb-consensus: fatal error applying MultiCommit batch: {e}"
-                        );
+                        eprintln!("dimedb-consensus: fatal error applying MultiCommit batch: {e}");
                         shared.stopped.store(true, Ordering::Release);
                         return false;
                     }
@@ -1722,7 +1757,7 @@ fn raft_loop<P: Program>(
                 }
             } else if let Some(w) = writer.as_mut() {
                 w.set_stored_ms(store.stored_ms());
-            w.set_full(shared.full.load(Ordering::Acquire));
+                w.set_full(shared.full.load(Ordering::Acquire));
                 let now = now_ms();
                 let mut batch_replies: Vec<
                     Option<ReplyTarget<Result<Outcome<P::Reply>, CallError>>>,
@@ -1954,7 +1989,7 @@ fn raft_loop<P: Program>(
                         }
                     } else if let Some(w) = writer.as_mut() {
                         w.set_stored_ms(store.stored_ms());
-            w.set_full(shared.full.load(Ordering::Acquire));
+                        w.set_full(shared.full.load(Ordering::Acquire));
                         let mut batch_replies: Vec<
                             Option<ReplyTarget<Result<Outcome<P::Reply>, CallError>>>,
                         > = Vec::new();
@@ -2062,7 +2097,7 @@ fn raft_loop<P: Program>(
                         && let Some(w) = writer.as_mut()
                     {
                         w.set_stored_ms(store.stored_ms());
-            w.set_full(shared.full.load(Ordering::Acquire));
+                        w.set_full(shared.full.load(Ordering::Acquire));
                         let now = now_ms();
                         match w.find_with_flushed(0, request_id, now, applied_seq) {
                             Ok(dimedb::core::FindResult::Flushed(_, r)) => {
@@ -2082,16 +2117,14 @@ fn raft_loop<P: Program>(
                                     let need_clock = parts.refused_ms > store.stored_ms();
                                     if parts.count == 0 && !need_clock {
                                         if let Some(PendingProposal::Batch {
-                                            lookups: in_flight, ..
+                                            lookups: in_flight,
+                                            ..
                                         }) = latest_pending_batch(&mut pending_proposals)
                                         {
                                             in_flight.push((request_id, reply, outcome));
                                         } else {
                                             dispatch_expired_lookup(
-                                                &shared,
-                                                request_id,
-                                                outcome,
-                                                reply,
+                                                &shared, request_id, outcome, reply,
                                             );
                                         }
                                     } else {
@@ -2149,7 +2182,8 @@ fn raft_loop<P: Program>(
                             let expired = options.limits.retry_window_ms.is_some_and(|w| {
                                 // Only report definitive `Never` on a follower when `stored_ms`
                                 // already guarantees expiry across restarts; otherwise `NotYet`.
-                                let durable_oldest = store.stored_ms().saturating_sub(w).max(ids.horizon());
+                                let durable_oldest =
+                                    store.stored_ms().saturating_sub(w).max(ids.horizon());
                                 let _ = now;
                                 key_time(request_id) < durable_oldest
                             });
@@ -2599,9 +2633,13 @@ fn house_chores<P: Program>(
     id_cache: &mut IdFileCache,
 ) -> Result<(), OpenError> {
     store::ensure_spare(dir, options.log_size)?;
-    if let Some(mut slicer) =
-        Slicer::<P>::start(dir, generation, options.snapshots, refresh, Faults::default())?
-    {
+    if let Some(mut slicer) = Slicer::<P>::start(
+        dir,
+        generation,
+        options.snapshots,
+        refresh,
+        Faults::default(),
+    )? {
         let snap = shared.published.snapshot();
         while !slicer.step(&snap.state, snap.seq) {}
         drop(snap);

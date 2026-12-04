@@ -111,8 +111,21 @@ fn main() {
     .expect("compile v1");
 
     for (label, cmd) in [
-        ("debit", Command::Debit { account: 1, amount: 1 }),
-        ("transfer", Command::Transfer { from: 1, to: 2, amount: 1 }),
+        (
+            "debit",
+            Command::Debit {
+                account: 1,
+                amount: 1,
+            },
+        ),
+        (
+            "transfer",
+            Command::Transfer {
+                from: 1,
+                to: 2,
+                amount: 1,
+            },
+        ),
     ] {
         for &outstanding in &[1usize, 16, 64, 256, 1000] {
             let native_dir = base.join(format!("native-{label}-{outstanding}"));
@@ -131,7 +144,9 @@ fn main() {
         }
     }
 
-    println!("\n=== 3. Schema-driven DynamicEngine (JSON ↔ wire + Wasm, as embedded in Unsworn) ===");
+    println!(
+        "\n=== 3. Schema-driven DynamicEngine (JSON ↔ wire + Wasm, as embedded in Unsworn) ==="
+    );
     bench_dynamic_engine(&base.join("dynamic"), &v1, secs);
 
     println!("\n=== 4. Shadow mode under load & live hot-swap under active traffic ===");
@@ -153,7 +168,11 @@ fn bench_dynamic_engine(base: &Path, v1: &[u8], secs: u64) {
         let eng = DynamicEngine::open(&dir, schema.clone(), v1, Options::default(), wasm_cfg)
             .expect("open dynamic");
         let res = eng
-            .call_json("CreateAccount", 1, &json!({ "account": 1, "balance": 1_000_000_000u64 }))
+            .call_json(
+                "CreateAccount",
+                1,
+                &json!({ "account": 1, "balance": 1_000_000_000u64 }),
+            )
             .expect("create");
         assert_eq!(res["outcome"], "done");
 
@@ -179,10 +198,16 @@ fn bench_dynamic_engine(base: &Path, v1: &[u8], secs: u64) {
         let _ = fs::remove_dir_all(&dir);
         let eng = DynamicEngine::open(&dir, schema.clone(), v1, Options::default(), wasm_cfg)
             .expect("open dynamic");
-        eng.call_json("CreateAccount", 1, &json!({ "account": 1, "balance": 1_000_000_000u64 }))
-            .expect("create");
+        eng.call_json(
+            "CreateAccount",
+            1,
+            &json!({ "account": 1, "balance": 1_000_000_000u64 }),
+        )
+        .expect("create");
         let debit_args = json!({ "account": 1, "amount": 1 });
-        let first = eng.call_json("Debit", 42, &debit_args).expect("first debit");
+        let first = eng
+            .call_json("Debit", 42, &debit_args)
+            .expect("first debit");
         assert_eq!(first["outcome"], "done");
 
         const N: usize = 100_000;
@@ -194,7 +219,10 @@ fn bench_dynamic_engine(base: &Path, v1: &[u8], secs: u64) {
         let elapsed_ns = t0.elapsed().as_nanos() as f64;
         let ns_per_op = elapsed_ns / N as f64;
         let ops_s = (N as f64 / (elapsed_ns / 1e9)) as u64;
-        let row = eng.get_json("accounts", &json!(1u64)).expect("get").expect("row");
+        let row = eng
+            .get_json("accounts", &json!(1u64))
+            .expect("get")
+            .expect("row");
         assert_eq!(row["debited"], 1, "idempotent retry must apply once");
         println!(
             "RESULT system=dimedb-dynamic scenario=retry-json ops_s={ops_s} ns_op={ns_per_op:.1} verified=yes"
@@ -206,7 +234,11 @@ fn bench_dynamic_engine(base: &Path, v1: &[u8], secs: u64) {
     // 3c. End-to-end call_json throughput (Debit and Transfer, 1/16/64 concurrent callers)
     for (label, cmd_name, args) in [
         ("debit", "Debit", json!({ "account": 1, "amount": 1 })),
-        ("transfer", "Transfer", json!({ "from": 1, "to": 2, "amount": 1 })),
+        (
+            "transfer",
+            "Transfer",
+            json!({ "from": 1, "to": 2, "amount": 1 }),
+        ),
     ] {
         for &threads in &[1usize, 16, 64] {
             let dir = base.join(format!("{label}-{threads}"));
@@ -277,12 +309,7 @@ fn bench_dynamic_engine(base: &Path, v1: &[u8], secs: u64) {
     }
 }
 
-fn bench_shadow_and_live_hotswap(
-    base: &Path,
-    compiled_v1: &CompiledRules,
-    v2: &[u8],
-    secs: u64,
-) {
+fn bench_shadow_and_live_hotswap(base: &Path, compiled_v1: &CompiledRules, v2: &[u8], secs: u64) {
     let cmd = Command::Transfer {
         from: 1,
         to: 2,
@@ -322,11 +349,23 @@ fn bench_shadow_and_live_hotswap(
     let rt1 = WasmRuntime::<App>::from_compiled(compiled_v1, Reply::Invalid).unwrap();
     db.set_checker(Some(rt1.into_checker())).unwrap();
     assert_eq!(
-        db.call(1, Command::CreateAccount { account: 1, balance: 150 }),
+        db.call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: 150
+            }
+        ),
         Ok(Outcome::Done(Reply::Ok))
     );
     assert_eq!(
-        db.call(2, Command::CreateAccount { account: 2, balance: 1_000_000_000 }),
+        db.call(
+            2,
+            Command::CreateAccount {
+                account: 2,
+                balance: 1_000_000_000
+            }
+        ),
         Ok(Outcome::Done(Reply::Ok))
     );
 
@@ -353,7 +392,10 @@ fn bench_shadow_and_live_hotswap(
             db_load
                 .submit(
                     next_id,
-                    Command::Debit { account: 2, amount: 1 },
+                    Command::Debit {
+                        account: 2,
+                        amount: 1,
+                    },
                     slot as u64,
                     to.clone(),
                 )
@@ -374,7 +416,10 @@ fn bench_shadow_and_live_hotswap(
             db_load
                 .submit(
                     next_id,
-                    Command::Debit { account: 2, amount: 1 },
+                    Command::Debit {
+                        account: 2,
+                        amount: 1,
+                    },
                     slot as u64,
                     to.clone(),
                 )
@@ -403,7 +448,13 @@ fn bench_shadow_and_live_hotswap(
 
     // Verify v2 rule (min_balance = 100) is immediately active on account 1 (balance 150).
     assert_eq!(
-        db.call(10, Command::Debit { account: 1, amount: 60 }),
+        db.call(
+            10,
+            Command::Debit {
+                account: 1,
+                amount: 60
+            }
+        ),
         Ok(Outcome::Rejected(Reply::Insufficient { balance: 150 }))
     );
     println!(
@@ -448,12 +499,24 @@ fn bench_pure_check(v1: &[u8], v2: &[u8]) {
         Reply::Invalid,
     )
     .unwrap();
-    let mut rt_fuel =
-        WasmRuntime::<App>::new(v1, WasmConfig::default(), Reply::Invalid).unwrap();
+    let mut rt_fuel = WasmRuntime::<App>::new(v1, WasmConfig::default(), Reply::Invalid).unwrap();
 
     for (label, cmd) in [
-        ("debit", Command::Debit { account: 1, amount: 1 }),
-        ("transfer", Command::Transfer { from: 1, to: 2, amount: 1 }),
+        (
+            "debit",
+            Command::Debit {
+                account: 1,
+                amount: 1,
+            },
+        ),
+        (
+            "transfer",
+            Command::Transfer {
+                from: 1,
+                to: 2,
+                amount: 1,
+            },
+        ),
     ] {
         let expected = App::check(&state, &cmd, 1000);
         assert_eq!(rt_nofuel.check(&state, &cmd, 1000), expected);
@@ -524,11 +587,23 @@ fn run_engine_on_open(
     secs: u64,
 ) -> (u64, u64, u64) {
     assert_eq!(
-        db.call(1, Command::CreateAccount { account: 1, balance: u64::MAX / 4 }),
+        db.call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: u64::MAX / 4
+            }
+        ),
         Ok(Outcome::Done(Reply::Ok))
     );
     assert_eq!(
-        db.call(2, Command::CreateAccount { account: 2, balance: 0 }),
+        db.call(
+            2,
+            Command::CreateAccount {
+                account: 2,
+                balance: 0
+            }
+        ),
         Ok(Outcome::Done(Reply::Ok))
     );
 

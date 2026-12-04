@@ -277,9 +277,7 @@ fn start_tcp_server(
 ) -> io::Result<ReplicationServer> {
     let listener = TcpListener::bind(addr)?;
     let local_addr = listener.local_addr()?;
-    if !local_addr.ip().is_loopback()
-        && config.auth_token.as_deref().is_none_or(str::is_empty)
-    {
+    if !local_addr.ip().is_loopback() && config.auth_token.as_deref().is_none_or(str::is_empty) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "replication on a non-loopback address requires a non-empty auth_token",
@@ -851,10 +849,7 @@ fn standby_house_loop<P: Program>(
             stored_ms,
             &mut id_cache,
         ) {
-            set_err(
-                &last_error,
-                Some(format!("standby housekeeper error: {e}")),
-            );
+            set_err(&last_error, Some(format!("standby housekeeper error: {e}")));
             return;
         }
     }
@@ -869,13 +864,8 @@ fn standby_chores<P: Program>(
     id_cache: &mut store::IdFileCache,
 ) -> Result<(), OpenError> {
     store::ensure_spare(dir, options.log_size)?;
-    let slicer = store::Slicer::<P>::start(
-        dir,
-        generation,
-        options.snapshots,
-        false,
-        Faults::default(),
-    )?;
+    let slicer =
+        store::Slicer::<P>::start(dir, generation, options.snapshots, false, Faults::default())?;
     if let Some(mut slicer) = slicer {
         let snap = published.snapshot();
         while !slicer.step(&snap.state, snap.seq) {}
@@ -916,9 +906,7 @@ fn apply_batch_inner<P: Program>(
     let mut changes = Vec::new();
     for expected_seq in (batch.first_seq..).take(batch.count as usize) {
         let entry = log::decode_entry::<P>(&mut r).ok_or_else(|| {
-            OpenError::Corrupt(format!(
-                "unreadable replicated entry at seq {expected_seq}"
-            ))
+            OpenError::Corrupt(format!("unreadable replicated entry at seq {expected_seq}"))
         })?;
         if entry.seq != expected_seq {
             return Err(OpenError::Corrupt(format!(

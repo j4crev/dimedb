@@ -512,9 +512,7 @@ struct LookupPool<P: Program> {
 }
 
 type FindRecorded<P> = Box<
-    dyn Fn(u128) -> Result<Option<store::Recorded<<P as Program>::Reply>>, OpenError>
-        + Send
-        + Sync,
+    dyn Fn(u128) -> Result<Option<store::Recorded<<P as Program>::Reply>>, OpenError> + Send + Sync,
 >;
 
 type ReadFeed<P> = Box<dyn Fn(u64) -> Result<Vec<ChangeEvent<P>>, OpenError> + Send + Sync>;
@@ -786,7 +784,11 @@ impl<P: Program> Engine<P> {
             ticket.disarm();
             return Err(Stopped);
         }
-        self.submit_locked(front, now, std::iter::once((request_id, command, command_hash, ticket)))
+        self.submit_locked(
+            front,
+            now,
+            std::iter::once((request_id, command, command_hash, ticket)),
+        )
     }
 
     /// Submits commands in order, for less than submitting each by itself. On
@@ -945,8 +947,7 @@ impl<P: Program> Engine<P> {
     /// while it waits for the housekeeper ([`Options::max_pending_logs`]).
     pub fn call_async(&self, request_id: u128, command: P::Command) -> Pending<P::Reply> {
         let slot = Slot::new();
-        if let Err(stopped) =
-            self.submit_one(request_id, command, Ticket::async_slot(slot.clone()))
+        if let Err(stopped) = self.submit_one(request_id, command, Ticket::async_slot(slot.clone()))
         {
             slot.put(Err(stopped));
         }
@@ -1308,12 +1309,7 @@ async fn lookup_async<P: Program>(
     request_id: u128,
 ) -> Result<Lookup<P::Reply>, LookupError> {
     let slot = Slot::new();
-    let job_outcome = match ask(
-        shared,
-        request_id,
-        Ticket::async_slot(slot.clone()),
-        true,
-    )? {
+    let job_outcome = match ask(shared, request_id, Ticket::async_slot(slot.clone()), true)? {
         Ask::Flushed(reply) => return Ok(Lookup::Done(reply)),
         Ask::NotYet => return Ok(Lookup::NotYet),
         Ask::ColdCheck => None,
@@ -1674,8 +1670,13 @@ fn chores<P: Program, D: Dir>(
         let streamed = slicer.stream_snapshot(dir, &snap.state, snap.seq)?;
         drop(snap);
         let times = times(shared)?;
-        let built =
-            slicer.finish_streamed_with_cache(dir, streamed, &options.limits, times, Some(id_cache))?;
+        let built = slicer.finish_streamed_with_cache(
+            dir,
+            streamed,
+            &options.limits,
+            times,
+            Some(id_cache),
+        )?;
         shared
             .id_cache
             .write()
@@ -1887,7 +1888,13 @@ fn flush_loop<P: Program, D: Dir>(
             }
         };
         let retired = if has_batch {
-            commit(&mut store, &shared, &mut batch_buf, &mut wakes, &mut reported)
+            commit(
+                &mut store,
+                &shared,
+                &mut batch_buf,
+                &mut wakes,
+                &mut reported,
+            )
         } else {
             None
         };

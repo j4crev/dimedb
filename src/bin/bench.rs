@@ -1116,8 +1116,22 @@ fn bench_feed(dir: &Path, seconds: u64) {
     // 1. Baseline (no feed)
     let base_dir = dir.join("baseline");
     let db = fresh(&base_dir, options);
-    done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
-    done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
+    done(
+        &db,
+        1,
+        Command::CreateAccount {
+            account: HOT,
+            balance: START,
+        },
+    );
+    done(
+        &db,
+        2,
+        Command::CreateAccount {
+            account: DESTINATION,
+            balance: START,
+        },
+    );
     let base = hot_load(&db, OUTSTANDING, seconds, Workload::Transfer);
     verify_hot(&db, &base, Workload::Transfer);
     drop(db);
@@ -1153,8 +1167,22 @@ fn bench_feed(dir: &Path, seconds: u64) {
             }
             count
         });
-        done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
-        done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
+        done(
+            &db,
+            1,
+            Command::CreateAccount {
+                account: HOT,
+                balance: START,
+            },
+        );
+        done(
+            &db,
+            2,
+            Command::CreateAccount {
+                account: DESTINATION,
+                balance: START,
+            },
+        );
         let load = hot_load(&db, OUTSTANDING, seconds, Workload::Transfer);
         verify_hot(&db, &load, Workload::Transfer);
         // Let the subscriber drain the last batch.
@@ -1184,8 +1212,22 @@ fn bench_lookup(dir: &Path, seconds: u64) {
     };
     options.limits.retry_window_ms = Some(600_000);
     let db = fresh(dir, options);
-    done(&db, timed_id(1), Command::CreateAccount { account: HOT, balance: START });
-    done(&db, timed_id(2), Command::CreateAccount { account: DESTINATION, balance: START });
+    done(
+        &db,
+        timed_id(1),
+        Command::CreateAccount {
+            account: HOT,
+            balance: START,
+        },
+    );
+    done(
+        &db,
+        timed_id(2),
+        Command::CreateAccount {
+            account: DESTINATION,
+            balance: START,
+        },
+    );
 
     // Generate enough entries to rotate several logs and produce ids-* files.
     let (to, from) = completions();
@@ -1377,7 +1419,11 @@ fn bench_invariants(dir: &Path, seconds: u64) {
     for _ in 0..N {
         let v = GuardedApp::check(black_box(&state), black_box(&cmd), 1000);
         if let Verdict::Accept(ref writes, _) = v {
-            black_box(GuardedApp::check_invariants(black_box(&state), writes, 1000));
+            black_box(GuardedApp::check_invariants(
+                black_box(&state),
+                writes,
+                1000,
+            ));
         }
         black_box(v);
     }
@@ -1390,8 +1436,22 @@ fn bench_invariants(dir: &Path, seconds: u64) {
     // 2. E2E Engine comparison at outstanding=64
     let plain_dir = dir.join("plain");
     let db = fresh(&plain_dir, Options::default());
-    done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
-    done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
+    done(
+        &db,
+        1,
+        Command::CreateAccount {
+            account: HOT,
+            balance: START,
+        },
+    );
+    done(
+        &db,
+        2,
+        Command::CreateAccount {
+            account: DESTINATION,
+            balance: START,
+        },
+    );
     let plain = hot_load(&db, 64, seconds, Workload::Transfer);
     verify_hot(&db, &plain, Workload::Transfer);
     drop(db);
@@ -1402,11 +1462,23 @@ fn bench_invariants(dir: &Path, seconds: u64) {
     let gdb: Engine<GuardedApp> = Engine::open(&guarded_dir, Options::default()).expect("open");
     thread::sleep(Duration::from_secs(1));
     assert!(matches!(
-        gdb.call(1, Command::CreateAccount { account: HOT, balance: START }),
+        gdb.call(
+            1,
+            Command::CreateAccount {
+                account: HOT,
+                balance: START
+            }
+        ),
         Ok(Outcome::Done(_))
     ));
     assert!(matches!(
-        gdb.call(2, Command::CreateAccount { account: DESTINATION, balance: START }),
+        gdb.call(
+            2,
+            Command::CreateAccount {
+                account: DESTINATION,
+                balance: START
+            }
+        ),
         Ok(Outcome::Done(_))
     ));
     let (to, from) = completions();
@@ -1418,7 +1490,8 @@ fn bench_invariants(dir: &Path, seconds: u64) {
     for (slot, ts) in sent.iter_mut().enumerate() {
         next_id += 1;
         *ts = Instant::now();
-        gdb.submit(next_id, cmd, slot as u64, to.clone()).expect("running");
+        gdb.submit(next_id, cmd, slot as u64, to.clone())
+            .expect("running");
     }
     let mut in_flight = 64usize;
     let mut latencies = Vec::new();
@@ -1433,7 +1506,8 @@ fn bench_invariants(dir: &Path, seconds: u64) {
         if now < until {
             next_id += 1;
             sent[slot] = now;
-            gdb.submit(next_id, cmd, slot as u64, to.clone()).expect("running");
+            gdb.submit(next_id, cmd, slot as u64, to.clone())
+                .expect("running");
         } else {
             in_flight -= 1;
         }
@@ -1459,8 +1533,22 @@ fn bench_limits(dir: &Path, seconds: u64) {
     opts.limits.max_request_ids = Some(10_000_000);
     let steady_dir = dir.join("steady");
     let db = fresh(&steady_dir, opts);
-    done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
-    done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
+    done(
+        &db,
+        1,
+        Command::CreateAccount {
+            account: HOT,
+            balance: START,
+        },
+    );
+    done(
+        &db,
+        2,
+        Command::CreateAccount {
+            account: DESTINATION,
+            balance: START,
+        },
+    );
     let steady = hot_load(&db, 64, seconds, Workload::Transfer);
     verify_hot(&db, &steady, Workload::Transfer);
     drop(db);
@@ -1475,8 +1563,22 @@ fn bench_limits(dir: &Path, seconds: u64) {
     let mut full_opts = Options::default();
     full_opts.limits.max_request_ids = Some(2);
     let db = fresh(&full_dir, full_opts);
-    done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
-    done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
+    done(
+        &db,
+        1,
+        Command::CreateAccount {
+            account: HOT,
+            balance: START,
+        },
+    );
+    done(
+        &db,
+        2,
+        Command::CreateAccount {
+            account: DESTINATION,
+            balance: START,
+        },
+    );
     const REJ_N: usize = 50_000;
     let mut rej_ns = Vec::with_capacity(REJ_N);
     let t0 = Instant::now();

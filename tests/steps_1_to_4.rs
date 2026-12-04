@@ -18,13 +18,13 @@ use dimedb::invariants::{
     debit_balance, reserve_hold, transfer_balances,
 };
 use dimedb::log::OpenError;
-use dimedb::{Decode, Encode, Engine, IndexBy, Options, Outcome, Program, Row, Table, Tables, Verdict};
+use dimedb::{
+    Decode, Encode, Engine, IndexBy, Options, Outcome, Program, Row, Table, Tables, Verdict,
+};
 
 fn tmp_dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "steps14-{name}-{}",
-        std::process::id()
-    ));
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("steps14-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
     d
 }
@@ -78,10 +78,9 @@ mod schema_v1 {
 
         fn check(_: &State, cmd: &Cmd, _: u64) -> Verdict<Write, Rep> {
             match *cmd {
-                Cmd::Put(k, price) => Verdict::Accept(
-                    vec![Write::Items(Row::Put(k, Item { price }))],
-                    Rep::Ok,
-                ),
+                Cmd::Put(k, price) => {
+                    Verdict::Accept(vec![Write::Items(Row::Put(k, Item { price }))], Rep::Ok)
+                }
             }
         }
     }
@@ -255,7 +254,12 @@ struct InvState {
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 enum InvCmd {
     #[dimedb(tag = 1)]
-    PutUser { id: u64, email: String, balance: i64, group: u64 },
+    PutUser {
+        id: u64,
+        email: String,
+        balance: i64,
+        group: u64,
+    },
     #[dimedb(tag = 2)]
     PutHold { id: u64, hold: Hold<u64> },
 }
@@ -294,17 +298,14 @@ impl Program for InvProg {
                 ))],
                 InvReply::Ok,
             ),
-            InvCmd::PutHold { id, hold } => {
-                Verdict::Accept(vec![InvWrite::Holds(Row::Put(*id, hold.clone()))], InvReply::Ok)
-            }
+            InvCmd::PutHold { id, hold } => Verdict::Accept(
+                vec![InvWrite::Holds(Row::Put(*id, hold.clone()))],
+                InvReply::Ok,
+            ),
         }
     }
 
-    fn check_invariants(
-        state: &InvState,
-        writes: &[InvWrite],
-        now_ms: u64,
-    ) -> Option<InvReply> {
+    fn check_invariants(state: &InvState, writes: &[InvWrite], now_ms: u64) -> Option<InvReply> {
         let user_rows: Vec<&Row<u64, UserRow>> = writes
             .iter()
             .filter_map(|w| match w {
@@ -379,9 +380,27 @@ fn built_in_invariants_helpers_and_engine_enforcement() {
         }
     }
     let mut t: Table<u64, Ticket, ByBuyer> = Table::new();
-    t.put(1, Ticket { buyer: 10, until_ms: 500 });
-    t.put(2, Ticket { buyer: 10, until_ms: 500 });
-    let w3 = Row::Put(3, Ticket { buyer: 10, until_ms: 500 });
+    t.put(
+        1,
+        Ticket {
+            buyer: 10,
+            until_ms: 500,
+        },
+    );
+    t.put(
+        2,
+        Ticket {
+            buyer: 10,
+            until_ms: 500,
+        },
+    );
+    let w3 = Row::Put(
+        3,
+        Ticket {
+            buyer: 10,
+            until_ms: 500,
+        },
+    );
     assert!(check_quota_indexed("tickets", &t, &[&w3], 2, |r| r.until_ms > 100).is_err());
     // At now=600, existing tickets expired so quota passes!
     assert!(check_quota_indexed("tickets", &t, &[&w3], 2, |r| r.until_ms > 600).is_ok());
@@ -510,16 +529,34 @@ fn change_feed_streams_live_backfills_and_reads_offline() {
     let mut live = db.subscribe();
 
     assert_eq!(
-        db.call(1, Command::CreateAccount { account: 1, balance: 100 }),
+        db.call(
+            1,
+            Command::CreateAccount {
+                account: 1,
+                balance: 100
+            }
+        ),
         Ok(Outcome::Done(Reply::Ok))
     );
     // Rejected command must NOT appear in change feed.
     assert_eq!(
-        db.call(2, Command::Debit { account: 1, amount: 500 }),
+        db.call(
+            2,
+            Command::Debit {
+                account: 1,
+                amount: 500
+            }
+        ),
         Ok(Outcome::Rejected(Reply::Insufficient { balance: 100 }))
     );
     assert_eq!(
-        db.call(3, Command::Debit { account: 1, amount: 30 }),
+        db.call(
+            3,
+            Command::Debit {
+                account: 1,
+                amount: 30
+            }
+        ),
         Ok(Outcome::Done(Reply::Balance(70)))
     );
 
@@ -535,12 +572,20 @@ fn change_feed_streams_live_backfills_and_reads_offline() {
     // subscribe_from(1) backfills seq 1..=2 and then streams seq 3 live with no duplicates.
     let mut replay_and_live = db.subscribe_from(1).unwrap();
     assert_eq!(
-        db.call(4, Command::Credit { account: 1, amount: 10 }),
+        db.call(
+            4,
+            Command::Credit {
+                account: 1,
+                amount: 10
+            }
+        ),
         Ok(Outcome::Done(Reply::Balance(80)))
     );
     let mut seqs = Vec::new();
     for _ in 0..3 {
-        let ev = replay_and_live.recv_timeout(Duration::from_secs(2)).unwrap();
+        let ev = replay_and_live
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
         seqs.push(ev.seq);
     }
     assert_eq!(seqs, vec![1, 2, 3]);

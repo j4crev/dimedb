@@ -156,16 +156,30 @@ fn bench_replication(dir: &Path, seconds: u64) {
                 auth_token: Some("bench-repl-token".into()),
                 ..ReplicationConfig::default()
             };
-            let srv = ReplicationServer::bind_with(&db, "127.0.0.1:0", cfg)
-                .expect("listen replication");
+            let srv =
+                ReplicationServer::bind_with(&db, "127.0.0.1:0", cfg).expect("listen replication");
             standby
                 .follow_tcp_with_token(srv.local_addr(), Some("bench-repl-token"))
                 .expect("follow tcp");
             Some(srv)
         };
 
-        done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
-        done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
+        done(
+            &db,
+            1,
+            Command::CreateAccount {
+                account: HOT,
+                balance: START,
+            },
+        );
+        done(
+            &db,
+            2,
+            Command::CreateAccount {
+                account: DESTINATION,
+                balance: START,
+            },
+        );
         let load = hot_transfers(&db, OUTSTANDING, seconds);
         let target_seq = db.published_seq();
         let _ = standby.wait_for_seq(target_seq, Duration::from_millis(500));
@@ -205,8 +219,22 @@ fn bench_replication(dir: &Path, seconds: u64) {
             ..Options::default()
         };
         let db = fresh(&p_dir, opts);
-        done(&db, 1, Command::CreateAccount { account: HOT, balance: START });
-        done(&db, 2, Command::CreateAccount { account: DESTINATION, balance: START });
+        done(
+            &db,
+            1,
+            Command::CreateAccount {
+                account: HOT,
+                balance: START,
+            },
+        );
+        done(
+            &db,
+            2,
+            Command::CreateAccount {
+                account: DESTINATION,
+                balance: START,
+            },
+        );
         const N: u64 = 20_000;
         let (to, from) = completions();
         for i in 0..N {

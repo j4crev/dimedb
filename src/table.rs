@@ -272,7 +272,8 @@ where
             .is_none_or(|(last, _)| *last < first_key);
         if strictly_greater {
             let mut builder = BulkBuilder::new();
-            if UPDATE_INDEX && I::HAS_INDEX
+            if UPDATE_INDEX
+                && I::HAS_INDEX
                 && let Some(filed) = I::key(&first_val)
             {
                 self.index.insert((filed, first_key.clone()));
@@ -284,7 +285,8 @@ where
                     return None;
                 }
                 let value = V::decode(input)?;
-                if UPDATE_INDEX && I::HAS_INDEX
+                if UPDATE_INDEX
+                    && I::HAS_INDEX
                     && let Some(filed) = I::key(&value)
                 {
                     self.index.insert((filed, key.clone()));

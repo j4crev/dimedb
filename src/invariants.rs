@@ -62,10 +62,7 @@ impl fmt::Display for InvariantError {
                 value,
                 min,
                 max,
-            } => write!(
-                f,
-                "{table}.{field} = {value} is outside [{min}, {max}]"
-            ),
+            } => write!(f, "{table}.{field} = {value} is outside [{min}, {max}]"),
             InvariantError::DuplicateKey { table, field, key } => {
                 write!(f, "duplicate unique key {table}.{field} = {key}")
             }
@@ -82,7 +79,10 @@ impl fmt::Display for InvariantError {
                 write!(f, "{table} hold invariant violated: {reason}")
             }
             InvariantError::ConservationViolation { before, after } => {
-                write!(f, "conservation violated: sum changed from {before} to {after}")
+                write!(
+                    f,
+                    "conservation violated: sum changed from {before} to {after}"
+                )
             }
         }
     }
@@ -141,11 +141,13 @@ pub fn debit_balance(
     balance: u64,
     amount: u64,
 ) -> Result<u64, InvariantError> {
-    balance.checked_sub(amount).ok_or(InvariantError::NegativeBalance {
-        table,
-        field,
-        value: i128::from(balance) - i128::from(amount),
-    })
+    balance
+        .checked_sub(amount)
+        .ok_or(InvariantError::NegativeBalance {
+            table,
+            field,
+            value: i128::from(balance) - i128::from(amount),
+        })
 }
 
 /// Credits `amount` to `balance` without exceeding `max`.
@@ -483,10 +485,12 @@ pub fn reserve_hold<H: Clone + Eq>(
             reason: "hold duration must be positive",
         });
     }
-    let until_ms = now_ms.checked_add(hold_ms).ok_or(InvariantError::HoldViolation {
-        table,
-        reason: "hold expiration overflowed",
-    })?;
+    let until_ms = now_ms
+        .checked_add(hold_ms)
+        .ok_or(InvariantError::HoldViolation {
+            table,
+            reason: "hold expiration overflowed",
+        })?;
     if current.is_some_and(|h| h.is_live(now_ms)) {
         return Err(InvariantError::HoldViolation {
             table,

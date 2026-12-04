@@ -75,7 +75,10 @@ pub fn generate_wasm_rust(schema: &DynamicSchema) -> String {
         let _ = writeln!(out);
 
         let _ = writeln!(out, "impl WireDecode for {row_name} {{");
-        let _ = writeln!(out, "    fn decode(r: &mut WireReader<'_>) -> Option<Self> {{");
+        let _ = writeln!(
+            out,
+            "    fn decode(r: &mut WireReader<'_>) -> Option<Self> {{"
+        );
         let _ = writeln!(out, "        Some(Self {{");
         for f in &t.fields {
             let _ = writeln!(out, "            {}: WireDecode::decode(r)?,", f.name);
@@ -160,12 +163,18 @@ pub fn generate_wasm_rust(schema: &DynamicSchema) -> String {
             );
             let _ = writeln!(out, "        let mut out = Vec::new();");
             let _ = writeln!(out, "        for _ in 0..count {{");
-            let _ = writeln!(out, "            let Some(klen) = r.u32() else {{ break }};");
+            let _ = writeln!(
+                out,
+                "            let Some(klen) = r.u32() else {{ break }};"
+            );
             let _ = writeln!(
                 out,
                 "            let Some(kb) = r.take(klen as usize) else {{ break }};"
             );
-            let _ = writeln!(out, "            let Some(vlen) = r.u32() else {{ break }};");
+            let _ = writeln!(
+                out,
+                "            let Some(vlen) = r.u32() else {{ break }};"
+            );
             let _ = writeln!(
                 out,
                 "            let Some(vb) = r.take(vlen as usize) else {{ break }};"
@@ -241,7 +250,10 @@ fn emit_wasm_enum(
 
     if emit_decode {
         let _ = writeln!(out, "impl WireDecode for {name} {{");
-        let _ = writeln!(out, "    fn decode(r: &mut WireReader<'_>) -> Option<Self> {{");
+        let _ = writeln!(
+            out,
+            "    fn decode(r: &mut WireReader<'_>) -> Option<Self> {{"
+        );
         let _ = writeln!(out, "        match r.u8()? {{");
         for v in variants {
             let vname = pascal(&v.name);
@@ -269,7 +281,11 @@ fn emit_wasm_enum(
         for v in variants {
             let vname = pascal(&v.name);
             if v.fields.is_empty() {
-                let _ = writeln!(out, "            Self::{vname} => {{ out.push({}); }}", v.tag);
+                let _ = writeln!(
+                    out,
+                    "            Self::{vname} => {{ out.push({}); }}",
+                    v.tag
+                );
             } else {
                 let field_names: Vec<&str> = v.fields.iter().map(|f| f.name.as_str()).collect();
                 let _ = writeln!(

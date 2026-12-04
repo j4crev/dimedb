@@ -13,8 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dynamic::{
     DynWireType, DynamicCommand, DynamicProgram, DynamicReply, DynamicSchema, DynamicState,
-    DynamicWrite, FieldSchema, TableSchema, resolve_fallback_error_tag,
-    row_field_matches_typed,
+    DynamicWrite, FieldSchema, TableSchema, resolve_fallback_error_tag, row_field_matches_typed,
 };
 
 // ---------------------------------------------------------------------------
@@ -471,6 +470,7 @@ pub fn preset_bundle(name: &str) -> Result<PresetBundle, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     Int(i128),
+    UInt(u128),
     Str(String),
     Bool(bool),
     Null,
@@ -610,10 +610,13 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     i += 1;
                 }
                 let raw: String = src[start..i].chars().filter(|&c| c != '_').collect();
-                let n = raw
-                    .parse::<i128>()
-                    .map_err(|_| format!("invalid integer `{raw}` in `{src}`"))?;
-                out.push(Token::Int(n));
+                if let Ok(n) = raw.parse::<i128>() {
+                    out.push(Token::Int(n));
+                } else if let Ok(u) = raw.parse::<u128>() {
+                    out.push(Token::UInt(u));
+                } else {
+                    return Err(format!("invalid integer `{raw}` in `{src}`"));
+                }
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let start = i;
@@ -642,6 +645,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
 #[derive(Debug, Clone)]
 enum Expr {
     Int(i128),
+    UInt(u128),
     Str(String),
     Bool(bool),
     Null,
@@ -671,9 +675,20 @@ enum BinOp {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
+const MAX_RULE_EXPR_DEPTH: usize = 48;
+
 impl Parser {
+    fn enter(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_RULE_EXPR_DEPTH {
+            return Err("rule expression exceeds maximum nesting depth".into());
+        }
+        Ok(())
+    }
+
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -686,7 +701,12 @@ impl Parser {
 
     fn parse_or(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_and()?;
+        let mut chain = 0usize;
         while matches!(self.peek(), Some(Token::OrOr)) {
+            chain += 1;
+            if chain > MAX_RULE_EXPR_DEPTH {
+                return Err("rule expression exceeds maximum chain length".into());
+            }
             self.next();
             let rhs = self.parse_and()?;
             lhs = Expr::Bin(BinOp::Or, Box::new(lhs), Box::new(rhs));
@@ -696,7 +716,12 @@ impl Parser {
 
     fn parse_and(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_eq()?;
+        let mut chain = 0usize;
         while matches!(self.peek(), Some(Token::AndAnd)) {
+            chain += 1;
+            if chain > MAX_RULE_EXPR_DEPTH {
+                return Err("rule expression exceeds maximum chain length".into());
+            }
             self.next();
             let rhs = self.parse_eq()?;
             lhs = Expr::Bin(BinOp::And, Box::new(lhs), Box::new(rhs));
@@ -738,12 +763,17 @@ impl Parser {
 
     fn parse_add(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_mul()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek() {
                 Some(Token::Plus) => BinOp::Add,
                 Some(Token::Minus) => BinOp::Sub,
                 _ => break,
             };
+            chain += 1;
+            if chain > MAX_RULE_EXPR_DEPTH {
+                return Err("rule expression exceeds maximum chain length".into());
+            }
             self.next();
             let rhs = self.parse_mul()?;
             lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
@@ -753,6 +783,7 @@ impl Parser {
 
     fn parse_mul(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek() {
                 Some(Token::Star) => BinOp::Mul,
@@ -760,6 +791,10 @@ impl Parser {
                 Some(Token::Percent) => BinOp::Rem,
                 _ => break,
             };
+            chain += 1;
+            if chain > MAX_RULE_EXPR_DEPTH {
+                return Err("rule expression exceeds maximum chain length".into());
+            }
             self.next();
             let rhs = self.parse_unary()?;
             lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
@@ -770,12 +805,18 @@ impl Parser {
     fn parse_unary(&mut self) -> Result<Expr, String> {
         match self.peek() {
             Some(Token::Bang) => {
+                self.enter()?;
                 self.next();
-                Ok(Expr::Not(Box::new(self.parse_unary()?)))
+                let res = self.parse_unary();
+                self.depth -= 1;
+                Ok(Expr::Not(Box::new(res?)))
             }
             Some(Token::Minus) => {
+                self.enter()?;
                 self.next();
-                Ok(Expr::Neg(Box::new(self.parse_unary()?)))
+                let res = self.parse_unary();
+                self.depth -= 1;
+                Ok(Expr::Neg(Box::new(res?)))
             }
             _ => self.parse_primary(),
         }
@@ -784,6 +825,7 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr, String> {
         match self.next() {
             Some(Token::Int(n)) => Ok(Expr::Int(n)),
+            Some(Token::UInt(u)) => Ok(Expr::UInt(u)),
             Some(Token::Str(s)) => Ok(Expr::Str(s)),
             Some(Token::Bool(b)) => Ok(Expr::Bool(b)),
             Some(Token::Null) => Ok(Expr::Null),
@@ -799,7 +841,10 @@ impl Parser {
                 Ok(Expr::Path(segs))
             }
             Some(Token::LParen) => {
-                let e = self.parse_or()?;
+                self.enter()?;
+                let e = self.parse_or();
+                self.depth -= 1;
+                let e = e?;
                 match self.next() {
                     Some(Token::RParen) => Ok(e),
                     _ => Err("expected `)`".into()),
@@ -811,11 +856,18 @@ impl Parser {
 }
 
 fn parse_expr(src: &str) -> Result<Expr, String> {
+    if src.len() > 8192 {
+        return Err("rule expression exceeds max length (8192 bytes)".into());
+    }
     let tokens = tokenize(src)?;
     if tokens.is_empty() {
         return Err("empty rule expression".into());
     }
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let expr = p.parse_or()?;
     if p.pos != p.tokens.len() {
         return Err(format!("trailing tokens in expression `{src}`"));
@@ -826,6 +878,8 @@ fn parse_expr(src: &str) -> Result<Expr, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum EvalVal {
     Int(i128),
+    /// Canonical unsigned integer strictly greater than `i128::MAX as u128`.
+    UInt(u128),
     Str(String),
     Bool(bool),
     Null,
@@ -833,7 +887,22 @@ enum EvalVal {
     Row(BTreeMap<String, EvalVal>),
 }
 
+#[inline]
+fn eval_from_u128(v: u128) -> EvalVal {
+    match i128::try_from(v) {
+        Ok(i) => EvalVal::Int(i),
+        Err(_) => EvalVal::UInt(v),
+    }
+}
+
 fn decode_eval_val(ty: &DynWireType, r: &mut Reader<'_>) -> Option<EvalVal> {
+    decode_eval_val_bounded(ty, r, 0)
+}
+
+fn decode_eval_val_bounded(ty: &DynWireType, r: &mut Reader<'_>, depth: usize) -> Option<EvalVal> {
+    if depth > 32 {
+        return None;
+    }
     match ty {
         DynWireType::Unit => Some(EvalVal::Null),
         DynWireType::Bool => bool::decode(r).map(EvalVal::Bool),
@@ -841,9 +910,7 @@ fn decode_eval_val(ty: &DynWireType, r: &mut Reader<'_>) -> Option<EvalVal> {
         DynWireType::U16 => u16::decode(r).map(|v| EvalVal::Int(i128::from(v))),
         DynWireType::U32 => u32::decode(r).map(|v| EvalVal::Int(i128::from(v))),
         DynWireType::U64 => u64::decode(r).map(|v| EvalVal::Int(i128::from(v))),
-        DynWireType::U128 => u128::decode(r)
-            .and_then(|v| i128::try_from(v).ok())
-            .map(EvalVal::Int),
+        DynWireType::U128 => u128::decode(r).map(eval_from_u128),
         DynWireType::I8 => i8::decode(r).map(|v| EvalVal::Int(i128::from(v))),
         DynWireType::I16 => i16::decode(r).map(|v| EvalVal::Int(i128::from(v))),
         DynWireType::I32 => i32::decode(r).map(|v| EvalVal::Int(i128::from(v))),
@@ -852,13 +919,13 @@ fn decode_eval_val(ty: &DynWireType, r: &mut Reader<'_>) -> Option<EvalVal> {
         DynWireType::String => String::decode(r).map(EvalVal::Str),
         DynWireType::Option(inner) => match r.u8()? {
             0 => Some(EvalVal::Null),
-            1 => decode_eval_val(inner, r),
+            1 => decode_eval_val_bounded(inner, r, depth + 1),
             _ => None,
         },
         DynWireType::Vec(inner) => {
             let len = usize::try_from(r.u64()?).ok()?;
-            if matches!(**inner, DynWireType::Unit) {
-                if len > 1_000_000 {
+            if inner.is_zero_sized() {
+                if len > 4096 {
                     return None;
                 }
                 return Some(EvalVal::List(vec![EvalVal::Null; len]));
@@ -868,7 +935,7 @@ fn decode_eval_val(ty: &DynWireType, r: &mut Reader<'_>) -> Option<EvalVal> {
             }
             let mut items = Vec::with_capacity(len);
             for _ in 0..len {
-                items.push(decode_eval_val(inner, r)?);
+                items.push(decode_eval_val_bounded(inner, r, depth + 1)?);
             }
             Some(EvalVal::List(items))
         }
@@ -900,6 +967,10 @@ fn encode_eval_val(ty: &DynWireType, val: &EvalVal, out: &mut Vec<u8>) -> Result
         }
         (DynWireType::U128, EvalVal::Int(n)) => {
             u128::try_from(*n).map_err(|_| ())?.encode(out);
+            Ok(())
+        }
+        (DynWireType::U128, EvalVal::UInt(u)) => {
+            u.encode(out);
             Ok(())
         }
         (DynWireType::I8, EvalVal::Int(n)) => {
@@ -945,9 +1016,110 @@ fn encode_eval_val(ty: &DynWireType, val: &EvalVal, out: &mut Vec<u8>) -> Result
     }
 }
 
+fn eval_int_bin(op: BinOp, lv: &EvalVal, rv: &EvalVal) -> Result<EvalVal, ()> {
+    let to_u128 = |v: &EvalVal| -> Option<u128> {
+        match v {
+            EvalVal::Int(i) => u128::try_from(*i).ok(),
+            EvalVal::UInt(u) => Some(*u),
+            _ => None,
+        }
+    };
+    if let (EvalVal::Int(a), EvalVal::Int(b)) = (lv, rv) {
+        let signed = match op {
+            BinOp::Add => a.checked_add(*b),
+            BinOp::Sub => a.checked_sub(*b),
+            BinOp::Mul => a.checked_mul(*b),
+            BinOp::Div => a.checked_div(*b),
+            BinOp::Rem => a.checked_rem(*b),
+            _ => unreachable!(),
+        };
+        if let Some(res) = signed {
+            return Ok(EvalVal::Int(res));
+        }
+        // If both non-negative, `Add` or `Mul` may fit in `u128` (`> i128::MAX`).
+        if let (Some(au), Some(bu)) = (u128::try_from(*a).ok(), u128::try_from(*b).ok()) {
+            let unsigned = match op {
+                BinOp::Add => au.checked_add(bu),
+                BinOp::Mul => au.checked_mul(bu),
+                _ => None,
+            };
+            if let Some(u) = unsigned {
+                return Ok(eval_from_u128(u));
+            }
+        }
+        return Err(());
+    }
+    // At least one operand is `EvalVal::UInt` (`> i128::MAX`); handle unsigned + signed offsets.
+    match (lv, rv) {
+        (a, b) if to_u128(a).is_some() && to_u128(b).is_some() => {
+            let au = to_u128(a).unwrap();
+            let bu = to_u128(b).unwrap();
+            match op {
+                BinOp::Add => au.checked_add(bu).map(eval_from_u128).ok_or(()),
+                BinOp::Sub => {
+                    if au >= bu {
+                        Ok(eval_from_u128(au - bu))
+                    } else {
+                        let diff = bu - au;
+                        if diff == (1u128 << 127) {
+                            Ok(EvalVal::Int(i128::MIN))
+                        } else {
+                            i128::try_from(diff)
+                                .ok()
+                                .map(|d| EvalVal::Int(-d))
+                                .ok_or(())
+                        }
+                    }
+                }
+                BinOp::Mul => au.checked_mul(bu).map(eval_from_u128).ok_or(()),
+                BinOp::Div => au.checked_div(bu).map(eval_from_u128).ok_or(()),
+                BinOp::Rem => au.checked_rem(bu).map(eval_from_u128).ok_or(()),
+                _ => unreachable!(),
+            }
+        }
+        (EvalVal::UInt(au), EvalVal::Int(b)) if *b < 0 => {
+            let mag = b.unsigned_abs();
+            match op {
+                BinOp::Add => {
+                    if *au >= mag {
+                        Ok(eval_from_u128(*au - mag))
+                    } else {
+                        Err(())
+                    }
+                }
+                BinOp::Sub => au.checked_add(mag).map(eval_from_u128).ok_or(()),
+                _ => Err(()),
+            }
+        }
+        (EvalVal::Int(a), EvalVal::UInt(bu)) if *a < 0 => {
+            let mag = a.unsigned_abs();
+            match op {
+                BinOp::Add => {
+                    if *bu >= mag {
+                        Ok(eval_from_u128(*bu - mag))
+                    } else {
+                        let diff = mag - *bu;
+                        if diff == (1u128 << 127) {
+                            Ok(EvalVal::Int(i128::MIN))
+                        } else {
+                            i128::try_from(diff)
+                                .ok()
+                                .map(|d| EvalVal::Int(-d))
+                                .ok_or(())
+                        }
+                    }
+                }
+                _ => Err(()),
+            }
+        }
+        _ => Err(()),
+    }
+}
+
 fn eval_expr(expr: &Expr, env: &BTreeMap<String, EvalVal>) -> Result<EvalVal, ()> {
     match expr {
         Expr::Int(n) => Ok(EvalVal::Int(*n)),
+        Expr::UInt(u) => Ok(eval_from_u128(*u)),
         Expr::Str(s) => Ok(EvalVal::Str(s.clone())),
         Expr::Bool(b) => Ok(EvalVal::Bool(*b)),
         Expr::Null => Ok(EvalVal::Null),
@@ -967,6 +1139,7 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, EvalVal>) -> Result<EvalVal, ()
         },
         Expr::Neg(inner) => match eval_expr(inner, env)? {
             EvalVal::Int(n) => n.checked_neg().map(EvalVal::Int).ok_or(()),
+            EvalVal::UInt(u) if u == (1u128 << 127) => Ok(EvalVal::Int(i128::MIN)),
             _ => Err(()),
         },
         Expr::Bin(BinOp::And, l, r) => match eval_expr(l, env)? {
@@ -991,37 +1164,26 @@ fn eval_expr(expr: &Expr, env: &BTreeMap<String, EvalVal>) -> Result<EvalVal, ()
             match op {
                 BinOp::Eq => Ok(EvalVal::Bool(lv == rv)),
                 BinOp::Ne => Ok(EvalVal::Bool(lv != rv)),
-                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => match (lv, rv) {
-                    (EvalVal::Int(a), EvalVal::Int(b)) => Ok(EvalVal::Bool(match op {
-                        BinOp::Lt => a < b,
-                        BinOp::Le => a <= b,
-                        BinOp::Gt => a > b,
-                        BinOp::Ge => a >= b,
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    let ord = match (&lv, &rv) {
+                        (EvalVal::Int(a), EvalVal::Int(b)) => a.cmp(b),
+                        (EvalVal::UInt(a), EvalVal::UInt(b)) => a.cmp(b),
+                        (EvalVal::Int(_), EvalVal::UInt(_)) => std::cmp::Ordering::Less,
+                        (EvalVal::UInt(_), EvalVal::Int(_)) => std::cmp::Ordering::Greater,
+                        (EvalVal::Str(a), EvalVal::Str(b)) => a.cmp(b),
+                        _ => return Err(()),
+                    };
+                    Ok(EvalVal::Bool(match op {
+                        BinOp::Lt => ord.is_lt(),
+                        BinOp::Le => ord.is_le(),
+                        BinOp::Gt => ord.is_gt(),
+                        BinOp::Ge => ord.is_ge(),
                         _ => unreachable!(),
-                    })),
-                    (EvalVal::Str(a), EvalVal::Str(b)) => Ok(EvalVal::Bool(match op {
-                        BinOp::Lt => a < b,
-                        BinOp::Le => a <= b,
-                        BinOp::Gt => a > b,
-                        BinOp::Ge => a >= b,
-                        _ => unreachable!(),
-                    })),
-                    _ => Err(()),
-                },
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => match (lv, rv) {
-                    (EvalVal::Int(a), EvalVal::Int(b)) => {
-                        let res = match op {
-                            BinOp::Add => a.checked_add(b),
-                            BinOp::Sub => a.checked_sub(b),
-                            BinOp::Mul => a.checked_mul(b),
-                            BinOp::Div => a.checked_div(b),
-                            BinOp::Rem => a.checked_rem(b),
-                            _ => unreachable!(),
-                        };
-                        res.map(EvalVal::Int).ok_or(())
-                    }
-                    _ => Err(()),
-                },
+                    }))
+                }
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                    eval_int_bin(*op, &lv, &rv)
+                }
                 BinOp::And | BinOp::Or => unreachable!(),
             }
         }
@@ -1527,14 +1689,21 @@ impl CompiledRuleSet {
             }
         }
 
-        // 3. Build writes (`put` and `delete`).
+        // 3. Build writes (`put` and `delete`), rejecting duplicate `(table, key)`
+        //    mutations within a single command so two puts evaluated against the
+        //    pre-state snapshot can never clobber each other (`DMB-04`).
         let mut writes = Vec::with_capacity(rule.puts.len() + rule.deletes.len());
+        let mut seen_writes: std::collections::HashSet<(u8, Vec<u8>)> =
+            std::collections::HashSet::with_capacity(rule.puts.len() + rule.deletes.len());
         for put in &rule.puts {
             let Ok(kv) = eval_expr(&put.key, &env) else {
                 return invalid();
             };
             let mut kb = Vec::new();
             if encode_eval_val(&put.key_ty, &kv, &mut kb).is_err() {
+                return invalid();
+            }
+            if !seen_writes.insert((put.table_tag, kb.clone())) {
                 return invalid();
             }
             let mut vb = Vec::new();
@@ -1558,6 +1727,9 @@ impl CompiledRuleSet {
             };
             let mut kb = Vec::new();
             if encode_eval_val(&del.key_ty, &kv, &mut kb).is_err() {
+                return invalid();
+            }
+            if !seen_writes.insert((del.table_tag, kb.clone())) {
                 return invalid();
             }
             writes.push(DynamicWrite::Delete {

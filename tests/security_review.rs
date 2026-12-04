@@ -72,7 +72,10 @@ fn refused_expired_keys_do_not_bypass_disk_limit_or_rotate_logs() {
     options.limits.max_rows = Some(1);
     options.limits.max_request_ids = Some(1);
     let db: Engine<App> = Engine::open(&dir, options).unwrap();
-    assert!(db.stats().full, "the disk limit applies immediately on open");
+    assert!(
+        db.stats().full,
+        "the disk limit applies immediately on open"
+    );
 
     let old = now_ms() - 3_600_000;
     let credit = Command::Credit {
@@ -167,10 +170,20 @@ fn files_and_backups_are_owner_only() {
 
     for dir in [&dir, &backup] {
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(dir) & 0o077, 0, "dir {} is group/world accessible", dir.display());
+        assert_eq!(
+            mode(dir) & 0o077,
+            0,
+            "dir {} is group/world accessible",
+            dir.display()
+        );
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            assert_eq!(mode(&path) & 0o077, 0, "file {} is group/world accessible", path.display());
+            assert_eq!(
+                mode(&path) & 0o077,
+                0,
+                "file {} is group/world accessible",
+                path.display()
+            );
         }
     }
     fs::remove_dir_all(&dir).unwrap();

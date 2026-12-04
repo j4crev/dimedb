@@ -1325,9 +1325,9 @@ fn main() -> Result<(), Error> {
             "tigerbeetle" => Backend::Tiger(Arc::new(
                 Tiger::connect(socket, connections, writers).await?,
             )),
-            "spacetimedb" => Backend::Spacetime(Arc::new(
-                Spacetime::connect(socket, connections).await?,
-            )),
+            "spacetimedb" => {
+                Backend::Spacetime(Arc::new(Spacetime::connect(socket, connections).await?))
+            }
             other => return Err(format!("unknown backend {other}").into()),
         })
     })?;

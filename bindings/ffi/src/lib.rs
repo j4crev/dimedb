@@ -148,7 +148,9 @@ fn run_guarded(
         }
         Ok(Ok(None)) => 0,
         Ok(Err(e)) => unsafe { write_err(e, out_ptr, out_len) },
-        Err(_) => unsafe { write_err("internal panic in dimedb-ffi".to_string(), out_ptr, out_len) },
+        Err(_) => unsafe {
+            write_err("internal panic in dimedb-ffi".to_string(), out_ptr, out_len)
+        },
     }
 }
 
@@ -291,7 +293,13 @@ pub unsafe extern "C" fn dimedb_open(
             std::ptr::null_mut()
         }
         Err(_) => {
-            unsafe { write_err("internal panic in dimedb_open".to_string(), err_ptr, err_len) };
+            unsafe {
+                write_err(
+                    "internal panic in dimedb_open".to_string(),
+                    err_ptr,
+                    err_len,
+                )
+            };
             std::ptr::null_mut()
         }
     }
@@ -363,7 +371,13 @@ pub unsafe extern "C" fn dimedb_close(
     match res {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => unsafe { write_err(e, err_ptr, err_len) },
-        Err(_) => unsafe { write_err("internal panic in dimedb_close".to_string(), err_ptr, err_len) },
+        Err(_) => unsafe {
+            write_err(
+                "internal panic in dimedb_close".to_string(),
+                err_ptr,
+                err_len,
+            )
+        },
     }
 }
 
@@ -489,7 +503,8 @@ pub unsafe extern "C" fn dimedb_poll_completions(
         buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
         for (tag, outcome) in items {
             let val = engine.outcome_to_json(outcome);
-            let json_bytes = serde_json::to_vec(&val).unwrap_or_else(|_| b"{\"outcome\":\"unknown\"}".to_vec());
+            let json_bytes =
+                serde_json::to_vec(&val).unwrap_or_else(|_| b"{\"outcome\":\"unknown\"}".to_vec());
             buf.extend_from_slice(&tag.to_le_bytes());
             buf.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
             buf.extend_from_slice(&json_bytes);
@@ -755,7 +770,13 @@ pub unsafe extern "C" fn dimedb_stats(
     })) {
         Ok(Ok(val)) => unsafe { write_json(&val, out_ptr, out_len) },
         Ok(Err(e)) => unsafe { write_err(e, out_ptr, out_len) },
-        Err(_) => unsafe { write_err("internal panic in dimedb_stats".to_string(), out_ptr, out_len) },
+        Err(_) => unsafe {
+            write_err(
+                "internal panic in dimedb_stats".to_string(),
+                out_ptr,
+                out_len,
+            )
+        },
     }
 }
 
@@ -821,7 +842,11 @@ mod tests {
                 &mut out_len,
             )
         };
-        assert!(!handle.is_null(), "open error: {}", take_string(out_ptr, out_len));
+        assert!(
+            !handle.is_null(),
+            "open error: {}",
+            take_string(out_ptr, out_len)
+        );
 
         // Non-blocking submit + poll_completions
         let cmd = b"CreateAccount";
@@ -852,7 +877,10 @@ mod tests {
         assert_eq!(tag, 42);
         let jlen = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
         let outcome: JsonValue = serde_json::from_slice(&raw[16..16 + jlen]).unwrap();
-        assert_eq!(outcome, json!({ "outcome": "done", "reply": { "kind": "Ok" } }));
+        assert_eq!(
+            outcome,
+            json!({ "outcome": "done", "reply": { "kind": "Ok" } })
+        );
         unsafe { dimedb_free_buf(out_ptr, out_len) };
 
         // Point read

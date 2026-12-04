@@ -30,14 +30,19 @@ fn trimmed_prefix_len(bytes: &[u8]) -> usize {
 }
 
 fn create_dir_private(path: &Path) -> io::Result<()> {
-    if path.exists() {
-        return Ok(());
+    if !path.exists() {
+        let mut b = DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        b.mode(0o700);
+        b.create(path)?;
     }
-    let mut b = DirBuilder::new();
-    b.recursive(true);
     #[cfg(unix)]
-    b.mode(0o700);
-    b.create(path)
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
 }
 
 fn write_file_durable(path: &Path, content: &[u8], logical_len: u64) -> io::Result<()> {
@@ -205,25 +210,44 @@ pub fn unpack_into_dir_with_extras(
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated file name"))?;
         let name = std::str::from_utf8(name_b)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 filename"))?;
+        const MAX_SNAPSHOT_LOGICAL_LEN: u64 = 16 * (1 << 30);
+        const MAX_SPARSE_TAIL: u64 = 1 << 30;
         let (logical_len, content_len) = if v2 {
-            let logical = r
-                .u64()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated logical len"))?;
-            let stored = r
-                .u64()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated stored len"))?;
-            if stored > logical {
+            let logical = r.u64().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "truncated logical len")
+            })?;
+            let stored = r.u64().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "truncated stored len")
+            })?;
+            if stored > logical
+                || logical > MAX_SNAPSHOT_LOGICAL_LEN
+                || logical - stored > MAX_SPARSE_TAIL
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "snapshot stored length exceeds logical length",
+                    "invalid snapshot entry logical/stored length",
                 ));
             }
-            (logical, usize::try_from(stored).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file too large"))?)
+            (
+                logical,
+                usize::try_from(stored)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file too large"))?,
+            )
         } else {
             let stored = r
                 .u64()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated file len"))?;
-            (stored, usize::try_from(stored).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file too large"))?)
+            if stored > MAX_SNAPSHOT_LOGICAL_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid snapshot entry length",
+                ));
+            }
+            (
+                stored,
+                usize::try_from(stored)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file too large"))?,
+            )
         };
         let content = r
             .take(content_len)
@@ -253,6 +277,7 @@ pub fn unpack_into_dir_with_extras(
             || name.starts_with('@')
             || name.contains('/')
             || name.contains('\\')
+            || name.contains('\0')
             || name == "."
             || name == ".."
             || name == "LOCK"
@@ -336,4 +361,53 @@ pub fn unpack_into_dir_with_extras(
     }
 
     Ok((rules_wasm, app_snapshot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dimedb::disk::{Dir, FileDir};
+
+    #[test]
+    fn rejects_excessive_sparse_tail_and_traversal_filenames() {
+        let tmp = std::env::temp_dir().join(format!("dimedb-snap-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Snapshot entry claiming 4 GiB logical_len with 0 stored bytes (> 1 GiB sparse cap).
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&SNAP_MAGIC_V2);
+        put_u32(&mut buf, 1);
+        let name = b"log.000001";
+        put_u32(&mut buf, name.len() as u32);
+        buf.extend_from_slice(name);
+        put_u64(&mut buf, 4 * (1 << 30));
+        put_u64(&mut buf, 0);
+        let crc = crc32c::crc32c(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+
+        let err = unpack_into_dir_with_extras(&buf, &tmp).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 2. `FileDir` rejects `..` and `/` path traversal in all file operations.
+        let fdir = FileDir::open(&tmp).unwrap();
+        assert_eq!(
+            fdir.create("../escape").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            fdir.open("sub/escape").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            fdir.remove("..").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            fdir.rename("a", "../b").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

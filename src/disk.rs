@@ -81,6 +81,11 @@ impl FileDir {
             .map(Path::to_path_buf)
             .collect();
         DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        }
         for created in &missing {
             sync_parent(created)?;
         }
@@ -116,10 +121,27 @@ pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
     }
 }
 
+fn check_flat_name(name: &str) -> io::Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid flat directory entry name `{name}`"),
+        ));
+    }
+    Ok(())
+}
+
 impl Dir for FileDir {
     type File = FileDisk;
 
     fn create(&self, name: &str) -> io::Result<FileDisk> {
+        check_flat_name(name)?;
         match self.remove(name) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -134,6 +156,7 @@ impl Dir for FileDir {
     }
 
     fn open(&self, name: &str) -> io::Result<FileDisk> {
+        check_flat_name(name)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -142,10 +165,13 @@ impl Dir for FileDir {
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        check_flat_name(from)?;
+        check_flat_name(to)?;
         fs::rename(self.path.join(from), self.path.join(to))
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
+        check_flat_name(name)?;
         fs::remove_file(self.path.join(name))
     }
 
@@ -327,9 +353,7 @@ impl Dir for ReadOnlyDir {
     }
 
     fn open(&self, name: &str) -> io::Result<ReadOnlyDisk> {
-        let file = OpenOptions::new()
-            .read(true)
-            .open(self.path.join(name))?;
+        let file = OpenOptions::new().read(true).open(self.path.join(name))?;
         Ok(ReadOnlyDisk(file))
     }
 

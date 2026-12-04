@@ -227,8 +227,7 @@ type Share<'a, R> = Vec<(u64, &'a mut [Table<R>])>;
 
 /// Disk-backed loader invoked on cold Bloom-filter hits to recover the full
 /// [`Recorded`] entry from `ids-*` (or not-yet-indexed `log-*`) files.
-pub type IdLoader<R> =
-    Arc<dyn Fn(u128) -> Result<Option<Recorded<R>>, OpenError> + Send + Sync>;
+pub type IdLoader<R> = Arc<dyn Fn(u128) -> Result<Option<Recorded<R>>, OpenError> + Send + Sync>;
 
 /// Cache-line-blocked Bloom filter: 512-bit (64-byte) blocks, 8 bits per key
 /// (one per `u64` lane), sized at 16 bits/key (2.0 bytes/ID, ~0.09% FPR,
@@ -606,9 +605,7 @@ impl<R> Ids<R> {
             self.groups.insert(
                 group,
                 Group::Hot {
-                    tables: (0..tables)
-                        .map(|_| HashMap::with_hasher(hasher))
-                        .collect(),
+                    tables: (0..tables).map(|_| HashMap::with_hasher(hasher)).collect(),
                     len: 0,
                     max_seq: 0,
                 },
@@ -1570,7 +1567,10 @@ fn current_schema<P: Program>() -> StoredSchema {
     }
 }
 
-fn verify_schema<P: Program>(stored: &StoredSchema, current: &StoredSchema) -> Result<(), OpenError> {
+fn verify_schema<P: Program>(
+    stored: &StoredSchema,
+    current: &StoredSchema,
+) -> Result<(), OpenError> {
     if stored.version > current.version {
         return Err(later::<P>("the schema", stored.version));
     }
@@ -1713,8 +1713,7 @@ impl<F: Disk> StreamDisk<F> {
         if !self.first_ready {
             let room = BLOCK - self.first_len;
             let take = room.min(data.len());
-            self.first_block[self.first_len..self.first_len + take]
-                .copy_from_slice(&data[..take]);
+            self.first_block[self.first_len..self.first_len + take].copy_from_slice(&data[..take]);
             self.first_len += take;
             data = &data[take..];
             if self.first_len == BLOCK {
@@ -2001,7 +2000,12 @@ fn write_id_file<P: Program, D: Dir>(
     faults: Faults,
 ) -> io::Result<()> {
     let file = dir.create("ids.tmp")?;
-    ids.write_to(file, generation, P::runtime_version(), !faults.id_file_no_flush)?;
+    ids.write_to(
+        file,
+        generation,
+        P::runtime_version(),
+        !faults.id_file_no_flush,
+    )?;
     dir.rename("ids.tmp", &ids_name(generation))
 }
 
@@ -2033,13 +2037,9 @@ fn parse_id_header(head: &[u8], generation: u64, file_len: u64) -> Result<IdHead
         Some(m) if m == LEGACY_IDS_MAGIC_V2 => false,
         _ => return Err(damaged()),
     };
-    let (Some(oldest), Some(newest), Some(count), Some(body_len), Some(Ok(version))) = (
-        oldest,
-        newest,
-        count,
-        body_len,
-        version.map(u32::try_from),
-    ) else {
+    let (Some(oldest), Some(newest), Some(count), Some(body_len), Some(Ok(version))) =
+        (oldest, newest, count, body_len, version.map(u32::try_from))
+    else {
         return Err(damaged());
     };
     if g != Some(generation) || crc != Some(crc32c::crc32c(&head[..IDS_HEADER - 4])) {
@@ -2056,10 +2056,7 @@ fn parse_id_header(head: &[u8], generation: u64, file_len: u64) -> Result<IdHead
     })
 }
 
-fn read_id_header_from_file(
-    file: &mut impl Disk,
-    generation: u64,
-) -> Result<IdHeader, OpenError> {
+fn read_id_header_from_file(file: &mut impl Disk, generation: u64) -> Result<IdHeader, OpenError> {
     let damaged = || OpenError::Corrupt(format!("ID file {generation} is damaged"));
     let file_len = file.len()?;
     if file_len < IDS_HEADER as u64 {
@@ -2327,11 +2324,18 @@ fn load_state<P: Program, D: Dir>(
     manifest: &Manifest,
     state: &mut P::State,
 ) -> Result<(), OpenError> {
-    if let Some(file) = manifest.files.iter().find(|f| f.version > P::runtime_version()) {
+    if let Some(file) = manifest
+        .files
+        .iter()
+        .find(|f| f.version > P::runtime_version())
+    {
         return Err(later::<P>(&file.name(), file.version));
     }
     // An earlier version's state is read only as one whole.
-    if let Some(file) = manifest.files.iter().find(|f| f.version != P::runtime_version())
+    if let Some(file) = manifest
+        .files
+        .iter()
+        .find(|f| f.version != P::runtime_version())
         && (manifest.files.len() > 1 || !file.whole)
     {
         return Err(not_closed(&file.name(), file.version));
@@ -2441,7 +2445,10 @@ fn find_in_id_file_cached<P: Program, D: Dir>(
     let end = head
         .body_len
         .checked_add(IDS_HEADER as u64)
-        .filter(|&end| end.checked_add(4).is_some_and(|total| total <= head.file_len))
+        .filter(|&end| {
+            end.checked_add(4)
+                .is_some_and(|total| total <= head.file_len)
+        })
         .ok_or_else(damaged)?;
     let expected_len = end
         .checked_add(4)
@@ -2582,8 +2589,7 @@ fn find_in_id_file_cached<P: Program, D: Dir>(
         };
         let raw_reply = br.take(reply_len as usize).ok_or_else(damaged)?;
         if id == request_id {
-            let reply =
-                decode_reply_exact::<P>(raw_reply, head.version).ok_or_else(unreadable)?;
+            let reply = decode_reply_exact::<P>(raw_reply, head.version).ok_or_else(unreadable)?;
             return Ok(Some(Recorded {
                 command_hash,
                 seq,
@@ -3042,10 +3048,7 @@ pub(crate) fn open_with_scope<P: Program, D: Dir + Clone + Send + Sync + 'static
                     |id| {
                         !forget_ids
                             && key_time(id) >= horizon
-                            && (key_time(id) / s)
-                                .saturating_add(1)
-                                .saturating_mul(s)
-                                > hot_cutoff
+                            && (key_time(id) / s).saturating_add(1).saturating_mul(s) > hot_cutoff
                     },
                     |id, recorded| {
                         if forget_ids || key_time(id) < horizon {
@@ -3093,9 +3096,7 @@ pub(crate) fn open_with_scope<P: Program, D: Dir + Clone + Send + Sync + 'static
                             g,
                             |_| !forget_ids,
                             |id, recorded| {
-                                if !forget_ids
-                                    && let Some(recorded) = recorded
-                                {
+                                if !forget_ids && let Some(recorded) = recorded {
                                     insert(id, recorded);
                                 }
                             },
@@ -3362,8 +3363,7 @@ impl<D: Dir> Store<D> {
         if !self.log.fits(payload_len) {
             self.rotate(first_seq)?;
         }
-        self.log
-            .append_in_place(first_seq, count, frame, time_ms)?;
+        self.log.append_in_place(first_seq, count, frame, time_ms)?;
         self.stored_ms = self.stored_ms.max(time_ms);
         Ok(())
     }
@@ -3498,10 +3498,15 @@ fn read_closed_logs<P: Program, D: Dir>(
     for g in logs.clone() {
         let file = dir.open(&log_name(g))?;
         let mut ids = IdFile::new();
-        let (next, log_time) =
-            Log::scan_ids::<P>(file, faults, g, seq + 1, |entry_seq, req_id, cmd_hash, reply| {
+        let (next, log_time) = Log::scan_ids::<P>(
+            file,
+            faults,
+            g,
+            seq + 1,
+            |entry_seq, req_id, cmd_hash, reply| {
                 ids.push_raw(req_id, cmd_hash, entry_seq, reply);
-            })?;
+            },
+        )?;
         seq = next - 1;
         time_ms = time_ms.max(log_time);
         write_id_file::<P, D>(dir, g, &mut ids, faults)?;
@@ -3671,8 +3676,8 @@ impl<P: Program> Slicer<P> {
         let tags = P::State::TAGS;
         let new = last.files.is_empty();
         // The files are another version's, or of other tables.
-        let changed =
-            !new && (last.tags != tags || last.files.iter().any(|f| f.version != P::runtime_version()));
+        let changed = !new
+            && (last.tags != tags || last.files.iter().any(|f| f.version != P::runtime_version()));
         // This many logs behind, a share would be every row anyway. A pass that
         // takes longer has rows added faster than it was thought.
         let behind = generation.saturating_sub(last.generation) >= policy.pass_logs;
@@ -4185,7 +4190,10 @@ pub fn read_raw_database<D: Dir>(dir: &D) -> Result<RawDatabase, OpenError> {
 /// touching snapshot (`slice-*` / `whole-*`) files, skipping older logs whose
 /// successor already starts at or before `after_seq + 1`, and tolerating
 /// concurrent `prune()` removals.
-pub fn read_raw_logs_from<D: Dir>(dir: &D, after_seq: u64) -> Result<Vec<log::RawFrame>, OpenError> {
+pub fn read_raw_logs_from<D: Dir>(
+    dir: &D,
+    after_seq: u64,
+) -> Result<Vec<log::RawFrame>, OpenError> {
     let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     let want_seq = after_seq.saturating_add(1);
     'retry: for attempt in 0..4 {
@@ -4682,10 +4690,8 @@ mod tests {
         use crate::app::{App, Reply};
         use crate::disk::FileDir;
 
-        let path = std::env::temp_dir().join(format!(
-            "dimedb-test-dimeids3-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("dimedb-test-dimeids3-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         let dir = FileDir::open(&path).unwrap();
@@ -4707,9 +4713,10 @@ mod tests {
         // Verify exact hits across first, middle, block-boundary, and last IDs.
         for i in [0, 1, 50, 77, 511, 512, 1499, 2500, N - 2, N - 1] {
             let req = id_of(10_000 + (i / 10), i * 2);
-            let got = find_recorded_with_cache::<App, _>(&dir, req, Faults::default(), Some(&cache))
-                .unwrap()
-                .expect("record must exist");
+            let got =
+                find_recorded_with_cache::<App, _>(&dir, req, Faults::default(), Some(&cache))
+                    .unwrap()
+                    .expect("record must exist");
             assert_eq!(got.seq, i + 1);
             assert_eq!(got.command_hash, u128::from(i) * 13);
             assert_eq!(got.reply, Reply::Balance(i));
@@ -4764,10 +4771,8 @@ mod tests {
         use crate::app::{App, Reply};
         use crate::disk::FileDir;
 
-        let path = std::env::temp_dir().join(format!(
-            "dimedb-test-dimeids2-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("dimedb-test-dimeids2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         let dir = FileDir::open(&path).unwrap();
@@ -4795,13 +4800,18 @@ mod tests {
         std::fs::write(path.join(ids_name(0)), &out).unwrap();
 
         let mut read_count = 0;
-        read_id_file_with::<App, _>(&dir, 0, |_| true, |id, rec| {
-            let rec = rec.unwrap();
-            assert_eq!(id, req);
-            assert_eq!(rec.seq, 42);
-            assert_eq!(rec.reply, Reply::Balance(777));
-            read_count += 1;
-        })
+        read_id_file_with::<App, _>(
+            &dir,
+            0,
+            |_| true,
+            |id, rec| {
+                let rec = rec.unwrap();
+                assert_eq!(id, req);
+                assert_eq!(rec.seq, 42);
+                assert_eq!(rec.reply, Reply::Balance(777));
+                read_count += 1;
+            },
+        )
         .unwrap();
         assert_eq!(read_count, 1);
 
@@ -4817,17 +4827,17 @@ mod tests {
     fn stream_disk_matches_sealed_across_block_boundaries() {
         use crate::disk::FileDir;
 
-        let path = std::env::temp_dir().join(format!(
-            "dimedb-test-stream-disk-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("dimedb-test-stream-disk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         let dir = FileDir::open(&path).unwrap();
 
         // Exercise empty, sub-block, exact-block CRC split (4076, 4078, 4080),
         // and multi-block (> STREAM_BUF) payloads.
-        for body_len in [0usize, 1, 17, 4075, 4076, 4077, 4078, 4080, 4081, 10_000, 300_000] {
+        for body_len in [
+            0usize, 1, 17, 4075, 4076, 4077, 4078, 4080, 4081, 10_000, 300_000,
+        ] {
             let body: Vec<u8> = (0..body_len).map(|i| (i * 31 + 7) as u8).collect();
             let mut expected = sealed(STATE_MAGIC);
             expected.extend_from_slice(&body);
