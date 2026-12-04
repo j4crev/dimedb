@@ -78,6 +78,14 @@ pub type RuleCompiler<P> = Arc<dyn Fn(&[u8]) -> Result<Checker<P>, String> + Sen
 /// Callback invoked on every node when a [`RaftPayload::AppBlob`] entry commits at `raft_index`.
 pub type AppBlobHandler = Arc<dyn Fn(u64, &[u8]) + Send + Sync>;
 
+/// Callback invoked on the leader at snapshot time to export a companion
+/// state-machine snapshot (e.g. a `rodedb` CoW snapshot in Single-Cluster Mode).
+pub type AppSnapshotExporter = Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// Callback invoked on a lagging follower during Raft `InstallSnapshot` to
+/// atomically install the companion state-machine snapshot before advancing Raft state.
+pub type AppSnapshotInstaller = Arc<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync>;
+
 /// Configuration for [`ConsensusNode::open`].
 #[derive(Clone)]
 pub struct ClusterConfig<P: Program> {
@@ -106,6 +114,10 @@ pub struct ClusterConfig<P: Program> {
     pub rule_compiler: Option<RuleCompiler<P>>,
     /// Optional handler invoked atomically on every node when a `RaftPayload::AppBlob` commits.
     pub on_app_blob: Option<AppBlobHandler>,
+    /// Optional callback exporting companion application state (e.g. `rodedb`) into `InstallSnapshot`.
+    pub on_export_app_snapshot: Option<AppSnapshotExporter>,
+    /// Optional callback installing companion application state (e.g. `rodedb`) on `InstallSnapshot`.
+    pub on_install_app_snapshot: Option<AppSnapshotInstaller>,
     /// Optional initial checker (e.g. initial Wasm rules) to install on startup
     /// if no persisted `raft/rules.wasm` exists yet.
     pub initial_rules_wasm: Option<Vec<u8>>,
@@ -133,6 +145,8 @@ impl<P: Program> ClusterConfig<P> {
             options: Options::default(),
             rule_compiler: None,
             on_app_blob: None,
+            on_export_app_snapshot: None,
+            on_install_app_snapshot: None,
             initial_rules_wasm: None,
             scope: None,
         }
@@ -648,6 +662,8 @@ impl<P: Program> ConsensusNode<P> {
             let compact_threshold = cfg.compact_threshold;
             let rule_compiler = cfg.rule_compiler.clone();
             let on_app_blob = cfg.on_app_blob.clone();
+            let on_export_app_snapshot = cfg.on_export_app_snapshot.clone();
+            let on_install_app_snapshot = cfg.on_install_app_snapshot.clone();
             let raft_dir_path = raft_dir_path.clone();
             thread::Builder::new()
                 .name(format!("dimedb-raft-{}", cfg.node_id))
@@ -661,6 +677,8 @@ impl<P: Program> ConsensusNode<P> {
                         active_wasm,
                         rule_compiler,
                         on_app_blob,
+                        on_export_app_snapshot,
+                        on_install_app_snapshot,
                         raft_dir_path,
                         options,
                         tick_interval,
@@ -930,6 +948,25 @@ impl<P: Program> ConsensusNode<P> {
         rx.recv().map_err(|_| CallError::Stopped)?
     }
 
+    /// Async counterpart to [`Self::propose_app_blob`].
+    pub fn propose_app_blob_async(&self, bytes: Vec<u8>) -> ConsensusPending<Result<u64, CallError>> {
+        let slot = Slot::new();
+        if self.is_stopped() {
+            slot.resolve(Err(CallError::Stopped));
+        } else if self
+            .shared
+            .events
+            .try_push_client(ClientReq::ProposeAppBlob {
+                bytes,
+                reply: ReplyTarget::Async(slot.clone()),
+            })
+            .is_err()
+        {
+            slot.resolve(Err(CallError::Stopped));
+        }
+        ConsensusPending(slot)
+    }
+
     /// Single-Cluster Mode atomic multi-engine commit: judges `(request_id, command)`
     /// against `dimedb` and, if accepted, commits BOTH the `dimedb` batch AND `app_blob`
     /// (e.g. a `rodedb` `ReplicationFrame`) inside a single `RaftPayload::MultiCommit` entry.
@@ -953,6 +990,32 @@ impl<P: Program> ConsensusNode<P> {
             })
             .map_err(|_| CallError::Stopped)?;
         rx.recv().map_err(|_| CallError::Stopped)?
+    }
+
+    /// Async counterpart to [`Self::propose_multi_commit`].
+    pub fn propose_multi_commit_async(
+        &self,
+        request_id: u128,
+        command: P::Command,
+        app_blob: Vec<u8>,
+    ) -> ConsensusPending<Result<(u64, Outcome<P::Reply>), CallError>> {
+        let slot = Slot::new();
+        if self.is_stopped() {
+            slot.resolve(Err(CallError::Stopped));
+        } else if self
+            .shared
+            .events
+            .try_push_client(ClientReq::ProposeMultiCommit {
+                request_id,
+                command,
+                app_blob,
+                reply: ReplyTarget::Async(slot.clone()),
+            })
+            .is_err()
+        {
+            slot.resolve(Err(CallError::Stopped));
+        }
+        ConsensusPending(slot)
     }
 
     /// Initiates a graceful leadership transfer to a caught-up follower (e.g.
@@ -1232,6 +1295,8 @@ fn raft_loop<P: Program>(
     mut active_wasm: Option<Vec<u8>>,
     rule_compiler: Option<RuleCompiler<P>>,
     on_app_blob: Option<AppBlobHandler>,
+    on_export_app_snapshot: Option<AppSnapshotExporter>,
+    on_install_app_snapshot: Option<AppSnapshotInstaller>,
     raft_dir_path: PathBuf,
     options: Options,
     tick_interval: Duration,
@@ -1301,9 +1366,9 @@ fn raft_loop<P: Program>(
                 pause_housekeeper(&shared, true);
                 let _pause_guard = HousePauseGuard(&shared);
 
-                let unpacked = snapshot::unpack_into_dir_with_rules(&snap.data, &shared.dir_path);
-                let unpacked_wasm = match unpacked {
-                    Ok(w) => w,
+                let unpacked = snapshot::unpack_into_dir_with_extras(&snap.data, &shared.dir_path);
+                let (unpacked_wasm, unpacked_app_snap) = match unpacked {
+                    Ok(pair) => pair,
                     Err(e) => {
                         eprintln!("dimedb-consensus: failed to unpack snapshot: {e}");
                         if let Ok(fin) = raft.finish_install_snapshot(&snap, false) {
@@ -1315,6 +1380,19 @@ fn raft_loop<P: Program>(
                         return false;
                     }
                 };
+                if let (Some(app_snap), Some(installer)) =
+                    (unpacked_app_snap.as_deref(), on_install_app_snapshot.as_ref())
+                    && let Err(e) = installer(app_snap)
+                {
+                    eprintln!("dimedb-consensus: failed to install companion app snapshot: {e}");
+                    if let Ok(fin) = raft.finish_install_snapshot(&snap, false) {
+                        for (dst, msg) in fin.messages {
+                            outbound.send(dst, msg);
+                        }
+                    }
+                    shared.stopped.store(true, Ordering::Release);
+                    return false;
+                }
                 let new_seq = match store::open_for_consensus::<P, FileDir>(
                     shared.file_dir.clone(),
                     options.log_size,
@@ -1570,6 +1648,20 @@ fn raft_loop<P: Program>(
                     let snap_term = *last_applied_term;
                     let snap_seq = *applied_seq;
                     let wasm_copy = active_wasm.clone();
+                    let app_snap_copy = match on_export_app_snapshot.as_ref() {
+                        Some(exporter) => match exporter() {
+                            Ok(bytes) => Some(bytes),
+                            Err(e) => {
+                                notify_housekeeper(&shared, up_to_gen);
+                                pause_housekeeper(&shared, false);
+                                eprintln!(
+                                    "dimedb-consensus: failed to export companion app snapshot: {e}"
+                                );
+                                return true;
+                            }
+                        },
+                        None => None,
+                    };
                     let shared_bg = shared.clone();
                     if thread::Builder::new()
                         .name(format!("dimedb-raft-snap-{}", shared.node_id))
@@ -1578,6 +1670,7 @@ fn raft_loop<P: Program>(
                                 &shared_bg,
                                 up_to_gen,
                                 wasm_copy.as_deref(),
+                                app_snap_copy.as_deref(),
                             );
                             shared_bg.events.push_control(ControlEvent::SnapshotBuilt {
                                 last_included_index: snap_idx,
@@ -2448,6 +2541,7 @@ fn build_snapshot_bundle_bg<P: Program>(
     shared: &SharedState<P>,
     up_to_gen: u64,
     active_wasm: Option<&[u8]>,
+    app_snapshot: Option<&[u8]>,
 ) -> io::Result<Vec<u8>> {
     let tmp_dir = shared.dir_path.join("raft").join("snap_export.tmp");
     let copy_res = {
@@ -2462,7 +2556,7 @@ fn build_snapshot_bundle_bg<P: Program>(
         res
     };
     let packed = match copy_res {
-        Ok(_) => snapshot::pack_dir_with_rules(&tmp_dir, active_wasm),
+        Ok(_) => snapshot::pack_dir_with_extras(&tmp_dir, active_wasm, app_snapshot),
         Err(e) => Err(io::Error::other(e.to_string())),
     };
     let _ = std::fs::remove_dir_all(&tmp_dir);

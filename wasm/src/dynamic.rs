@@ -2247,7 +2247,8 @@ mod consensus_dynamic {
     use dimedb::Options;
     use dimedb::wire::Reader;
     use dimedb_consensus::{
-        CallError, ClusterConfig, ConsensusNode, NodeId, ReadConsistency, Role,
+        AppBlobHandler, AppSnapshotExporter, AppSnapshotInstaller, CallError, ClusterConfig,
+        ConsensusNode, NodeId, ReadConsistency, Role,
     };
     use serde_json::{Value as JsonValue, json};
 
@@ -2297,7 +2298,7 @@ mod consensus_dynamic {
     }
 
     /// Configuration for [`DynamicClusterNode::open`].
-    #[derive(Debug, Clone)]
+    #[derive(Clone)]
     pub struct DynamicClusterConfig {
         pub node_id: NodeId,
         pub listen_addr: String,
@@ -2307,6 +2308,39 @@ mod consensus_dynamic {
         pub election_timeout_ticks: u64,
         pub heartbeat_interval_ticks: u64,
         pub read_consistency: ReadConsistency,
+        /// Optional override for Raft log compaction threshold (defaults to `ClusterConfig`'s 1024).
+        pub compact_threshold: Option<u64>,
+        /// Optional callback invoked on every node when `RaftPayload::AppBlob` or `MultiCommit` commits.
+        pub on_app_blob: Option<AppBlobHandler>,
+        /// Optional callback exporting companion state (e.g. `rodedb`) into Raft `InstallSnapshot`.
+        pub on_export_app_snapshot: Option<AppSnapshotExporter>,
+        /// Optional callback installing companion state (e.g. `rodedb`) on Raft `InstallSnapshot`.
+        pub on_install_app_snapshot: Option<AppSnapshotInstaller>,
+    }
+
+    impl std::fmt::Debug for DynamicClusterConfig {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("DynamicClusterConfig")
+                .field("node_id", &self.node_id)
+                .field("listen_addr", &self.listen_addr)
+                .field("peers", &self.peers)
+                .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+                .field("tick_interval", &self.tick_interval)
+                .field("election_timeout_ticks", &self.election_timeout_ticks)
+                .field("heartbeat_interval_ticks", &self.heartbeat_interval_ticks)
+                .field("read_consistency", &self.read_consistency)
+                .field("compact_threshold", &self.compact_threshold)
+                .field("has_on_app_blob", &self.on_app_blob.is_some())
+                .field(
+                    "has_on_export_app_snapshot",
+                    &self.on_export_app_snapshot.is_some(),
+                )
+                .field(
+                    "has_on_install_app_snapshot",
+                    &self.on_install_app_snapshot.is_some(),
+                )
+                .finish()
+        }
     }
 
     /// Schema-driven, consensus-replicated dimeDB node with JSON command/read/lookup
@@ -2366,6 +2400,12 @@ mod consensus_dynamic {
             cfg.tick_interval = cluster.tick_interval;
             cfg.election_timeout_ticks = cluster.election_timeout_ticks;
             cfg.heartbeat_interval_ticks = cluster.heartbeat_interval_ticks;
+            if let Some(ct) = cluster.compact_threshold {
+                cfg.compact_threshold = ct;
+            }
+            cfg.on_app_blob = cluster.on_app_blob;
+            cfg.on_export_app_snapshot = cluster.on_export_app_snapshot;
+            cfg.on_install_app_snapshot = cluster.on_install_app_snapshot;
             cfg.options = options;
             cfg.scope = Some(make_scope_enter(codec.clone()));
             cfg.initial_rules_wasm = Some(wasm_bytes.map(|b| b.to_vec()).unwrap_or_default());
@@ -2448,6 +2488,72 @@ mod consensus_dynamic {
                 .swap_rules_async(wasm_bytes)
                 .await
                 .map_err(Into::into)
+        }
+
+        /// Replicates an opaque companion application blob (e.g. a `rodedb` `ReplicationFrame`)
+        /// atomically through this cluster's Raft log, returning the committed Raft log index.
+        pub fn propose_app_blob(&self, bytes: Vec<u8>) -> Result<u64, DynamicClusterError> {
+            self.node.propose_app_blob(bytes).map_err(Into::into)
+        }
+
+        /// Async counterpart to [`Self::propose_app_blob`].
+        pub async fn propose_app_blob_async(
+            &self,
+            bytes: Vec<u8>,
+        ) -> Result<u64, DynamicClusterError> {
+            self.node.propose_app_blob_async(bytes).await.map_err(Into::into)
+        }
+
+        /// Single-Cluster Mode atomic multi-engine commit: executes a `dimedb` command and,
+        /// if accepted, commits BOTH the `dimedb` mutation AND `app_blob` (e.g. a `rodedb`
+        /// `ReplicationFrame`) inside ONE `RaftPayload::MultiCommit` entry.
+        pub fn propose_multi_commit(
+            &self,
+            command_name: &str,
+            request_id: u128,
+            args: &JsonValue,
+            app_blob: Vec<u8>,
+        ) -> Result<(u64, JsonValue), DynamicClusterError> {
+            let cmd_bytes = encode_command(&self.schema, command_name, args)
+                .map_err(DynamicClusterError::Invalid)?;
+            let (raft_idx, outcome) = self.node.propose_multi_commit(
+                request_id,
+                DynamicCommand(cmd_bytes),
+                app_blob,
+            )?;
+            let json_out = outcome_to_json(
+                &self.schema,
+                self.codec.fallback_error_tag,
+                outcome,
+            );
+            Ok((raft_idx, json_out))
+        }
+
+        /// Async counterpart to [`Self::propose_multi_commit`].
+        pub async fn propose_multi_commit_async(
+            &self,
+            command_name: &str,
+            request_id: u128,
+            args: &JsonValue,
+            app_blob: Vec<u8>,
+        ) -> Result<(u64, JsonValue), DynamicClusterError> {
+            let cmd_bytes = encode_command(&self.schema, command_name, args)
+                .map_err(DynamicClusterError::Invalid)?;
+            let (raft_idx, outcome) = self
+                .node
+                .propose_multi_commit_async(request_id, DynamicCommand(cmd_bytes), app_blob)
+                .await?;
+            let json_out = outcome_to_json(
+                &self.schema,
+                self.codec.fallback_error_tag,
+                outcome,
+            );
+            Ok((raft_idx, json_out))
+        }
+
+        /// Runs a Raft `ReadIndex` barrier when `read_consistency == Linearizable` (no-op for `Local`).
+        pub async fn read_barrier_async(&self) -> Result<(), DynamicClusterError> {
+            self.ensure_read_barrier().await
         }
 
         /// Executes a named command through Raft consensus (RPO=0).
