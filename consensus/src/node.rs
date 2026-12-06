@@ -817,6 +817,12 @@ impl<P: Program> ConsensusNode<P> {
         f(&guard.state)
     }
 
+    /// Captures a wait-free immutable point-in-time snapshot of the locally
+    /// committed state (for node-local Copy-on-Write branching).
+    pub fn snapshot_local(&self) -> Arc<dimedb::core::Snapshot<P>> {
+        self.shared.published.snapshot()
+    }
+
     /// Subscribes to live committed WAL batches as this node applies them
     /// (fires on BOTH leaders and followers in strict Raft commit order).
     pub fn subscribe(&self) -> dimedb::feed::FeedSubscription<P> {

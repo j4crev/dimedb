@@ -1746,15 +1746,13 @@ impl CompiledRuleSet {
     }
 }
 
-/// Builds a tiered `Checker` that executes declarative `[commands.rule]` rules
-/// natively in Rust and falls back to `wasm_checker` for any command without a
-/// declarative rule.
-pub(crate) fn make_tiered_checker(
-    schema: Arc<DynamicSchema>,
+/// Builds a tiered `Checker` sharing a pre-compiled `Arc<CompiledRuleSet>`
+/// (zero-copy across forked branches).
+pub(crate) fn make_tiered_checker_shared(
+    ruleset: Arc<CompiledRuleSet>,
     mut wasm_checker: Option<Checker<DynamicProgram>>,
-) -> Result<Checker<DynamicProgram>, String> {
-    let ruleset = compile_rules(&schema)?;
-    Ok(Box::new(move |state, command: &DynamicCommand, now_ms| {
+) -> Checker<DynamicProgram> {
+    Box::new(move |state, command: &DynamicCommand, now_ms| {
         if let Some(&tag) = command.0.first()
             && let Some(rule) = ruleset.by_tag.get(&tag)
         {
@@ -1764,5 +1762,5 @@ pub(crate) fn make_tiered_checker(
             return wasm(state, command, now_ms);
         }
         Verdict::Reject(DynamicReply(vec![ruleset.invalid_reply_tag]))
-    }))
+    })
 }

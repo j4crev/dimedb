@@ -49,7 +49,9 @@
 extern crate self as dimedb;
 
 pub mod app;
-pub(crate) mod btree;
+pub mod branch;
+#[doc(hidden)]
+pub mod btree;
 pub mod core;
 pub mod disk;
 pub mod engine;
@@ -61,6 +63,7 @@ pub mod store;
 pub mod table;
 pub mod wire;
 
+pub use crate::branch::{Branch, BranchOptions};
 pub use crate::core::{Checker, Limits, Outcome, key_time};
 pub use crate::engine::{
     BackupError, Completion, Engine, Lookup, LookupError, Lookups, Options, Pending, Sink, Stopped,

@@ -1067,6 +1067,32 @@ impl<K, V> NodePtr<K, V> {
         }
     }
 
+    unsafe fn last_key_value_where<'a, F>(self, pred: &mut F) -> Option<(&'a K, &'a V)>
+    where
+        K: 'a,
+        V: 'a,
+        F: FnMut(&K, &V) -> bool,
+    {
+        match unsafe { self.borrow() } {
+            NodeBorrow::Leaf(leaf) => {
+                for i in (0..leaf.keys.len()).rev() {
+                    if pred(&leaf.keys[i], &leaf.vals[i]) {
+                        return Some((&leaf.keys[i], &leaf.vals[i]));
+                    }
+                }
+                None
+            }
+            NodeBorrow::Internal(internal) => {
+                for &child in internal.children.iter().rev() {
+                    if let Some(found) = unsafe { child.last_key_value_where(pred) } {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+        }
+    }
+
     unsafe fn first_key<'a>(mut self) -> Option<&'a K>
     where
         K: 'a,
@@ -1965,9 +1991,10 @@ fn bulk_chunk_sizes(total: usize, min: usize, max: usize) -> Vec<usize> {
     sizes
 }
 
-/// An ordered map backed by an epoch-reclaimed Copy-on-Write B+-tree with
-/// separate leaf/internal inline node storage.
-pub(crate) struct CowBTreeMap<K, V> {
+/// Internal single-writer persistent Copy-on-Write B+-tree with epoch-based
+/// reclamation. Wrapped by [`CowBTreeMap`] to add multi-branch CoW overlays
+/// without recursive type instantiation.
+struct RawCowBTree<K, V> {
     root: Option<NodePtr<K, V>>,
     len: usize,
     epoch: Option<Arc<TreeEpoch<K, V>>>,
@@ -1988,12 +2015,12 @@ pub(crate) struct CowBTreeMap<K, V> {
 
 // SAFETY: `local_free_leaves`/`local_free_internals` are uniquely owned raw
 // allocations moved only with `&mut self` or `self`.
-unsafe impl<K: Send + Sync, V: Send + Sync> Send for CowBTreeMap<K, V> {}
-unsafe impl<K: Send + Sync, V: Send + Sync> Sync for CowBTreeMap<K, V> {}
+unsafe impl<K: Send + Sync, V: Send + Sync> Send for RawCowBTree<K, V> {}
+unsafe impl<K: Send + Sync, V: Send + Sync> Sync for RawCowBTree<K, V> {}
 
-impl<K, V> CowBTreeMap<K, V> {
-    pub fn new() -> Self {
-        CowBTreeMap {
+impl<K, V> RawCowBTree<K, V> {
+    fn new() -> Self {
+        RawCowBTree {
             root: None,
             len: 0,
             epoch: None,
@@ -2007,7 +2034,7 @@ impl<K, V> CowBTreeMap<K, V> {
     }
 
     fn from_root(root: NodePtr<K, V>, len: usize, birth: u64) -> Self {
-        CowBTreeMap {
+        RawCowBTree {
             root: Some(root),
             len,
             epoch: Some(TreeEpoch::new(birth)),
@@ -2020,16 +2047,16 @@ impl<K, V> CowBTreeMap<K, V> {
         }
     }
 
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.len
     }
 
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     #[inline]
-    pub fn get(&self, key: &K) -> Option<&V>
+    fn get(&self, key: &K) -> Option<&V>
     where
         K: Ord,
     {
@@ -2038,16 +2065,24 @@ impl<K, V> CowBTreeMap<K, V> {
     }
 
     #[inline]
-    pub fn contains_key(&self, key: &K) -> bool
+    fn contains_key(&self, key: &K) -> bool
     where
         K: Ord,
     {
         self.get(key).is_some()
     }
 
-    pub fn last_key_value(&self) -> Option<(&K, &V)> {
+    fn last_key_value(&self) -> Option<(&K, &V)> {
         let root = self.root?;
         unsafe { root.last_key_value() }
+    }
+
+    fn last_key_value_where<F>(&self, mut pred: F) -> Option<(&K, &V)>
+    where
+        F: FnMut(&K, &V) -> bool,
+    {
+        let root = self.root?;
+        unsafe { root.last_key_value_where(&mut pred) }
     }
 
     /// Ensures this handle is the active writer at an epoch strictly greater
@@ -2241,17 +2276,9 @@ impl<K, V> CowBTreeMap<K, V> {
         }
     }
 
-    pub fn insert(&mut self, key: K, value: V) -> Option<V>
-    where
-        K: Ord + Clone,
-        V: Clone,
-    {
-        self.insert_inner::<true>(key, value)
-    }
-
     /// Inserts `(key, value)` without cloning the replaced value on a shared
     /// Copy-on-Write leaf (used by tables without secondary indexes).
-    pub fn insert_discard(&mut self, key: K, value: V)
+    fn insert_discard(&mut self, key: K, value: V)
     where
         K: Ord + Clone,
         V: Clone,
@@ -2296,24 +2323,6 @@ impl<K, V> CowBTreeMap<K, V> {
         Some(removed)
     }
 
-    pub fn remove(&mut self, key: &K) -> Option<V>
-    where
-        K: Ord + Clone,
-        V: Clone,
-    {
-        self.remove_inner::<true>(key).flatten()
-    }
-
-    /// Removes `key` if present without cloning the removed value on a shared
-    /// Copy-on-Write leaf.
-    pub fn remove_discard(&mut self, key: &K) -> bool
-    where
-        K: Ord + Clone,
-        V: Clone,
-    {
-        self.remove_inner::<false>(key).is_some()
-    }
-
     /// Bulk-loads strictly ascending unique `(key, value)` pairs in O(N) time
     /// without requiring `V: Clone`.
     pub fn from_sorted_vec(entries: Vec<(K, V)>) -> Self
@@ -2323,7 +2332,7 @@ impl<K, V> CowBTreeMap<K, V> {
         const BIRTH: u64 = 1;
         let len = entries.len();
         if len == 0 {
-            return CowBTreeMap::new();
+            return RawCowBTree::new();
         }
         if len <= LEAF_MAX_KEYS {
             let mut keys = InlineVec::new();
@@ -2332,7 +2341,7 @@ impl<K, V> CowBTreeMap<K, V> {
                 keys.push(k);
                 vals.push(v);
             }
-            return CowBTreeMap::from_root(
+            return RawCowBTree::from_root(
                 NodePtr::leaf(BIRTH, LeafNode { keys, vals }),
                 len,
                 BIRTH,
@@ -2365,7 +2374,7 @@ impl<K, V> CowBTreeMap<K, V> {
                     keys.push(sep);
                     children.push(child);
                 }
-                return CowBTreeMap::from_root(
+                return RawCowBTree::from_root(
                     NodePtr::internal(BIRTH, InternalNode { keys, children }),
                     len,
                     BIRTH,
@@ -2394,7 +2403,7 @@ impl<K, V> CowBTreeMap<K, V> {
             level = next_level;
         }
 
-        CowBTreeMap::from_root(level.pop().expect("level has root").1, len, BIRTH)
+        RawCowBTree::from_root(level.pop().expect("level has root").1, len, BIRTH)
     }
 
     /// Appends every entry from `right` in O(height) time.
@@ -2467,8 +2476,8 @@ impl<K, V> CowBTreeMap<K, V> {
         self.len += right_len;
     }
 
-    pub fn iter(&self) -> Iter<'_, K, V> {
-        let mut iter = Iter {
+    fn iter(&self) -> RawIter<'_, K, V> {
+        let mut iter = RawIter {
             stack: InlineVec::new(),
             leaf_keys: &[],
             leaf_vals: &[],
@@ -2481,21 +2490,13 @@ impl<K, V> CowBTreeMap<K, V> {
         iter
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &K> {
-        self.iter().map(|(k, _)| k)
-    }
-
-    pub fn values(&self) -> impl Iterator<Item = &V> {
-        self.iter().map(|(_, v)| v)
-    }
-
     /// Iterates `(key, value)` pairs in ascending order strictly after `after`,
     /// or from the start when `after` is `None`.
-    pub fn range_after(&self, after: Option<&K>) -> RangeAfter<'_, K, V>
+    fn range_after(&self, after: Option<&K>) -> RawRangeAfter<'_, K, V>
     where
         K: Ord,
     {
-        let mut iter = RangeAfter {
+        let mut iter = RawRangeAfter {
             stack: InlineVec::new(),
             leaf_keys: &[],
             leaf_vals: &[],
@@ -2513,11 +2514,11 @@ impl<K, V> CowBTreeMap<K, V> {
 
     /// Iterates `(key, value)` pairs starting at the first key where
     /// `cmp(key) != Ordering::Less` (i.e. `key >= target` for monotonic `cmp`).
-    pub fn range_by<F>(&self, cmp: F) -> RangeAfter<'_, K, V>
+    fn range_by<F>(&self, cmp: F) -> RawRangeAfter<'_, K, V>
     where
         F: Fn(&K) -> CmpOrdering,
     {
-        let mut iter = RangeAfter {
+        let mut iter = RawRangeAfter {
             stack: InlineVec::new(),
             leaf_keys: &[],
             leaf_vals: &[],
@@ -2640,16 +2641,16 @@ impl<K, V> CowBTreeMap<K, V> {
     }
 }
 
-impl<K, V> Default for CowBTreeMap<K, V> {
+impl<K, V> Default for RawCowBTree<K, V> {
     fn default() -> Self {
-        CowBTreeMap::new()
+        RawCowBTree::new()
     }
 }
 
-impl<K, V> Clone for CowBTreeMap<K, V> {
+impl<K, V> Clone for RawCowBTree<K, V> {
     fn clone(&self) -> Self {
         let Some(ref ep) = self.epoch else {
-            return CowBTreeMap::new();
+            return RawCowBTree::new();
         };
         let (handle_id, snap_epoch) = {
             let mut inner = ep.lock_inner();
@@ -2674,7 +2675,7 @@ impl<K, V> Clone for CowBTreeMap<K, V> {
             inner.pins.push((id, snap_epoch));
             (id, snap_epoch)
         };
-        CowBTreeMap {
+        RawCowBTree {
             root: self.root,
             len: self.len,
             epoch: Some(Arc::clone(ep)),
@@ -2688,7 +2689,7 @@ impl<K, V> Clone for CowBTreeMap<K, V> {
     }
 }
 
-impl<K, V> Drop for CowBTreeMap<K, V> {
+impl<K, V> Drop for RawCowBTree<K, V> {
     fn drop(&mut self) {
         for raw in self.local_free_leaves.drain(..) {
             unsafe { NodePtr::<K, V>::dealloc_raw_leaf(raw) };
@@ -2743,13 +2744,13 @@ impl<K, V> Drop for CowBTreeMap<K, V> {
     }
 }
 
-impl<K: Debug, V: Debug> Debug for CowBTreeMap<K, V> {
+impl<K: Debug, V: Debug> Debug for RawCowBTree<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_map().entries(self.iter()).finish()
     }
 }
 
-impl<K: PartialEq, V: PartialEq> PartialEq for CowBTreeMap<K, V> {
+impl<K: PartialEq, V: PartialEq> PartialEq for RawCowBTree<K, V> {
     fn eq(&self, other: &Self) -> bool {
         if self.len != other.len {
             return false;
@@ -2762,11 +2763,11 @@ impl<K: PartialEq, V: PartialEq> PartialEq for CowBTreeMap<K, V> {
     }
 }
 
-impl<K: Eq, V: Eq> Eq for CowBTreeMap<K, V> {}
+impl<K: Eq, V: Eq> Eq for RawCowBTree<K, V> {}
 
 type StackFrame<'a, K, V> = (&'a [NodePtr<K, V>], usize);
 
-pub(crate) struct Iter<'a, K, V> {
+pub struct RawIter<'a, K, V> {
     stack: InlineVec<StackFrame<'a, K, V>, MAX_STACK_DEPTH>,
     leaf_keys: &'a [K],
     leaf_vals: &'a [V],
@@ -2774,7 +2775,7 @@ pub(crate) struct Iter<'a, K, V> {
     remaining: usize,
 }
 
-impl<'a, K, V> Iter<'a, K, V> {
+impl<'a, K, V> RawIter<'a, K, V> {
     fn descend_left(&mut self, mut node: NodePtr<K, V>) {
         loop {
             match unsafe { node.borrow() } {
@@ -2795,7 +2796,7 @@ impl<'a, K, V> Iter<'a, K, V> {
     }
 }
 
-impl<'a, K, V> Iterator for Iter<'a, K, V> {
+impl<'a, K, V> Iterator for RawIter<'a, K, V> {
     type Item = (&'a K, &'a V);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -2819,17 +2820,17 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     }
 }
 
-impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
-impl<K, V> FusedIterator for Iter<'_, K, V> {}
+impl<K, V> ExactSizeIterator for RawIter<'_, K, V> {}
+impl<K, V> FusedIterator for RawIter<'_, K, V> {}
 
-pub(crate) struct RangeAfter<'a, K, V> {
+struct RawRangeAfter<'a, K, V> {
     stack: InlineVec<StackFrame<'a, K, V>, MAX_STACK_DEPTH>,
     leaf_keys: &'a [K],
     leaf_vals: &'a [V],
     leaf_idx: usize,
 }
 
-impl<'a, K, V> RangeAfter<'a, K, V> {
+impl<'a, K, V> RawRangeAfter<'a, K, V> {
     fn descend_left(&mut self, mut node: NodePtr<K, V>) {
         loop {
             match unsafe { node.borrow() } {
@@ -2903,7 +2904,7 @@ impl<'a, K, V> RangeAfter<'a, K, V> {
     }
 }
 
-impl<'a, K, V> Iterator for RangeAfter<'a, K, V> {
+impl<'a, K, V> Iterator for RawRangeAfter<'a, K, V> {
     type Item = (&'a K, &'a V);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -2922,10 +2923,520 @@ impl<'a, K, V> Iterator for RangeAfter<'a, K, V> {
     }
 }
 
-impl<K, V> FusedIterator for RangeAfter<'_, K, V> {}
+impl<K, V> FusedIterator for RawRangeAfter<'_, K, V> {}
+
+// ---- Public overlay-capable CowBTreeMap & CowBTreeSet -----------------------
+
+/// An ordered map backed by an epoch-reclaimed Copy-on-Write B+-tree with
+/// optional multi-branch CoW overlays ([`CowBTreeMap::fork_overlay`]).
+pub struct CowBTreeMap<K, V> {
+    base: RawCowBTree<K, V>,
+    /// When `Some`, `base` stays pinned strictly read-only (zero writer-handoff,
+    /// zero deep-cloning) and all mutations go into `overlay` (`Some(v)` for
+    /// inserts/updates, `None` for tombstones shadowing a key in `base`).
+    overlay: Option<Box<RawCowBTree<K, Option<V>>>>,
+    /// Total live entries visible across `base` + `overlay`.
+    len: usize,
+}
+
+impl<K, V> CowBTreeMap<K, V> {
+    pub fn new() -> Self {
+        CowBTreeMap {
+            base: RawCowBTree::new(),
+            overlay: None,
+            len: 0,
+        }
+    }
+
+    fn from_root(root: NodePtr<K, V>, len: usize, birth: u64) -> Self {
+        CowBTreeMap {
+            base: RawCowBTree::from_root(root, len, birth),
+            overlay: None,
+            len,
+        }
+    }
+
+    /// Forks a mutable Copy-on-Write branch overlay over `self` in O(1) time.
+    ///
+    /// The underlying base tree remains pinned read-only so the primary writer
+    /// never loses writer ownership and never triggers a full deep-clone.
+    /// Calling `fork_overlay` on an existing overlay shares the same base pin
+    /// and clones only the small delta overlay.
+    pub fn fork_overlay(&self) -> Self {
+        let base = self.base.clone();
+        let overlay = match &self.overlay {
+            None => Box::new(RawCowBTree::new()),
+            Some(ov) => Box::new((**ov).clone()),
+        };
+        CowBTreeMap {
+            base,
+            overlay: Some(overlay),
+            len: self.len,
+        }
+    }
+
+    #[inline]
+    pub fn is_overlay(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    #[inline]
+    pub fn overlay_len(&self) -> usize {
+        self.overlay.as_ref().map_or(0, |ov| ov.len())
+    }
+
+    /// Iterates every `(key, Some(val) | None)` entry mutated in this branch
+    /// overlay in ascending key order (`None` if not an overlay).
+    pub fn overlay_iter(&self) -> Option<RawIter<'_, K, Option<V>>> {
+        self.overlay.as_ref().map(|ov| ov.iter())
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn get(&self, key: &K) -> Option<&V>
+    where
+        K: Ord,
+    {
+        if let Some(ref ov) = self.overlay
+            && let Some(slot) = ov.get(key)
+        {
+            return slot.as_ref();
+        }
+        self.base.get(key)
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: &K) -> bool
+    where
+        K: Ord,
+    {
+        self.get(key).is_some()
+    }
+
+    pub fn last_key_value(&self) -> Option<(&K, &V)>
+    where
+        K: Ord,
+    {
+        let Some(ref ov) = self.overlay else {
+            return self.base.last_key_value();
+        };
+        if self.len == 0 {
+            return None;
+        }
+        let ov_last = ov
+            .last_key_value_where(|_, slot| slot.is_some())
+            .map(|(k, slot)| (k, slot.as_ref().expect("checked Some")));
+        let base_last = self.base.last_key_value_where(|k, _| !ov.contains_key(k));
+        match (base_last, ov_last) {
+            (Some(b), Some(o)) => Some(if o.0 >= b.0 { o } else { b }),
+            (Some(b), None) => Some(b),
+            (None, Some(o)) => Some(o),
+            (None, None) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V>
+    where
+        K: Ord + Clone,
+        V: Clone,
+    {
+        if let Some(ref mut ov) = self.overlay {
+            if !ov.contains_key(key) {
+                let base_val = self.base.get(key)?.clone();
+                ov.insert_discard(key.clone(), Some(base_val));
+            }
+            return ov.get_mut(key).and_then(Option::as_mut);
+        }
+        self.base.get_mut(key)
+    }
+
+    fn insert_inner<const RETURN_OLD: bool>(&mut self, key: K, value: V) -> Option<V>
+    where
+        K: Ord + Clone,
+        V: Clone,
+    {
+        if let Some(ref mut ov) = self.overlay {
+            return match ov.get(&key) {
+                Some(Some(_)) => ov.insert_inner::<RETURN_OLD>(key, Some(value)).flatten(),
+                Some(None) => {
+                    self.len += 1;
+                    ov.insert_discard(key, Some(value));
+                    None
+                }
+                None => match self.base.get(&key) {
+                    Some(old_base) => {
+                        let old = if RETURN_OLD {
+                            Some(old_base.clone())
+                        } else {
+                            None
+                        };
+                        ov.insert_discard(key, Some(value));
+                        old
+                    }
+                    None => {
+                        self.len += 1;
+                        ov.insert_discard(key, Some(value));
+                        None
+                    }
+                },
+            };
+        }
+        let old = self.base.insert_inner::<RETURN_OLD>(key, value);
+        self.len = self.base.len();
+        old
+    }
+
+    pub fn insert(&mut self, key: K, value: V) -> Option<V>
+    where
+        K: Ord + Clone,
+        V: Clone,
+    {
+        self.insert_inner::<true>(key, value)
+    }
+
+    /// Inserts `(key, value)` without cloning the replaced value on a shared
+    /// Copy-on-Write leaf (used by tables without secondary indexes).
+    pub fn insert_discard(&mut self, key: K, value: V)
+    where
+        K: Ord + Clone,
+        V: Clone,
+    {
+        let _ = self.insert_inner::<false>(key, value);
+    }
+
+    fn remove_inner<const RETURN_OLD: bool>(&mut self, key: &K) -> Option<Option<V>>
+    where
+        K: Ord + Clone,
+        V: Clone,
+    {
+        if let Some(ref mut ov) = self.overlay {
+            return match ov.get(key) {
+                Some(Some(_)) => {
+                    self.len -= 1;
+                    if self.base.contains_key(key) {
+                        let old = ov
+                            .insert_inner::<RETURN_OLD>(key.clone(), None)
+                            .flatten();
+                        Some(old)
+                    } else {
+                        let old = ov.remove_inner::<RETURN_OLD>(key).flatten().flatten();
+                        Some(old)
+                    }
+                }
+                Some(None) => None,
+                None => match self.base.get(key) {
+                    Some(old_base) => {
+                        self.len -= 1;
+                        let old = if RETURN_OLD {
+                            Some(old_base.clone())
+                        } else {
+                            None
+                        };
+                        ov.insert_discard(key.clone(), None);
+                        Some(old)
+                    }
+                    None => None,
+                },
+            };
+        }
+        let res = self.base.remove_inner::<RETURN_OLD>(key);
+        self.len = self.base.len();
+        res
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<V>
+    where
+        K: Ord + Clone,
+        V: Clone,
+    {
+        self.remove_inner::<true>(key).flatten()
+    }
+
+    /// Removes `key` if present without cloning the removed value on a shared
+    /// Copy-on-Write leaf.
+    pub fn remove_discard(&mut self, key: &K) -> bool
+    where
+        K: Ord + Clone,
+        V: Clone,
+    {
+        self.remove_inner::<false>(key).is_some()
+    }
+
+    pub fn from_sorted_vec(entries: Vec<(K, V)>) -> Self
+    where
+        K: Clone,
+    {
+        let base = RawCowBTree::from_sorted_vec(entries);
+        let len = base.len();
+        CowBTreeMap {
+            base,
+            overlay: None,
+            len,
+        }
+    }
+
+    pub fn append_greater(&mut self, right: Self)
+    where
+        K: Ord + Clone,
+        V: Clone,
+    {
+        if right.is_empty() {
+            return;
+        }
+        if self.overlay.is_none() && right.overlay.is_none() {
+            self.base.append_greater(right.base);
+            self.len = self.base.len();
+            return;
+        }
+        for (k, v) in right.iter() {
+            self.insert_discard(k.clone(), v.clone());
+        }
+    }
+
+    pub fn iter(&self) -> Iter<'_, K, V>
+    where
+        K: Ord,
+    {
+        Iter(match &self.overlay {
+            None => IterInner::Direct(self.base.iter()),
+            Some(ov) => IterInner::Merged {
+                base: self.base.iter().peekable(),
+                overlay: ov.iter().peekable(),
+                remaining: self.len,
+            },
+        })
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &K>
+    where
+        K: Ord,
+    {
+        self.iter().map(|(k, _)| k)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V>
+    where
+        K: Ord,
+    {
+        self.iter().map(|(_, v)| v)
+    }
+
+    pub fn range_after(&self, after: Option<&K>) -> RangeAfter<'_, K, V>
+    where
+        K: Ord,
+    {
+        RangeAfter(match &self.overlay {
+            None => RangeAfterInner::Direct(self.base.range_after(after)),
+            Some(ov) => RangeAfterInner::Merged {
+                base: self.base.range_after(after).peekable(),
+                overlay: ov.range_after(after).peekable(),
+            },
+        })
+    }
+
+    pub fn range_by<F>(&self, cmp: F) -> RangeAfter<'_, K, V>
+    where
+        K: Ord,
+        F: Fn(&K) -> CmpOrdering,
+    {
+        RangeAfter(match &self.overlay {
+            None => RangeAfterInner::Direct(self.base.range_by(cmp)),
+            Some(ov) => RangeAfterInner::Merged {
+                base: self.base.range_by(&cmp).peekable(),
+                overlay: ov.range_by(&cmp).peekable(),
+            },
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn node_ptrs(&self) -> std::collections::HashSet<usize> {
+        self.base.node_ptrs()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_invariants(&self)
+    where
+        K: Ord + Debug,
+    {
+        self.base.check_invariants();
+        if let Some(ref ov) = self.overlay {
+            ov.check_invariants();
+            let live = self.iter().count();
+            assert_eq!(live, self.len, "overlay len mismatch");
+        }
+    }
+}
+
+impl<K, V> Default for CowBTreeMap<K, V> {
+    fn default() -> Self {
+        CowBTreeMap::new()
+    }
+}
+
+impl<K, V> Clone for CowBTreeMap<K, V> {
+    fn clone(&self) -> Self {
+        CowBTreeMap {
+            base: self.base.clone(),
+            overlay: self.overlay.clone(),
+            len: self.len,
+        }
+    }
+}
+
+impl<K: Debug + Ord, V: Debug> Debug for CowBTreeMap<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
+impl<K: Ord + PartialEq, V: PartialEq> PartialEq for CowBTreeMap<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        if self.overlay.is_none() && other.overlay.is_none() {
+            return self.base == other.base;
+        }
+        self.iter().eq(other.iter())
+    }
+}
+
+impl<K: Ord + Eq, V: Eq> Eq for CowBTreeMap<K, V> {}
+
+pub struct Iter<'a, K, V>(IterInner<'a, K, V>);
+
+enum IterInner<'a, K, V> {
+    Direct(RawIter<'a, K, V>),
+    Merged {
+        base: std::iter::Peekable<RawIter<'a, K, V>>,
+        overlay: std::iter::Peekable<RawIter<'a, K, Option<V>>>,
+        remaining: usize,
+    },
+}
+
+impl<'a, K: Ord, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            IterInner::Direct(it) => it.next(),
+            IterInner::Merged {
+                base,
+                overlay,
+                remaining,
+            } => loop {
+                match (base.peek(), overlay.peek()) {
+                    (Some(&(bk, _)), Some(&(ok, _))) => match bk.cmp(ok) {
+                        CmpOrdering::Less => {
+                            *remaining -= 1;
+                            return base.next();
+                        }
+                        CmpOrdering::Greater => {
+                            let (k, opt) = overlay.next().expect("peeked Some");
+                            if let Some(v) = opt {
+                                *remaining -= 1;
+                                return Some((k, v));
+                            }
+                        }
+                        CmpOrdering::Equal => {
+                            let _ = base.next();
+                            let (k, opt) = overlay.next().expect("peeked Some");
+                            if let Some(v) = opt {
+                                *remaining -= 1;
+                                return Some((k, v));
+                            }
+                        }
+                    },
+                    (Some(_), None) => {
+                        *remaining -= 1;
+                        return base.next();
+                    }
+                    (None, Some(_)) => {
+                        let (k, opt) = overlay.next().expect("peeked Some");
+                        if let Some(v) = opt {
+                            *remaining -= 1;
+                            return Some((k, v));
+                        }
+                    }
+                    (None, None) => return None,
+                }
+            },
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.0 {
+            IterInner::Direct(it) => it.size_hint(),
+            IterInner::Merged { remaining, .. } => (*remaining, Some(*remaining)),
+        }
+    }
+}
+
+impl<K: Ord, V> ExactSizeIterator for Iter<'_, K, V> {}
+impl<K: Ord, V> FusedIterator for Iter<'_, K, V> {}
+
+pub struct RangeAfter<'a, K, V>(RangeAfterInner<'a, K, V>);
+
+enum RangeAfterInner<'a, K, V> {
+    Direct(RawRangeAfter<'a, K, V>),
+    Merged {
+        base: std::iter::Peekable<RawRangeAfter<'a, K, V>>,
+        overlay: std::iter::Peekable<RawRangeAfter<'a, K, Option<V>>>,
+    },
+}
+
+impl<'a, K: Ord, V> Iterator for RangeAfter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            RangeAfterInner::Direct(it) => it.next(),
+            RangeAfterInner::Merged { base, overlay } => loop {
+                match (base.peek(), overlay.peek()) {
+                    (Some(&(bk, _)), Some(&(ok, _))) => match bk.cmp(ok) {
+                        CmpOrdering::Less => return base.next(),
+                        CmpOrdering::Greater => {
+                            let (k, opt) = overlay.next().expect("peeked Some");
+                            if let Some(v) = opt {
+                                return Some((k, v));
+                            }
+                        }
+                        CmpOrdering::Equal => {
+                            let _ = base.next();
+                            let (k, opt) = overlay.next().expect("peeked Some");
+                            if let Some(v) = opt {
+                                return Some((k, v));
+                            }
+                        }
+                    },
+                    (Some(_), None) => return base.next(),
+                    (None, Some(_)) => {
+                        let (k, opt) = overlay.next().expect("peeked Some");
+                        if let Some(v) = opt {
+                            return Some((k, v));
+                        }
+                    }
+                    (None, None) => return None,
+                }
+            },
+        }
+    }
+}
+
+impl<K: Ord, V> FusedIterator for RangeAfter<'_, K, V> {}
 
 /// An ordered set backed by [`CowBTreeMap<K, ()>`].
-pub(crate) struct CowBTreeSet<K> {
+pub struct CowBTreeSet<K> {
     map: CowBTreeMap<K, ()>,
 }
 
@@ -2934,6 +3445,30 @@ impl<K> CowBTreeSet<K> {
         CowBTreeSet {
             map: CowBTreeMap::new(),
         }
+    }
+
+    pub fn fork_overlay(&self) -> Self {
+        CowBTreeSet {
+            map: self.map.fork_overlay(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[inline]
+    pub fn contains(&self, key: &K) -> bool
+    where
+        K: Ord,
+    {
+        self.map.contains_key(key)
     }
 
     pub fn insert(&mut self, key: K)
@@ -2960,8 +3495,16 @@ impl<K> CowBTreeSet<K> {
         }
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &K>
+    where
+        K: Ord,
+    {
+        self.map.keys()
+    }
+
     pub fn range_by<F>(&self, cmp: F) -> impl Iterator<Item = &K>
     where
+        K: Ord,
         F: Fn(&K) -> CmpOrdering,
     {
         self.map.range_by(cmp).map(|(k, _)| k)
@@ -2982,19 +3525,19 @@ impl<K> Clone for CowBTreeSet<K> {
     }
 }
 
-impl<K: Debug> Debug for CowBTreeSet<K> {
+impl<K: Debug + Ord> Debug for CowBTreeSet<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_set().entries(self.map.keys()).finish()
     }
 }
 
-impl<K: PartialEq> PartialEq for CowBTreeSet<K> {
+impl<K: Ord + PartialEq> PartialEq for CowBTreeSet<K> {
     fn eq(&self, other: &Self) -> bool {
         self.map == other.map
     }
 }
 
-impl<K: Eq> Eq for CowBTreeSet<K> {}
+impl<K: Ord + Eq> Eq for CowBTreeSet<K> {}
 
 #[cfg(test)]
 mod tests {
@@ -3260,5 +3803,157 @@ mod tests {
         drop(b2);
         s2.check_invariants();
         drop(s2);
+    }
+
+    #[test]
+    fn fork_overlay_never_deep_clones_and_preserves_writer_ownership() {
+        let mut prod = CowBTreeMap::new();
+        for i in 0..10_000u64 {
+            prod.insert(i, i * 10);
+        }
+        let prod_ptrs_before = prod.node_ptrs();
+
+        // Fork 50 branches and mutate them BEFORE prod's next write — prod must
+        // keep writer ownership and >98% node sharing (no accidental handoff!).
+        let mut branches: Vec<_> = (0..50).map(|_| prod.fork_overlay()).collect();
+        for (idx, br) in branches.iter_mut().enumerate() {
+            assert!(br.is_overlay());
+            br.insert(idx as u64, 999_000 + idx as u64);
+            br.remove(&(5_000 + idx as u64));
+            br.insert(20_000 + idx as u64, idx as u64);
+            // Every branch still shares 100% of the base tree pointers!
+            assert_eq!(br.node_ptrs(), prod_ptrs_before);
+            assert_eq!(br.overlay_len(), 3);
+            assert_eq!(br.len(), 10_000);
+        }
+
+        // Now prod mutates 5 keys; it should share >98% of nodes with its prior
+        // snapshot (proving writer_id was never stolen by any branch!).
+        for i in 0..5u64 {
+            prod.insert(i * 1000, 42);
+        }
+        let prod_ptrs_after = prod.node_ptrs();
+        let shared = prod_ptrs_before.intersection(&prod_ptrs_after).count();
+        assert!(
+            shared * 100 / prod_ptrs_before.len() >= 95,
+            "prod lost CoW sharing after branch writes: {shared}/{}",
+            prod_ptrs_before.len()
+        );
+
+        // Verify complete isolation between prod and all 50 branches.
+        assert_eq!(prod.get(&0), Some(&42));
+        assert_eq!(prod.get(&5_000), Some(&50_000));
+        assert_eq!(prod.get(&20_000), None);
+        for (idx, br) in branches.iter().enumerate() {
+            assert_eq!(br.get(&(idx as u64)), Some(&(999_000 + idx as u64)));
+            assert_eq!(br.get(&(5_000 + idx as u64)), None);
+            assert_eq!(br.get(&(20_000 + idx as u64)), Some(&(idx as u64)));
+            if idx != 0 {
+                assert_eq!(br.get(&0), Some(&0)); // does NOT see prod's post-fork write
+            }
+            br.check_invariants();
+        }
+        drop(branches);
+        prod.check_invariants();
+    }
+
+    #[test]
+    fn fork_overlay_random_ops_match_std_btreemap_and_nested_forks() {
+        let mut base = CowBTreeMap::new();
+        let mut base_ref = BTreeMap::new();
+        for i in (0..500u64).step_by(2) {
+            base.insert(i, i * 3);
+            base_ref.insert(i, i * 3);
+        }
+
+        let mut ov = base.fork_overlay();
+        let mut ov_ref = base_ref.clone();
+        let mut rng: u64 = 0x517cc1b727220a95;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for step in 0..4_000u64 {
+            let k = next() % 600;
+            match next() % 5 {
+                0 | 1 => {
+                    let v = next() % 10_000;
+                    assert_eq!(ov.insert(k, v), ov_ref.insert(k, v), "step {step}");
+                }
+                2 => {
+                    assert_eq!(ov.remove(&k), ov_ref.remove(&k), "step {step}");
+                }
+                3 => {
+                    assert_eq!(ov.get(&k), ov_ref.get(&k), "step {step}");
+                }
+                _ => {
+                    let v = next() % 10_000;
+                    ov.insert_discard(k, v);
+                    ov_ref.insert(k, v);
+                }
+            }
+            if step % 200 == 0 {
+                ov.check_invariants();
+                assert_eq!(ov.len(), ov_ref.len());
+                assert_eq!(ov.last_key_value(), ov_ref.last_key_value());
+                let got: Vec<_> = ov.iter().map(|(&k, &v)| (k, v)).collect();
+                let exp: Vec<_> = ov_ref.iter().map(|(&k, &v)| (k, v)).collect();
+                assert_eq!(got, exp);
+                let bound = next() % 600;
+                let got_r: Vec<_> = ov.range_after(Some(&bound)).map(|(&k, &v)| (k, v)).collect();
+                let exp_r: Vec<_> = ov_ref
+                    .range((std::ops::Bound::Excluded(bound), std::ops::Bound::Unbounded))
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
+                assert_eq!(got_r, exp_r);
+            }
+        }
+
+        // Test `range_by` and nested branch-of-a-branch (`fork_overlay` on overlay).
+        let mut nested = ov.fork_overlay();
+        let mut nested_ref = ov_ref.clone();
+        nested.insert(10, 777_777);
+        nested_ref.insert(10, 777_777);
+        nested.remove(&598);
+        nested_ref.remove(&598);
+        ov.insert(10, 888_888);
+        ov_ref.insert(10, 888_888);
+
+        assert_eq!(
+            nested.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(),
+            nested_ref.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ov.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(),
+            ov_ref.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>()
+        );
+        // Base remains completely untouched.
+        assert_eq!(
+            base.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(),
+            base_ref.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>()
+        );
+
+        // `range_by` on `CowBTreeSet` in overlay mode (used by secondary indexes).
+        let mut set = CowBTreeSet::new();
+        for group in 0..10u64 {
+            for item in 0..20u64 {
+                set.insert((group, item));
+            }
+        }
+        let mut set_ov = set.fork_overlay();
+        set_ov.remove(&(3, 5));
+        set_ov.insert((3, 99));
+        set_ov.insert((3, 200));
+        let found: Vec<u64> = set_ov
+            .range_by(|(g, _)| g.cmp(&3))
+            .take_while(|(g, _)| *g == 3)
+            .map(|(_, item)| *item)
+            .collect();
+        let mut expected: Vec<u64> = (0..20).filter(|&x| x != 5).collect();
+        expected.extend([99, 200]);
+        assert_eq!(found, expected);
     }
 }

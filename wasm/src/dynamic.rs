@@ -9,8 +9,10 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
+use dimedb::btree::{CowBTreeMap, CowBTreeSet};
+use dimedb::core::Snapshot;
 use dimedb::disk::{Dir, FileDir};
 use dimedb::engine::Stats;
 use dimedb::feed::{ChangeEvent, FeedSubscription};
@@ -21,13 +23,15 @@ use dimedb::wire::{
     Decode, Encode, Reader, layout_hash_bytes, layout_hash_init, layout_hash_u64, put_u32, put_u64,
 };
 use dimedb::{
-    Completion, Copied, Engine, Lookup, LookupError, Options, Outcome, Program, Sink, Stopped,
-    Verdict,
+    Branch, BranchOptions, Completion, Copied, Engine, Lookup, LookupError, Options, Outcome,
+    Program, Sink, Stopped, Verdict,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue, json};
 
-use crate::rules::{CommandRule, compile_rules, make_tiered_checker, preset_bundle};
+use crate::rules::{
+    CommandRule, CompiledRuleSet, compile_rules, make_tiered_checker_shared, preset_bundle,
+};
 use crate::{CompiledRules, SwapStats, WasmConfig};
 
 // ---------------------------------------------------------------------------
@@ -1084,13 +1088,16 @@ impl Decode for DynamicWrite {
     }
 }
 
-/// Dynamic table state: `table_tag -> (OrderedKey -> encoded_val)` plus
-/// incremental in-memory secondary indexes `(table_tag, field_pos) -> (field_bytes -> BTreeSet<OrderedKey>)`.
+/// Dynamic table state backed by persistent Copy-on-Write B+-trees:
+/// `table_tag -> CowBTreeMap<OrderedKey, encoded_val>` plus incremental
+/// secondary indexes `(table_tag, field_pos) -> CowBTreeSet<(field_bytes, OrderedKey)>`.
 #[derive(Debug, Clone)]
 pub struct DynamicState {
     codec: Option<Arc<DynamicCodec>>,
-    tables: BTreeMap<u8, BTreeMap<OrderedKey, Vec<u8>>>,
-    indexes: BTreeMap<(u8, usize), BTreeMap<Vec<u8>, BTreeSet<OrderedKey>>>,
+    tables: BTreeMap<u8, CowBTreeMap<OrderedKey, Vec<u8>>>,
+    indexes: BTreeMap<(u8, usize), CowBTreeSet<(Vec<u8>, OrderedKey)>>,
+    index_counts: BTreeMap<(u8, usize), CowBTreeMap<Vec<u8>, usize>>,
+    is_overlay: bool,
 }
 
 impl Default for DynamicState {
@@ -1099,6 +1106,8 @@ impl Default for DynamicState {
             codec: active_dynamic_codec(),
             tables: BTreeMap::new(),
             indexes: BTreeMap::new(),
+            index_counts: BTreeMap::new(),
+            is_overlay: false,
         }
     }
 }
@@ -1133,6 +1142,14 @@ impl DynamicState {
         self.codec.clone().or_else(active_dynamic_codec)
     }
 
+    fn new_table_map(&self) -> CowBTreeMap<OrderedKey, Vec<u8>> {
+        if self.is_overlay {
+            CowBTreeMap::new().fork_overlay()
+        } else {
+            CowBTreeMap::new()
+        }
+    }
+
     fn unindex_row(&mut self, table: u8, ok: &OrderedKey, old_val: &[u8]) {
         let Some(codec) = self.resolved_codec() else {
             return;
@@ -1141,13 +1158,18 @@ impl DynamicState {
             return;
         };
         for &field_pos in &tc.indexed_fields {
-            if let Some(fbytes) = tc.extract_field(old_val, field_pos)
-                && let Some(idx_map) = self.indexes.get_mut(&(table, field_pos))
-                && let Some(set) = idx_map.get_mut(fbytes)
-            {
-                set.remove(ok);
-                if set.is_empty() {
-                    idx_map.remove(fbytes);
+            if let Some(fbytes) = tc.extract_field(old_val, field_pos) {
+                let fb = fbytes.to_vec();
+                if let Some(idx_set) = self.indexes.get_mut(&(table, field_pos))
+                    && idx_set.remove(&(fb.clone(), ok.clone()))
+                    && let Some(cnt_map) = self.index_counts.get_mut(&(table, field_pos))
+                    && let Some(&cur) = cnt_map.get(&fb)
+                {
+                    if cur <= 1 {
+                        cnt_map.remove_discard(&fb);
+                    } else {
+                        cnt_map.insert_discard(fb, cur - 1);
+                    }
                 }
             }
         }
@@ -1160,14 +1182,33 @@ impl DynamicState {
         let Some(tc) = codec.tables.get(&table) else {
             return;
         };
+        let is_overlay = self.is_overlay;
         for &field_pos in &tc.indexed_fields {
             if let Some(fbytes) = tc.extract_field(new_val, field_pos) {
-                self.indexes
-                    .entry((table, field_pos))
-                    .or_default()
-                    .entry(fbytes.to_vec())
-                    .or_default()
-                    .insert(ok.clone());
+                let fb = fbytes.to_vec();
+                let idx_set = self.indexes.entry((table, field_pos)).or_insert_with(|| {
+                    if is_overlay {
+                        CowBTreeSet::new().fork_overlay()
+                    } else {
+                        CowBTreeSet::new()
+                    }
+                });
+                let entry_key = (fb.clone(), ok.clone());
+                if !idx_set.contains(&entry_key) {
+                    idx_set.insert(entry_key);
+                    let cnt_map = self
+                        .index_counts
+                        .entry((table, field_pos))
+                        .or_insert_with(|| {
+                            if is_overlay {
+                                CowBTreeMap::new().fork_overlay()
+                            } else {
+                                CowBTreeMap::new()
+                            }
+                        });
+                    let cur = cnt_map.get(&fb).copied().unwrap_or(0);
+                    cnt_map.insert_discard(fb, cur + 1);
+                }
             }
         }
     }
@@ -1177,10 +1218,11 @@ impl DynamicState {
             self.codec = active_dynamic_codec();
         }
         let ok = self.make_key(table, raw_key)?;
+        let new_map = self.new_table_map();
         if let Some(old_val) = self
             .tables
             .entry(table)
-            .or_default()
+            .or_insert(new_map)
             .insert(ok.clone(), raw_val.clone())
         {
             self.unindex_row(table, &ok, &old_val);
@@ -1215,10 +1257,12 @@ impl DynamicState {
 
     /// O(log N) count of rows matching `target_bytes` on indexed `field_pos`.
     pub(crate) fn count_indexed(&self, table: u8, field_pos: usize, target_bytes: &[u8]) -> usize {
-        self.indexes
+        let key = target_bytes.to_vec();
+        self.index_counts
             .get(&(table, field_pos))
-            .and_then(|m| m.get(target_bytes))
-            .map_or(0, BTreeSet::len)
+            .and_then(|m| m.get(&key))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// O(log N + K) iterator over `(raw_key, raw_val)` matching `target_bytes` on indexed `field_pos`.
@@ -1226,18 +1270,43 @@ impl DynamicState {
         &'a self,
         table: u8,
         field_pos: usize,
-        target_bytes: &[u8],
+        target_bytes: &'a [u8],
     ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
         let rows = self.tables.get(&table);
         self.indexes
             .get(&(table, field_pos))
-            .and_then(|m| m.get(target_bytes))
             .into_iter()
-            .flatten()
-            .filter_map(move |ok| {
+            .flat_map(move |set| {
+                set.range_by(move |(fb, _)| fb.as_slice().cmp(target_bytes))
+                    .take_while(move |(fb, _)| fb.as_slice() == target_bytes)
+            })
+            .filter_map(move |(_, ok)| {
                 let v = rows?.get(ok)?;
                 Some((ok.raw.as_slice(), v.as_slice()))
             })
+    }
+
+    /// Approximate memory footprint (in bytes) of mutations staged in this
+    /// state's CoW branch overlay.
+    pub fn overlay_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        for map in self.tables.values() {
+            if let Some(iter) = map.overlay_iter() {
+                for (k, v_opt) in iter {
+                    bytes = bytes
+                        .saturating_add(k.raw.len())
+                        .saturating_add(k.sort.len())
+                        .saturating_add(v_opt.as_ref().map_or(0, Vec::len))
+                        .saturating_add(64);
+                }
+            }
+        }
+        bytes
+    }
+
+    /// Total distinct keys touched in this state's CoW branch overlay.
+    pub fn overlay_row_count(&self) -> usize {
+        self.tables.values().map(CowBTreeMap::overlay_len).sum()
     }
 
     fn list_after(
@@ -1249,16 +1318,14 @@ impl DynamicState {
         let Some(t) = self.tables.get(&table) else {
             return Ok(Vec::new());
         };
-        let from = match after_raw {
-            Some(k) => {
-                let ok = self
-                    .make_key(table, k)
-                    .ok_or_else(|| "invalid cursor key".to_string())?;
-                std::ops::Bound::Excluded(ok)
-            }
-            None => std::ops::Bound::Unbounded,
+        let after_ok = match after_raw {
+            Some(k) => Some(
+                self.make_key(table, k)
+                    .ok_or_else(|| "invalid cursor key".to_string())?,
+            ),
+            None => None,
         };
-        Ok(t.range((from, std::ops::Bound::Unbounded))
+        Ok(t.range_after(after_ok.as_ref())
             .take(limit)
             .map(|(k, v)| (k.raw.clone(), v.clone()))
             .collect())
@@ -1271,7 +1338,7 @@ impl Encode for DynamicState {
         for (&tag, rows) in &self.tables {
             tag.encode(out);
             (rows.len() as u64).encode(out);
-            for (k, v) in rows {
+            for (k, v) in rows.iter() {
                 out.extend_from_slice(&k.raw);
                 out.extend_from_slice(v);
             }
@@ -1287,6 +1354,8 @@ impl Decode for DynamicState {
             codec: Some(codec.clone()),
             tables: BTreeMap::new(),
             indexes: BTreeMap::new(),
+            index_counts: BTreeMap::new(),
+            is_overlay: false,
         };
         for _ in 0..count {
             let tag = input.u8()?;
@@ -1351,7 +1420,7 @@ impl Tables for DynamicState {
     }
 
     fn rows_in(&self, table: u8) -> usize {
-        self.tables.get(&table).map_or(0, BTreeMap::len)
+        self.tables.get(&table).map_or(0, CowBTreeMap::len)
     }
 
     fn row_delta(&self, write: &DynamicWrite) -> i64 {
@@ -1394,11 +1463,11 @@ impl Tables for DynamicState {
                 end: true,
             });
         };
-        let from = match after {
-            Some(k) => std::ops::Bound::Excluded(self.make_key(table, k)?),
-            None => std::ops::Bound::Unbounded,
+        let after_ok = match after {
+            Some(k) => Some(self.make_key(table, k)?),
+            None => None,
         };
-        let mut iter = t.range((from, std::ops::Bound::Unbounded));
+        let mut iter = t.range_after(after_ok.as_ref());
         let mut rows = 0;
         let mut last = None;
         for (k, v) in iter.by_ref().take(max) {
@@ -1474,24 +1543,24 @@ impl Tables for DynamicState {
         let mut count = 0u32;
         if tc.indexed_fields.len() == 1 {
             let field_pos = tc.indexed_fields[0];
-            if let Some(pks) = self
-                .indexes
-                .get(&(table, field_pos))
-                .and_then(|m| m.get(index_key))
-            {
-                for ok in pks {
+            if let Some(set) = self.indexes.get(&(table, field_pos)) {
+                for (_, ok) in set
+                    .range_by(|(fb, _)| fb.as_slice().cmp(index_key))
+                    .take_while(|(fb, _)| fb.as_slice() == index_key)
+                {
                     emit_row(ok, &mut count)?;
                 }
             }
         } else {
             let mut union_pks: BTreeSet<&OrderedKey> = BTreeSet::new();
             for &field_pos in &tc.indexed_fields {
-                if let Some(pks) = self
-                    .indexes
-                    .get(&(table, field_pos))
-                    .and_then(|m| m.get(index_key))
-                {
-                    union_pks.extend(pks.iter());
+                if let Some(set) = self.indexes.get(&(table, field_pos)) {
+                    for (_, ok) in set
+                        .range_by(|(fb, _)| fb.as_slice().cmp(index_key))
+                        .take_while(|(fb, _)| fb.as_slice() == index_key)
+                    {
+                        union_pks.insert(ok);
+                    }
                 }
             }
             for ok in union_pks {
@@ -1525,6 +1594,50 @@ impl Tables for DynamicState {
             table,
             key: key.to_vec(),
         })
+    }
+
+    fn fork_overlay(&self) -> Self {
+        DynamicState {
+            codec: self.codec.clone(),
+            tables: self
+                .tables
+                .iter()
+                .map(|(&tag, map)| (tag, map.fork_overlay()))
+                .collect(),
+            indexes: self
+                .indexes
+                .iter()
+                .map(|(&key, set)| (key, set.fork_overlay()))
+                .collect(),
+            index_counts: self
+                .index_counts
+                .iter()
+                .map(|(&key, map)| (key, map.fork_overlay()))
+                .collect(),
+            is_overlay: true,
+        }
+    }
+
+    fn overlay_writes(&self) -> Vec<DynamicWrite> {
+        let mut out = Vec::new();
+        for (&table, map) in &self.tables {
+            if let Some(iter) = map.overlay_iter() {
+                for (ok, v_opt) in iter {
+                    match v_opt {
+                        Some(val) => out.push(DynamicWrite::Put {
+                            table,
+                            key: ok.raw.clone(),
+                            val: val.clone(),
+                        }),
+                        None => out.push(DynamicWrite::Delete {
+                            table,
+                            key: ok.raw.clone(),
+                        }),
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1797,6 +1910,8 @@ pub struct DynamicEngine {
     schema: Arc<DynamicSchema>,
     codec: Arc<DynamicCodec>,
     wasm_config: WasmConfig,
+    compiled_rules: Option<Arc<CompiledRuleSet>>,
+    wasm_rules: RwLock<Option<Arc<CompiledRules>>>,
 }
 
 impl DynamicEngine {
@@ -1853,17 +1968,22 @@ impl DynamicEngine {
         let scope = make_scope_enter(codec.clone());
         let engine = Engine::<DynamicProgram>::start_with_scope(dir, options, Some(scope))
             .map_err(|e: OpenError| e.to_string())?;
-        let wasm_checker = match wasm_bytes {
-            Some(bytes) => {
-                let compiled = CompiledRules::compile(bytes, wasm_config)?;
-                Some(make_raw_wasm_checker(&compiled, codec.clone())?)
-            }
+        let compiled_wasm = match wasm_bytes {
+            Some(bytes) => Some(Arc::new(CompiledRules::compile(bytes, wasm_config)?)),
             None => None,
         };
-        let checker = if schema.has_any_declarative_rules() {
-            make_tiered_checker(schema.clone(), wasm_checker)?
+        let compiled_rules = if schema.has_any_declarative_rules() {
+            Some(Arc::new(compile_rules(&schema)?))
         } else {
-            wasm_checker.ok_or("no rules configured")?
+            None
+        };
+        let wasm_checker = match &compiled_wasm {
+            Some(compiled) => Some(make_raw_wasm_checker(compiled, codec.clone())?),
+            None => None,
+        };
+        let checker = match &compiled_rules {
+            Some(ruleset) => make_tiered_checker_shared(ruleset.clone(), wasm_checker),
+            None => wasm_checker.ok_or("no rules configured")?,
         };
         engine
             .set_checker(Some(checker))
@@ -1873,6 +1993,8 @@ impl DynamicEngine {
             schema,
             codec,
             wasm_config,
+            compiled_rules,
+            wasm_rules: RwLock::new(compiled_wasm),
         })
     }
 
@@ -1912,18 +2034,20 @@ impl DynamicEngine {
 
     /// Hot-swaps the Wasm rule module without restarting or reloading state.
     pub fn hot_swap(&self, wasm_bytes: &[u8]) -> Result<SwapStats, String> {
-        let compiled = CompiledRules::compile(wasm_bytes, self.wasm_config)?;
+        let compiled = Arc::new(CompiledRules::compile(wasm_bytes, self.wasm_config)?);
         let compile_us = compiled.compile_us();
         let t0 = std::time::Instant::now();
         let wasm_checker = make_raw_wasm_checker(&compiled, self.codec.clone())?;
-        let checker = if self.schema.has_any_declarative_rules() {
-            make_tiered_checker(self.schema.clone(), Some(wasm_checker))?
-        } else {
-            wasm_checker
+        let checker = match &self.compiled_rules {
+            Some(ruleset) => make_tiered_checker_shared(ruleset.clone(), Some(wasm_checker)),
+            None => wasm_checker,
         };
         self.engine
             .set_checker(Some(checker))
             .map_err(|e| e.to_string())?;
+        if let Ok(mut guard) = self.wasm_rules.write() {
+            *guard = Some(compiled);
+        }
         let instantiate_us = t0.elapsed().as_micros() as u64;
         Ok(SwapStats {
             compile_us,
@@ -2188,6 +2312,369 @@ impl DynamicEngine {
         }
         Ok(json!({ "rows": rows }))
     }
+
+    /// Captures a wait-free immutable point-in-time [`Snapshot`] of the
+    /// published state so many branches can be bulk-forked against a single
+    /// pinned base epoch.
+    pub fn snapshot(&self) -> Arc<Snapshot<DynamicProgram>> {
+        self.engine.snapshot()
+    }
+
+    /// Forks an ephemeral Copy-on-Write [`DynamicBranch`] over the current
+    /// published state in O(1) time without disturbing live reads or writes.
+    pub fn fork_branch(&self) -> Result<DynamicBranch, String> {
+        self.fork_branch_with_options(BranchOptions::default())
+    }
+
+    /// Like [`DynamicEngine::fork_branch`], with explicit [`BranchOptions`].
+    pub fn fork_branch_with_options(
+        &self,
+        options: BranchOptions,
+    ) -> Result<DynamicBranch, String> {
+        let snap = self.snapshot();
+        self.fork_branch_from_snapshot(&snap, options)
+    }
+
+    /// Forks an ephemeral Copy-on-Write [`DynamicBranch`] from a previously
+    /// captured [`Snapshot`].
+    pub fn fork_branch_from_snapshot(
+        &self,
+        snap: &Snapshot<DynamicProgram>,
+        options: BranchOptions,
+    ) -> Result<DynamicBranch, String> {
+        let mut branch = self.engine.fork_branch_from_snapshot(snap, options);
+        let wasm_rules = self
+            .wasm_rules
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let checker = build_dynamic_branch_checker(
+            self.compiled_rules.as_ref(),
+            wasm_rules.as_ref(),
+            &self.codec,
+        )?;
+        branch.set_checker(Some(checker));
+        Ok(DynamicBranch {
+            branch,
+            schema: self.schema.clone(),
+            codec: self.codec.clone(),
+            compiled_rules: self.compiled_rules.clone(),
+            wasm_rules,
+        })
+    }
+}
+
+fn build_dynamic_branch_checker(
+    compiled_rules: Option<&Arc<CompiledRuleSet>>,
+    wasm_rules: Option<&Arc<CompiledRules>>,
+    codec: &Arc<DynamicCodec>,
+) -> Result<dimedb::Checker<DynamicProgram>, String> {
+    let wasm_checker = match wasm_rules {
+        Some(compiled) => Some(make_raw_wasm_checker(compiled, codec.clone())?),
+        None => None,
+    };
+    match compiled_rules {
+        Some(ruleset) => Ok(make_tiered_checker_shared(ruleset.clone(), wasm_checker)),
+        None => wasm_checker.ok_or_else(|| "no rules configured".to_string()),
+    }
+}
+
+fn decode_dynamic_writes(schema: &DynamicSchema, writes: &[DynamicWrite]) -> Vec<DynamicRowChange> {
+    let mut changes = Vec::with_capacity(writes.len());
+    for w in writes {
+        let (tag, key_bytes, val_opt) = match w {
+            DynamicWrite::Put { table, key, val } => (*table, key.as_slice(), Some(val.as_slice())),
+            DynamicWrite::Delete { table, key } => (*table, key.as_slice(), None),
+        };
+        let Some(table) = schema.tables.iter().find(|t| t.tag == tag) else {
+            continue;
+        };
+        let mut kr = Reader::new(key_bytes);
+        let Some(key) = decode_json_value(&table.key, &mut kr) else {
+            continue;
+        };
+        let row = match val_opt {
+            Some(v) => decode_row_json(table, v).ok(),
+            None => None,
+        };
+        changes.push(DynamicRowChange {
+            table: table.name.clone(),
+            key,
+            row,
+        });
+    }
+    changes
+}
+
+/// An isolated, ephemeral in-memory Copy-on-Write branch over a
+/// [`DynamicEngine`] or `DynamicClusterNode` snapshot.
+pub struct DynamicBranch {
+    branch: Branch<DynamicProgram>,
+    schema: Arc<DynamicSchema>,
+    codec: Arc<DynamicCodec>,
+    compiled_rules: Option<Arc<CompiledRuleSet>>,
+    wasm_rules: Option<Arc<CompiledRules>>,
+}
+
+impl DynamicBranch {
+    #[inline]
+    pub fn base_seq(&self) -> u64 {
+        self.branch.base_seq()
+    }
+
+    #[inline]
+    pub fn seq(&self) -> u64 {
+        self.branch.seq()
+    }
+
+    #[inline]
+    pub fn schema(&self) -> &DynamicSchema {
+        &self.schema
+    }
+
+    #[inline]
+    pub fn total_rows(&self) -> u64 {
+        self.branch.total_rows()
+    }
+
+    /// Number of distinct keys mutated in this branch's CoW overlay.
+    #[inline]
+    pub fn overlay_rows(&self) -> usize {
+        self.branch.state().overlay_row_count()
+    }
+
+    /// Approximate memory footprint (in bytes) of this branch's CoW overlay.
+    #[inline]
+    pub fn overlay_bytes(&self) -> usize {
+        self.branch.state().overlay_bytes()
+    }
+
+    /// Forks a nested child branch from this branch's current state.
+    pub fn fork(&self) -> Result<Self, String> {
+        let mut child = self.branch.fork();
+        let checker = build_dynamic_branch_checker(
+            self.compiled_rules.as_ref(),
+            self.wasm_rules.as_ref(),
+            &self.codec,
+        )?;
+        child.set_checker(Some(checker));
+        Ok(DynamicBranch {
+            branch: child,
+            schema: self.schema.clone(),
+            codec: self.codec.clone(),
+            compiled_rules: self.compiled_rules.clone(),
+            wasm_rules: self.wasm_rules.clone(),
+        })
+    }
+
+    /// Executes a named command against this branch's CoW overlay.
+    pub fn call_json(
+        &mut self,
+        command_name: &str,
+        request_id: u128,
+        args: &JsonValue,
+    ) -> Result<JsonValue, String> {
+        let (out, _) = self.call_json_with_changes(command_name, request_id, args, None)?;
+        Ok(out)
+    }
+
+    /// Executes a named command against this branch's CoW overlay (at an
+    /// optional explicit `now_ms` timestamp) and returns `(outcome_json, applied_row_changes)`.
+    pub fn call_json_with_changes(
+        &mut self,
+        command_name: &str,
+        request_id: u128,
+        args: &JsonValue,
+        now_ms: Option<u64>,
+    ) -> Result<(JsonValue, Vec<DynamicRowChange>), String> {
+        let _g = enter_dynamic_codec(self.codec.clone());
+        let cmd_bytes = encode_command(&self.schema, command_name, args)?;
+        let ts = now_ms.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64)
+        });
+        let (outcome, writes) = self
+            .branch
+            .call_with_writes(request_id, &DynamicCommand(cmd_bytes), ts);
+        let changes = decode_dynamic_writes(&self.schema, &writes);
+        let out = outcome_to_json(&self.schema, self.codec.fallback_error_tag, outcome);
+        Ok((out, changes))
+    }
+
+    /// Looks up the outcome of `request_id` in this branch (falling back to
+    /// pre-fork base records).
+    pub fn lookup_json(&self, request_id: u128) -> Result<JsonValue, String> {
+        let _g = enter_dynamic_codec(self.codec.clone());
+        let found = self
+            .branch
+            .lookup(request_id)
+            .map_err(|e| e.to_string())?;
+        Ok(lookup_to_json(
+            &self.schema,
+            self.codec.fallback_error_tag,
+            found,
+        ))
+    }
+
+    /// Reads one row by JSON key from `table_name` in this branch.
+    pub fn get_json(&self, table_name: &str, key: &JsonValue) -> Result<Option<JsonValue>, String> {
+        let _g = enter_dynamic_codec(self.codec.clone());
+        let table = self
+            .schema
+            .tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(table_name))
+            .ok_or_else(|| format!("unknown table `{table_name}`"))?;
+        let mut key_bytes = Vec::new();
+        encode_json_value(&table.key, key, &mut key_bytes)?;
+        let Some(bytes) = self.branch.state().get(table.tag, &key_bytes) else {
+            return Ok(None);
+        };
+        Ok(Some(decode_row_json(table, bytes)?))
+    }
+
+    /// Paginated scan over `table_name` in logical `WireType` key order in this branch.
+    pub fn list_json(
+        &self,
+        table_name: &str,
+        after_key: Option<&JsonValue>,
+        limit: usize,
+    ) -> Result<JsonValue, String> {
+        const DEFAULT_LIMIT: usize = 50;
+        const MAX_LIMIT: usize = 1000;
+        let _g = enter_dynamic_codec(self.codec.clone());
+        let table = self
+            .schema
+            .tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(table_name))
+            .ok_or_else(|| format!("unknown table `{table_name}`"))?;
+        let limit = if limit == 0 {
+            DEFAULT_LIMIT
+        } else {
+            limit.min(MAX_LIMIT)
+        };
+        let after_bytes = match after_key {
+            Some(v) if !v.is_null() => {
+                let mut buf = Vec::new();
+                encode_json_value(&table.key, v, &mut buf)?;
+                Some(buf)
+            }
+            _ => None,
+        };
+        let raw_entries = self
+            .branch
+            .state()
+            .list_after(table.tag, after_bytes.as_deref(), limit + 1)?;
+        let has_more = raw_entries.len() > limit;
+        let mut rows = Vec::with_capacity(raw_entries.len().min(limit));
+        let mut last_key = JsonValue::Null;
+        for (k_bytes, v_bytes) in raw_entries.into_iter().take(limit) {
+            let mut kr = Reader::new(&k_bytes);
+            let key_json = decode_json_value(&table.key, &mut kr)
+                .ok_or_else(|| format!("failed to decode key for `{}`", table.name))?;
+            let row_json = decode_row_json(table, &v_bytes)?;
+            last_key = key_json.clone();
+            rows.push(json!({ "key": key_json, "row": row_json }));
+        }
+        let next_cursor = if has_more { last_key } else { JsonValue::Null };
+        Ok(json!({
+            "rows": rows,
+            "next_cursor": next_cursor,
+        }))
+    }
+
+    /// Finds rows in `table_name` matching indexed `field_name == value` in this branch.
+    pub fn find_json(
+        &self,
+        table_name: &str,
+        field_name: &str,
+        value: &JsonValue,
+        limit: usize,
+    ) -> Result<JsonValue, String> {
+        const DEFAULT_LIMIT: usize = 50;
+        const MAX_LIMIT: usize = 1000;
+        let _g = enter_dynamic_codec(self.codec.clone());
+        let table = self
+            .schema
+            .tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(table_name))
+            .ok_or_else(|| format!("unknown table `{table_name}`"))?;
+        let idx = table
+            .resolved_indexes()
+            .into_iter()
+            .find(|i| i.field.eq_ignore_ascii_case(field_name))
+            .ok_or_else(|| {
+                format!(
+                    "table `{}` has no declared index on field `{field_name}`",
+                    table.name
+                )
+            })?;
+        let field_pos = table
+            .fields
+            .iter()
+            .position(|f| f.name == idx.field)
+            .ok_or_else(|| {
+                format!(
+                    "table `{}` index references unknown field `{}`",
+                    table.name, idx.field
+                )
+            })?;
+        let limit = if limit == 0 {
+            DEFAULT_LIMIT
+        } else {
+            limit.min(MAX_LIMIT)
+        };
+        let mut target_bytes = Vec::new();
+        encode_json_value(&idx.ty, value, &mut target_bytes)?;
+
+        let raw_matches: Vec<(Vec<u8>, Vec<u8>)> = self
+            .branch
+            .state()
+            .iter_indexed(table.tag, field_pos, &target_bytes)
+            .take(limit)
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect();
+
+        let mut rows = Vec::with_capacity(raw_matches.len());
+        for (k_bytes, v_bytes) in raw_matches {
+            let mut kr = Reader::new(&k_bytes);
+            let key_json = decode_json_value(&table.key, &mut kr)
+                .ok_or_else(|| format!("failed to decode key for `{}`", table.name))?;
+            let row_json = decode_row_json(table, &v_bytes)?;
+            rows.push(json!({ "key": key_json, "row": row_json }));
+        }
+        Ok(json!({ "rows": rows }))
+    }
+
+    /// Returns a structured JSON diff of all row puts and deletes staged in
+    /// this branch's Copy-on-Write overlay in O(Δ) time.
+    pub fn diff_json(&self) -> Result<JsonValue, String> {
+        let _g = enter_dynamic_codec(self.codec.clone());
+        let writes = self.branch.diff();
+        let changes = decode_dynamic_writes(&self.schema, &writes);
+        let mut by_table: BTreeMap<String, (Vec<JsonValue>, Vec<JsonValue>)> = BTreeMap::new();
+        for ch in changes {
+            let entry = by_table.entry(ch.table).or_default();
+            match ch.row {
+                Some(row) => entry.0.push(json!({ "key": ch.key, "row": row })),
+                None => entry.1.push(ch.key),
+            }
+        }
+        let mut tables_obj = Map::new();
+        for (tname, (puts, deletes)) in by_table {
+            tables_obj.insert(tname, json!({ "puts": puts, "deletes": deletes }));
+        }
+        Ok(json!({
+            "base_seq": self.base_seq(),
+            "seq": self.seq(),
+            "overlay_rows": self.overlay_rows(),
+            "overlay_bytes": self.overlay_bytes(),
+            "tables": JsonValue::Object(tables_obj),
+        }))
+    }
 }
 
 /// One decoded row mutation emitted by [`DynamicFeedSubscription`].
@@ -2278,10 +2765,10 @@ pub use consensus_dynamic::{DynamicClusterConfig, DynamicClusterError, DynamicCl
 mod consensus_dynamic {
     use std::collections::HashMap;
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::{Arc, RwLock};
     use std::time::Duration;
 
-    use dimedb::Options;
+    use dimedb::{Branch, Options};
     use dimedb::wire::Reader;
     use dimedb_consensus::{
         AppBlobHandler, AppSnapshotExporter, AppSnapshotInstaller, CallError, ClusterConfig,
@@ -2290,10 +2777,12 @@ mod consensus_dynamic {
     use serde_json::{Value as JsonValue, json};
 
     use super::{
-        DynamicCodec, DynamicCommand, DynamicFeedSubscription, DynamicProgram, DynamicSchema,
-        DynamicState, decode_json_value, decode_row_json, encode_command, encode_json_value,
-        lookup_to_json, make_raw_wasm_checker, make_scope_enter, outcome_to_json,
+        DynamicBranch, DynamicCodec, DynamicCommand, DynamicFeedSubscription, DynamicProgram,
+        DynamicSchema, DynamicState, build_dynamic_branch_checker, decode_json_value,
+        decode_row_json, encode_command, encode_json_value, lookup_to_json, make_raw_wasm_checker,
+        make_scope_enter, outcome_to_json,
     };
+    use crate::rules::{CompiledRuleSet, compile_rules, make_tiered_checker_shared};
     use crate::{CompiledRules, WasmConfig};
 
     /// Error returned by [`DynamicClusterNode`] operations.
@@ -2396,6 +2885,9 @@ mod consensus_dynamic {
         schema: Arc<DynamicSchema>,
         codec: Arc<DynamicCodec>,
         read_consistency: ReadConsistency,
+        limits: dimedb::Limits,
+        compiled_rules: Option<Arc<CompiledRuleSet>>,
+        wasm_rules: Arc<RwLock<Option<Arc<CompiledRules>>>>,
     }
 
     impl DynamicClusterNode {
@@ -2434,9 +2926,17 @@ mod consensus_dynamic {
                     "no Wasm rules provided and commands {missing:?} have no declarative `[commands.rule]`"
                 ));
             }
-            if let Some(bytes) = wasm_bytes {
-                let _ = CompiledRules::compile(bytes, wasm_config)?;
-            }
+            let initial_wasm = match wasm_bytes {
+                Some(bytes) => Some(Arc::new(CompiledRules::compile(bytes, wasm_config)?)),
+                None => None,
+            };
+            let compiled_rules = if schema.has_any_declarative_rules() {
+                Some(Arc::new(compile_rules(&schema)?))
+            } else {
+                None
+            };
+            let wasm_rules = Arc::new(RwLock::new(initial_wasm));
+            let limits = options.limits;
             let mut cfg = ClusterConfig::<DynamicProgram>::new(
                 cluster.node_id,
                 cluster.listen_addr,
@@ -2456,22 +2956,26 @@ mod consensus_dynamic {
             cfg.options = options;
             cfg.scope = Some(make_scope_enter(codec.clone()));
             cfg.initial_rules_wasm = Some(wasm_bytes.map(|b| b.to_vec()).unwrap_or_default());
-            let schema_for_compiler = schema.clone();
+            let rules_for_compiler = compiled_rules.clone();
             let codec_for_compiler = codec.clone();
+            let wasm_slot = wasm_rules.clone();
             cfg.rule_compiler = Some(Arc::new(move |bytes: &[u8]| {
                 let wasm_checker = if bytes.is_empty() {
+                    if let Ok(mut g) = wasm_slot.write() {
+                        *g = None;
+                    }
                     None
                 } else {
-                    let compiled = CompiledRules::compile(bytes, wasm_config)?;
-                    Some(make_raw_wasm_checker(
-                        &compiled,
-                        codec_for_compiler.clone(),
-                    )?)
+                    let compiled = Arc::new(CompiledRules::compile(bytes, wasm_config)?);
+                    let checker = make_raw_wasm_checker(&compiled, codec_for_compiler.clone())?;
+                    if let Ok(mut g) = wasm_slot.write() {
+                        *g = Some(compiled);
+                    }
+                    Some(checker)
                 };
-                if schema_for_compiler.has_any_declarative_rules() {
-                    crate::rules::make_tiered_checker(schema_for_compiler.clone(), wasm_checker)
-                } else {
-                    wasm_checker.ok_or_else(|| "no rules configured".to_string())
+                match &rules_for_compiler {
+                    Some(ruleset) => Ok(make_tiered_checker_shared(ruleset.clone(), wasm_checker)),
+                    None => wasm_checker.ok_or_else(|| "no rules configured".to_string()),
                 }
             }));
             let node = ConsensusNode::open(dir, cfg).map_err(|e| e.to_string())?;
@@ -2480,6 +2984,31 @@ mod consensus_dynamic {
                 schema,
                 codec,
                 read_consistency: cluster.read_consistency,
+                limits,
+                compiled_rules,
+                wasm_rules,
+            })
+        }
+
+        /// Forks a node-local ephemeral Copy-on-Write [`DynamicBranch`] over
+        /// this cluster node's locally committed state in O(1) time (never
+        /// replicated through Raft).
+        pub fn fork_branch(&self) -> Result<DynamicBranch, String> {
+            let snap = self.node.snapshot_local();
+            let mut branch = Branch::from_state(&snap.state, snap.seq, self.limits);
+            let wasm_rules = self.wasm_rules.read().ok().and_then(|g| g.clone());
+            let checker = build_dynamic_branch_checker(
+                self.compiled_rules.as_ref(),
+                wasm_rules.as_ref(),
+                &self.codec,
+            )?;
+            branch.set_checker(Some(checker));
+            Ok(DynamicBranch {
+                branch,
+                schema: self.schema.clone(),
+                codec: self.codec.clone(),
+                compiled_rules: self.compiled_rules.clone(),
+                wasm_rules,
             })
         }
 

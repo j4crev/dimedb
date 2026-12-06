@@ -156,6 +156,27 @@ impl<K: Ord + Clone, V, I: IndexBy<V>> Table<K, V, I> {
         self.rows.is_empty()
     }
 
+    /// Forks a Copy-on-Write branch overlay over this table (and its secondary
+    /// index) in O(1) time without affecting the primary writer.
+    pub fn fork_overlay(&self) -> Self {
+        Table {
+            rows: self.rows.fork_overlay(),
+            index: self.index.fork_overlay(),
+            by: PhantomData,
+        }
+    }
+
+    /// Iterates every `(key, Some(val) | None)` entry mutated in this table's
+    /// branch overlay (`None` if this table is not an overlay).
+    pub fn overlay_iter(&self) -> Option<crate::btree::RawIter<'_, K, Option<V>>> {
+        self.rows.overlay_iter()
+    }
+
+    /// Number of distinct keys touched in this table's branch overlay.
+    pub fn overlay_len(&self) -> usize {
+        self.rows.overlay_len()
+    }
+
     #[cfg(test)]
     pub(crate) fn row_node_ptrs(&self) -> std::collections::HashSet<usize> {
         self.rows.node_ptrs()
@@ -327,19 +348,19 @@ where
 }
 
 /// The rows: the index follows from them.
-impl<K: Debug, V: Debug, I: IndexBy<V>> Debug for Table<K, V, I> {
+impl<K: Debug + Ord, V: Debug, I: IndexBy<V>> Debug for Table<K, V, I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_map().entries(self.rows.iter()).finish()
     }
 }
 
-impl<K: PartialEq, V: PartialEq, I: IndexBy<V>> PartialEq for Table<K, V, I> {
+impl<K: PartialEq + Ord, V: PartialEq, I: IndexBy<V>> PartialEq for Table<K, V, I> {
     fn eq(&self, other: &Self) -> bool {
         self.rows == other.rows
     }
 }
 
-impl<K: Eq, V: Eq, I: IndexBy<V>> Eq for Table<K, V, I> {}
+impl<K: Eq + Ord, V: Eq, I: IndexBy<V>> Eq for Table<K, V, I> {}
 
 /// `table[&key]`, which panics if there is no such row.
 impl<K: Ord + Clone, V, I: IndexBy<V>> ops::Index<&K> for Table<K, V, I> {
@@ -351,7 +372,7 @@ impl<K: Ord + Clone, V, I: IndexBy<V>> ops::Index<&K> for Table<K, V, I> {
 }
 
 /// A count, then the keys and rows in key order.
-impl<K: Encode, V: Encode, I: IndexBy<V>> Encode for Table<K, V, I> {
+impl<K: Encode + Ord, V: Encode, I: IndexBy<V>> Encode for Table<K, V, I> {
     // The secondary index is rebuilt on open and never stored, so it is excluded.
     const LAYOUT_HASH: u64 = wire::layout_hash_u64(
         wire::layout_hash_u64(wire::layout_hash_init("Table"), K::LAYOUT_HASH),
@@ -464,6 +485,12 @@ pub trait Rows {
 
     /// Decodes a wire-encoded `key` into a `Row::Delete`.
     fn decode_delete(key: &[u8]) -> Option<Self::Row>;
+
+    /// Forks a Copy-on-Write branch overlay over this table in O(1) time.
+    fn fork_overlay(&self) -> Self;
+
+    /// Returns all row puts and deletes staged in this table's CoW overlay.
+    fn overlay_writes(&self) -> Vec<Self::Row>;
 }
 
 /// A key on its own, encoded.
@@ -637,6 +664,21 @@ where
     fn decode_delete(key: &[u8]) -> Option<Row<K, V>> {
         Some(Row::Delete(decode_key::<K>(key)?))
     }
+
+    fn fork_overlay(&self) -> Self {
+        Table::fork_overlay(self)
+    }
+
+    fn overlay_writes(&self) -> Vec<Row<K, V>> {
+        let Some(iter) = self.rows.overlay_iter() else {
+            return Vec::new();
+        };
+        iter.map(|(k, opt)| match opt {
+            Some(v) => Row::Put(k.clone(), v.clone()),
+            None => Row::Delete(k.clone()),
+        })
+        .collect()
+    }
 }
 
 /// Some rows of one table, copied in key order.
@@ -762,5 +804,15 @@ pub trait Tables: Default + Clone + Eq + Debug + Send + Sync + Encode + Decode +
     /// Decodes a wire-encoded `key` into a `Delete` write for `table`.
     fn decode_delete(_table: u8, _key: &[u8]) -> Option<Self::Write> {
         None
+    }
+
+    /// Forks a Copy-on-Write branch overlay over every table in this state in O(1) time.
+    fn fork_overlay(&self) -> Self {
+        self.clone()
+    }
+
+    /// Returns every write (`Put` / `Delete`) staged in this state's CoW branch overlay.
+    fn overlay_writes(&self) -> Vec<Self::Write> {
+        Vec::new()
     }
 }
