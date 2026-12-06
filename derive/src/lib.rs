@@ -509,6 +509,18 @@ fn tables(input: &DeriveInput) -> Result<Tokens> {
         let (variant, ty, tag) = (&t.variant, t.ty, t.tag);
         quote!(#tag => <#ty as ::dimedb::table::Rows>::decode_delete(key).map(#writes::#variant),)
     });
+    let fork_fields = tables.iter().map(|t| {
+        let (field, ty) = (t.field, t.ty);
+        quote!(#field: <#ty as ::dimedb::table::Rows>::fork_overlay(&self.#field),)
+    });
+    let overlay_write_stmts = tables.iter().map(|t| {
+        let (field, variant, ty) = (t.field, &t.variant, t.ty);
+        quote!(
+            for __row in <#ty as ::dimedb::table::Rows>::overlay_writes(&self.#field) {
+                __out.push(#writes::#variant(__row));
+            }
+        )
+    });
 
     Ok(quote! {
         #[doc = #doc]
@@ -729,6 +741,18 @@ fn tables(input: &DeriveInput) -> Result<Tokens> {
                     #(#dec_del_arms)*
                     _ => ::std::option::Option::None,
                 }
+            }
+
+            fn fork_overlay(&self) -> Self {
+                Self {
+                    #(#fork_fields)*
+                }
+            }
+
+            fn overlay_writes(&self) -> ::std::vec::Vec<#writes> {
+                let mut __out = ::std::vec::Vec::new();
+                #(#overlay_write_stmts)*
+                __out
             }
         }
     })

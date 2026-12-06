@@ -18,12 +18,13 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::core::{self, AtomicPublisher, Faults, Limits, Outcome, Writer, key_time};
+use crate::branch::{BaseIdLookup, Branch, BranchOptions};
+use crate::core::{self, AtomicPublisher, Faults, Limits, Outcome, Snapshot, Writer, key_time};
 use crate::disk::{Dir, FileDir};
 use crate::feed::{self, BatchReceiver, ChangeEvent, FeedSubscription, LogShipper, ShipBatch};
 use crate::log::OpenError;
@@ -447,6 +448,7 @@ struct Shared<P: Program> {
     /// The flusher took the batch, so there is room again.
     room: Condvar,
     published: AtomicPublisher<P>,
+    limits: Limits,
     /// Highest sequence number already flushed to disk and published to readers.
     flushed_seq: AtomicU64,
     stopped: AtomicBool,
@@ -648,6 +650,7 @@ impl<P: Program> Engine<P> {
             work: Condvar::new(),
             room: Condvar::new(),
             published: AtomicPublisher::from_publisher(publisher),
+            limits: options.limits,
             flushed_seq: AtomicU64::new(initial_seq),
             stopped: AtomicBool::new(false),
             abort_on_writer_panic: options.abort_on_writer_panic,
@@ -1166,6 +1169,37 @@ impl<P: Program> Engine<P> {
         self.shared.published.seq()
     }
 
+    /// Captures a wait-free, immutable point-in-time [`Snapshot`] of the
+    /// published state. Share one snapshot across many
+    /// [`Engine::fork_branch_from_snapshot`] calls so bulk-forked branches pin a
+    /// single base epoch.
+    pub fn snapshot(&self) -> Arc<Snapshot<P>> {
+        self.shared.published.snapshot()
+    }
+
+    /// Forks an ephemeral Copy-on-Write [`Branch`] over the current published
+    /// state in O(1) time without blocking or disturbing the live writer.
+    pub fn fork_branch(&self) -> Branch<P> {
+        self.fork_branch_with_options(BranchOptions::default())
+    }
+
+    /// Like [`Engine::fork_branch`], with explicit [`BranchOptions`].
+    pub fn fork_branch_with_options(&self, options: BranchOptions) -> Branch<P> {
+        let snap = self.snapshot();
+        self.fork_branch_from_snapshot(&snap, options)
+    }
+
+    /// Forks an ephemeral Copy-on-Write [`Branch`] from a previously captured
+    /// [`Snapshot`].
+    pub fn fork_branch_from_snapshot(
+        &self,
+        snap: &Snapshot<P>,
+        options: BranchOptions,
+    ) -> Branch<P> {
+        let base_lookup = make_base_id_lookup(&self.shared);
+        Branch::from_snapshot(snap, self.shared.limits, Some(base_lookup), options)
+    }
+
     /// Hot-swaps the rule evaluator used for incoming commands without
     /// restarting the database or reloading state. Pass `None` to restore
     /// the compiled [`Program::check`].
@@ -1266,6 +1300,30 @@ impl<P: Program> Lookups<P> {
     pub async fn lookup_async(&self, request_id: u128) -> Result<Lookup<P::Reply>, LookupError> {
         lookup_async(&self.0, request_id).await
     }
+}
+
+fn make_base_id_lookup<P: Program>(shared: &Arc<Shared<P>>) -> BaseIdLookup<P::Reply> {
+    let weak: Weak<Shared<P>> = Arc::downgrade(shared);
+    Arc::new(move |request_id: u128| {
+        let Some(shared) = weak.upgrade() else {
+            return Err(LookupError::Stopped);
+        };
+        if shared.stopped.load(Ordering::Acquire) {
+            return Err(LookupError::Stopped);
+        }
+        let mem = {
+            let front = shared.front.lock().map_err(|_| LookupError::Stopped)?;
+            match front.writer.ids().lookup_memory(request_id) {
+                store::MemoryLookup::Found(rec) => Some(Some(rec.clone())),
+                store::MemoryLookup::ColdHit => None,
+                store::MemoryLookup::Absent => Some(None),
+            }
+        };
+        if let Some(found) = mem {
+            return Ok(found);
+        }
+        (shared.find_recorded)(request_id).map_err(LookupError::Files)
+    })
 }
 
 fn lookup<P: Program>(

@@ -187,3 +187,28 @@ database and backup directories are created with mode `0700` and files
 (including CLI exports) with mode `0600`. Stray non-database entries or
 subdirectories (such as `lost+found`) are ignored by disk-usage accounting.
 Every file records the `Program::VERSION` that wrote it.
+
+## Ephemeral Copy-on-Write Branches
+
+`Engine::fork_branch` (and `DynamicEngine::fork_branch` / `DynamicClusterNode::fork_branch`
+in `dimedb-wasm`) creates an isolated in-memory [`Branch`] over a wait-free
+published snapshot in O(1) time without touching the live writer, WAL,
+publisher, change feed, or Raft log.
+
+Under the hood, each `CowBTreeMap` / `CowBTreeSet` (both typed `Table<K, V, I>`
+and `DynamicState`) pins the base snapshot strictly read-only in `TreeEpoch::pins`
+and stages all branch mutations (`Some(value)` puts and `None` tombstones) in a
+separate per-branch overlay tree:
+
+- The primary writer never loses `writer_id` ownership and never triggers a full
+  deep-clone.
+- Reads, ordered scans, and secondary index lookups (`Table::find`, `find_json`)
+  transparently merge the small overlay over the pinned base snapshot.
+- `Branch::call` / `Branch::call_with_writes` enforces the same `Program::check`,
+  `Program::check_invariants`, `Limits::max_rows`, and `request_id`
+  deduplication rules as the primary engine, and `Branch::diff` returns the
+  exact staged row puts and deletes in O(Δ) time.
+- For bulk forking (e.g. spawning 100 agent sandboxes), call `Engine::snapshot`
+  once and pass it to `Engine::fork_branch_from_snapshot` so every branch shares
+  a single pinned base epoch. Dropping a branch unpins its epoch so
+  `TreeEpoch` reclaims any superseded base nodes immediately.

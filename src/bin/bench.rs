@@ -94,6 +94,13 @@ fn main() {
         ["limits", dir, seconds @ ..] if seconds.len() <= 1 => {
             bench_limits(Path::new(dir), duration(seconds));
         }
+        ["branch"] => bench_branch(100_000, 100),
+        ["branch", accounts, branches] => {
+            bench_branch(
+                accounts.parse().expect("accounts"),
+                branches.parse().expect("branches"),
+            );
+        }
         _ => {
             eprintln!(
                 "usage: bench flush <dir> | bench run|run-debit <dir> [seconds] \
@@ -1605,5 +1612,64 @@ fn bench_limits(dir: &Path, seconds: u64) {
         "RESULT system=dimedb scenario=limits mode=reject-too-many-ids ops_s={rej_ops} p50_ns={} p99_ns={} verified=yes",
         percentile(&rej_ns, 50),
         percentile(&rej_ns, 99),
+    );
+}
+
+/// Measures O(1) Copy-on-Write branch forking, isolated mutations, reads, and
+/// `diff()` across `branch_count` concurrent branches over `accounts` rows.
+fn bench_branch(accounts: u64, branch_count: usize) {
+    let mut state = State::default();
+    for i in 0..accounts {
+        state.accounts.put(
+            i,
+            Account {
+                balance: START,
+                credited: START,
+                debited: 0,
+            },
+        );
+    }
+    let t_fork = Instant::now();
+    let mut branches: Vec<dimedb::Branch<App>> = (0..branch_count)
+        .map(|_| dimedb::Branch::from_state(&state, 1, Limits::default()))
+        .collect();
+    let fork_total_us = t_fork.elapsed().as_micros() as u64;
+    let fork_avg_ns = (t_fork.elapsed().as_nanos() / branch_count.max(1) as u128) as u64;
+
+    const MUTS_PER_BRANCH: u64 = 100;
+    let t_mut = Instant::now();
+    for (b_idx, br) in branches.iter_mut().enumerate() {
+        for m in 0..MUTS_PER_BRANCH {
+            let from = ((b_idx as u64) * 31 + m) % accounts.max(2);
+            let to = (from + 1) % accounts.max(2);
+            let out = br.call(
+                100_000 + (b_idx as u128) * 10_000 + m as u128,
+                &Command::Transfer {
+                    from,
+                    to,
+                    amount: 1,
+                },
+            );
+            assert_eq!(out, Outcome::Done(Reply::Ok));
+        }
+    }
+    let mut_elapsed = t_mut.elapsed();
+    let total_muts = (branch_count as u64) * MUTS_PER_BRANCH;
+    let mut_ops_s = (total_muts as f64 / mut_elapsed.as_secs_f64()) as u64;
+
+    let t_diff = Instant::now();
+    let mut total_diff_rows = 0usize;
+    for br in &branches {
+        total_diff_rows += black_box(br.diff().len());
+    }
+    let diff_avg_us = (t_diff.elapsed().as_micros() / branch_count.max(1) as u128) as u64;
+
+    // Verify base state remained untouched.
+    assert_eq!(state.accounts[&0].balance, START);
+    println!(
+        "RESULT system=dimedb scenario=cow-branch accounts={accounts} branches={branch_count} \
+         fork_total_us={fork_total_us} fork_avg_ns={fork_avg_ns} \
+         muts_per_branch={MUTS_PER_BRANCH} mut_ops_s={mut_ops_s} \
+         diff_avg_us={diff_avg_us} total_diff_rows={total_diff_rows} verified=yes"
     );
 }
