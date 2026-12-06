@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "dimedb"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "arc-swap",
  "crc32c",
@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "dimedb-cli"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "clap",
  "crc32c",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "dimedb-consensus"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "chacha20poly1305",
  "crc32c",
@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "dimedb-derive"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "dimedb-ffi"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "dimedb",
  "dimedb-wasm",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "dimedb-http"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "dimedb",
  "httparse",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "dimedb-replication"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "crc32c",
  "dimedb",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "dimedb-wasm"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "dimedb",
  "dimedb-consensus",

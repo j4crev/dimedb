@@ -36,13 +36,25 @@ fn engine_branches_are_isolated_support_secondary_indexes_and_dedupe() {
     // Seed production state.
     assert_eq!(
         engine
-            .call(1, Command::CreateAccount { account: 1, balance: 1_000 })
+            .call(
+                1,
+                Command::CreateAccount {
+                    account: 1,
+                    balance: 1_000
+                }
+            )
             .unwrap(),
         Outcome::Done(Reply::Ok)
     );
     assert_eq!(
         engine
-            .call(2, Command::CreateAccount { account: 2, balance: 500 })
+            .call(
+                2,
+                Command::CreateAccount {
+                    account: 2,
+                    balance: 500
+                }
+            )
             .unwrap(),
         Outcome::Done(Reply::Ok)
     );
@@ -74,7 +86,13 @@ fn engine_branches_are_isolated_support_secondary_indexes_and_dedupe() {
     // Mutate prod AFTER forking — branches must NOT see these changes.
     assert_eq!(
         engine
-            .call(5, Command::Credit { account: 1, amount: 5_000 })
+            .call(
+                5,
+                Command::Credit {
+                    account: 1,
+                    amount: 5_000
+                }
+            )
             .unwrap(),
         Outcome::Done(Reply::Balance(6_000))
     );
@@ -99,7 +117,13 @@ fn engine_branches_are_isolated_support_secondary_indexes_and_dedupe() {
 
         // Conflicting command on same request_id returns IdConflict.
         assert_eq!(
-            br.call(req_id, &Command::Credit { account: 1, amount: 1 }),
+            br.call(
+                req_id,
+                &Command::Credit {
+                    account: 1,
+                    amount: 1
+                }
+            ),
             Outcome::IdConflict
         );
 
@@ -135,7 +159,13 @@ fn engine_branches_are_isolated_support_secondary_indexes_and_dedupe() {
     let mut child = branches[0].fork();
     assert_eq!(child.state().accounts[&1].balance, 990);
     assert_eq!(
-        child.call(99_001, &Command::Debit { account: 1, amount: 90 }),
+        child.call(
+            99_001,
+            &Command::Debit {
+                account: 1,
+                amount: 90
+            }
+        ),
         Outcome::Done(Reply::Balance(900))
     );
     assert_eq!(child.state().accounts[&1].balance, 900);
@@ -146,13 +176,27 @@ fn engine_branches_are_isolated_support_secondary_indexes_and_dedupe() {
     assert_eq!(branches[0].lookup(5).unwrap(), Lookup::NotYet);
 
     // `check_base_ids: true` deduplicates pre-fork request_id in `call` too.
-    let mut strict = engine.fork_branch_with_options(BranchOptions { check_base_ids: true });
+    let mut strict = engine.fork_branch_with_options(BranchOptions {
+        check_base_ids: true,
+    });
     assert_eq!(
-        strict.call(1, &Command::CreateAccount { account: 1, balance: 1_000 }),
+        strict.call(
+            1,
+            &Command::CreateAccount {
+                account: 1,
+                balance: 1_000
+            }
+        ),
         Outcome::Done(Reply::Ok)
     );
     assert_eq!(
-        strict.call(1, &Command::Credit { account: 1, amount: 1 }),
+        strict.call(
+            1,
+            &Command::Credit {
+                account: 1,
+                amount: 1
+            }
+        ),
         Outcome::IdConflict
     );
 
@@ -170,17 +214,35 @@ fn branch_enforces_max_rows_limit() {
     let engine = Engine::<App>::open(&dir.0, opts).expect("start engine");
     assert_eq!(
         engine
-            .call(1, Command::CreateAccount { account: 1, balance: 10 })
+            .call(
+                1,
+                Command::CreateAccount {
+                    account: 1,
+                    balance: 10
+                }
+            )
             .unwrap(),
         Outcome::Done(Reply::Ok)
     );
     let mut br = engine.fork_branch();
     assert_eq!(
-        br.call(2, &Command::CreateAccount { account: 2, balance: 20 }),
+        br.call(
+            2,
+            &Command::CreateAccount {
+                account: 2,
+                balance: 20
+            }
+        ),
         Outcome::Done(Reply::Ok)
     );
     assert_eq!(
-        br.call(3, &Command::CreateAccount { account: 3, balance: 30 }),
+        br.call(
+            3,
+            &Command::CreateAccount {
+                account: 3,
+                balance: 30
+            }
+        ),
         Outcome::TooManyRows
     );
     assert_eq!(br.total_rows(), 2);

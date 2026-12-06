@@ -52,10 +52,18 @@ fn dynamic_engine_branches_isolate_state_indexes_and_emit_changes() {
 
     // Seed prod.
     engine
-        .call_json("CreateAccount", 1, &json!({ "account": 1001, "balance": 500 }))
+        .call_json(
+            "CreateAccount",
+            1,
+            &json!({ "account": 1001, "balance": 500 }),
+        )
         .unwrap();
     engine
-        .call_json("CreateAccount", 2, &json!({ "account": 1002, "balance": 200 }))
+        .call_json(
+            "CreateAccount",
+            2,
+            &json!({ "account": 1002, "balance": 200 }),
+        )
         .unwrap();
     engine
         .call_json(
@@ -124,7 +132,10 @@ fn dynamic_engine_branches_isolate_state_indexes_and_emit_changes() {
     // Diff on b2 shows hold 10 deleted.
     let diff2 = b2.diff_json().unwrap();
     assert_eq!(
-        diff2["tables"]["holds"]["deletes"].as_array().unwrap().len(),
+        diff2["tables"]["holds"]["deletes"]
+            .as_array()
+            .unwrap()
+            .len(),
         1
     );
     assert_eq!(b2.overlay_rows(), 1);
@@ -136,7 +147,10 @@ fn dynamic_engine_branches_isolate_state_indexes_and_emit_changes() {
         .call_json("Deposit", 102, &json!({ "account": 1001, "amount": 25 }))
         .unwrap();
     assert_eq!(
-        b1_child.get_json("accounts", &json!(1001)).unwrap().unwrap()["balance"],
+        b1_child
+            .get_json("accounts", &json!(1001))
+            .unwrap()
+            .unwrap()["balance"],
         400
     );
     assert_eq!(
@@ -147,7 +161,9 @@ fn dynamic_engine_branches_isolate_state_indexes_and_emit_changes() {
     // Prod still has 1 hold and balance = 500 + 1000 = 1500.
     let prod_acct = engine.get_json("accounts", &json!(1001)).unwrap().unwrap();
     assert_eq!(prod_acct["balance"], 1500);
-    let prod_holds = engine.find_json("holds", "owner", &json!(1001), 10).unwrap();
+    let prod_holds = engine
+        .find_json("holds", "owner", &json!(1001), 10)
+        .unwrap();
     assert_eq!(prod_holds["rows"].as_array().unwrap().len(), 1);
 
     engine.close().unwrap();
