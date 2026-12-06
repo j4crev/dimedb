@@ -3124,9 +3124,7 @@ impl<K, V> CowBTreeMap<K, V> {
                 Some(Some(_)) => {
                     self.len -= 1;
                     if self.base.contains_key(key) {
-                        let old = ov
-                            .insert_inner::<RETURN_OLD>(key.clone(), None)
-                            .flatten();
+                        let old = ov.insert_inner::<RETURN_OLD>(key.clone(), None).flatten();
                         Some(old)
                     } else {
                         let old = ov.remove_inner::<RETURN_OLD>(key).flatten().flatten();
@@ -3903,7 +3901,10 @@ mod tests {
                 let exp: Vec<_> = ov_ref.iter().map(|(&k, &v)| (k, v)).collect();
                 assert_eq!(got, exp);
                 let bound = next() % 600;
-                let got_r: Vec<_> = ov.range_after(Some(&bound)).map(|(&k, &v)| (k, v)).collect();
+                let got_r: Vec<_> = ov
+                    .range_after(Some(&bound))
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
                 let exp_r: Vec<_> = ov_ref
                     .range((std::ops::Bound::Excluded(bound), std::ops::Bound::Unbounded))
                     .map(|(&k, &v)| (k, v))

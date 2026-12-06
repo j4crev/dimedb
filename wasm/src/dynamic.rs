@@ -1196,16 +1196,16 @@ impl DynamicState {
                 let entry_key = (fb.clone(), ok.clone());
                 if !idx_set.contains(&entry_key) {
                     idx_set.insert(entry_key);
-                    let cnt_map = self
-                        .index_counts
-                        .entry((table, field_pos))
-                        .or_insert_with(|| {
-                            if is_overlay {
-                                CowBTreeMap::new().fork_overlay()
-                            } else {
-                                CowBTreeMap::new()
-                            }
-                        });
+                    let cnt_map =
+                        self.index_counts
+                            .entry((table, field_pos))
+                            .or_insert_with(|| {
+                                if is_overlay {
+                                    CowBTreeMap::new().fork_overlay()
+                                } else {
+                                    CowBTreeMap::new()
+                                }
+                            });
                     let cur = cnt_map.get(&fb).copied().unwrap_or(0);
                     cnt_map.insert_discard(fb, cur + 1);
                 }
@@ -2343,11 +2343,7 @@ impl DynamicEngine {
         options: BranchOptions,
     ) -> Result<DynamicBranch, String> {
         let mut branch = self.engine.fork_branch_from_snapshot(snap, options);
-        let wasm_rules = self
-            .wasm_rules
-            .read()
-            .ok()
-            .and_then(|g| g.clone());
+        let wasm_rules = self.wasm_rules.read().ok().and_then(|g| g.clone());
         let checker = build_dynamic_branch_checker(
             self.compiled_rules.as_ref(),
             wasm_rules.as_ref(),
@@ -2494,9 +2490,9 @@ impl DynamicBranch {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64)
         });
-        let (outcome, writes) = self
-            .branch
-            .call_with_writes(request_id, &DynamicCommand(cmd_bytes), ts);
+        let (outcome, writes) =
+            self.branch
+                .call_with_writes(request_id, &DynamicCommand(cmd_bytes), ts);
         let changes = decode_dynamic_writes(&self.schema, &writes);
         let out = outcome_to_json(&self.schema, self.codec.fallback_error_tag, outcome);
         Ok((out, changes))
@@ -2506,10 +2502,7 @@ impl DynamicBranch {
     /// pre-fork base records).
     pub fn lookup_json(&self, request_id: u128) -> Result<JsonValue, String> {
         let _g = enter_dynamic_codec(self.codec.clone());
-        let found = self
-            .branch
-            .lookup(request_id)
-            .map_err(|e| e.to_string())?;
+        let found = self.branch.lookup(request_id).map_err(|e| e.to_string())?;
         Ok(lookup_to_json(
             &self.schema,
             self.codec.fallback_error_tag,
@@ -2563,10 +2556,10 @@ impl DynamicBranch {
             }
             _ => None,
         };
-        let raw_entries = self
-            .branch
-            .state()
-            .list_after(table.tag, after_bytes.as_deref(), limit + 1)?;
+        let raw_entries =
+            self.branch
+                .state()
+                .list_after(table.tag, after_bytes.as_deref(), limit + 1)?;
         let has_more = raw_entries.len() > limit;
         let mut rows = Vec::with_capacity(raw_entries.len().min(limit));
         let mut last_key = JsonValue::Null;
@@ -2768,8 +2761,8 @@ mod consensus_dynamic {
     use std::sync::{Arc, RwLock};
     use std::time::Duration;
 
-    use dimedb::{Branch, Options};
     use dimedb::wire::Reader;
+    use dimedb::{Branch, Options};
     use dimedb_consensus::{
         AppBlobHandler, AppSnapshotExporter, AppSnapshotInstaller, CallError, ClusterConfig,
         ConsensusNode, NodeId, ReadConsistency, Role, SnapshotInstalledHandler,

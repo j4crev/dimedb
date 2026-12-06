@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "dimedb"
-version = "0.5.2"
+version = "0.6.0"
 description = "In-process durable in-memory transactional state machine for Python"
 readme = "README.md"
 license = { text = "MIT" }
