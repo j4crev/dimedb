@@ -474,6 +474,7 @@ struct SharedState<P: Program> {
     kept_from: AtomicU64,
     now_ms: AtomicU64,
     horizon: AtomicU64,
+    durable_horizon: AtomicU64,
     house: Mutex<HouseState>,
     house_cv: Condvar,
     house_idle_cv: Condvar,
@@ -621,6 +622,7 @@ impl<P: Program> ConsensusNode<P> {
             kept_from: AtomicU64::new(initial_kept),
             now_ms: AtomicU64::new(cs.now_ms),
             horizon: AtomicU64::new(initial_horizon),
+            durable_horizon: AtomicU64::new(initial_horizon),
             house: Mutex::new(HouseState {
                 generation: initial_gen,
                 handled: None,
@@ -1454,6 +1456,9 @@ fn raft_loop<P: Program>(
                         shared.published.publish_snapshot(cs.state, seq);
                         shared.now_ms.store(cs.now_ms, Ordering::Release);
                         shared.horizon.store(ids.horizon(), Ordering::Release);
+                        shared
+                            .durable_horizon
+                            .store(ids.horizon(), Ordering::Release);
                         shared.kept_from.store(store.kept_from(), Ordering::Release);
                         if let Ok(full) = compute_disk_full(
                             &shared.file_dir,
@@ -1521,6 +1526,7 @@ fn raft_loop<P: Program>(
                     }
                     if let Some(w) = writer.as_mut() {
                         w.set_stored_ms(store.stored_ms());
+                        w.set_durable_horizon(shared.durable_horizon.load(Ordering::Acquire));
                     }
                 }
                 RaftPayload::RuleSwap(wasm_bytes) => {
@@ -1557,6 +1563,7 @@ fn raft_loop<P: Program>(
                     }
                     if let Some(w) = writer.as_mut() {
                         w.set_stored_ms(store.stored_ms());
+                        w.set_durable_horizon(shared.durable_horizon.load(Ordering::Acquire));
                     }
                     if !app_blob.is_empty()
                         && let Some(handler) = on_app_blob.as_ref()
@@ -1660,6 +1667,7 @@ fn raft_loop<P: Program>(
                 options.limits,
             );
             w.set_stored_ms(store.stored_ms());
+            w.set_durable_horizon(shared.durable_horizon.load(Ordering::Acquire));
             w.set_full(shared.full.load(Ordering::Acquire));
             if let (Some(wasm), Some(compiler)) = (active_wasm.as_ref(), rule_compiler.as_ref())
                 && let Ok(checker) = compiler(wasm)
@@ -1763,6 +1771,7 @@ fn raft_loop<P: Program>(
                 }
             } else if let Some(w) = writer.as_mut() {
                 w.set_stored_ms(store.stored_ms());
+                w.set_durable_horizon(shared.durable_horizon.load(Ordering::Acquire));
                 w.set_full(shared.full.load(Ordering::Acquire));
                 let now = now_ms();
                 let mut batch_replies: Vec<
@@ -1995,6 +2004,7 @@ fn raft_loop<P: Program>(
                         }
                     } else if let Some(w) = writer.as_mut() {
                         w.set_stored_ms(store.stored_ms());
+                        w.set_durable_horizon(shared.durable_horizon.load(Ordering::Acquire));
                         w.set_full(shared.full.load(Ordering::Acquire));
                         let mut batch_replies: Vec<
                             Option<ReplyTarget<Result<Outcome<P::Reply>, CallError>>>,
@@ -2103,6 +2113,7 @@ fn raft_loop<P: Program>(
                         && let Some(w) = writer.as_mut()
                     {
                         w.set_stored_ms(store.stored_ms());
+                        w.set_durable_horizon(shared.durable_horizon.load(Ordering::Acquire));
                         w.set_full(shared.full.load(Ordering::Acquire));
                         let now = now_ms();
                         match w.find_with_flushed(0, request_id, now, applied_seq) {
@@ -2181,15 +2192,23 @@ fn raft_loop<P: Program>(
                         }
                     } else {
                         // Follower (or transferring leader) local lookup against committed warm Ids + disk pool.
+                        let durable_horizon = shared.durable_horizon.load(Ordering::Acquire);
+                        if options.limits.retry_window_ms.is_some() {
+                            ids.forget_before(durable_horizon);
+                        }
                         if let Some(seen) = ids.get(request_id) {
                             reply.send(Ok(Lookup::Done(seen.reply.clone())));
                         } else {
                             let now = now_ms().max(now_ms_floor);
                             let expired = options.limits.retry_window_ms.is_some_and(|w| {
                                 // Only report definitive `Never` on a follower when `stored_ms`
-                                // already guarantees expiry across restarts; otherwise `NotYet`.
-                                let durable_oldest =
-                                    store.stored_ms().saturating_sub(w).max(ids.horizon());
+                                // or manifest `durable_horizon` guarantees expiry across restarts;
+                                // otherwise `NotYet`.
+                                let durable_oldest = store
+                                    .stored_ms()
+                                    .saturating_sub(w)
+                                    .max(ids.horizon())
+                                    .max(durable_horizon);
                                 let _ = now;
                                 key_time(request_id) < durable_oldest
                             });
@@ -2342,6 +2361,7 @@ fn raft_loop<P: Program>(
                         reply.send(Err(CallError::NotLeader(lid)));
                     } else if let Some(w) = writer.as_mut() {
                         w.set_stored_ms(store.stored_ms());
+                        w.set_durable_horizon(shared.durable_horizon.load(Ordering::Acquire));
                         w.set_full(shared.full.load(Ordering::Acquire));
                         let now = now_ms();
                         match w.submit_with_flushed(0, request_id, &command, now, applied_seq) {
@@ -2662,6 +2682,9 @@ fn house_chores<P: Program>(
             horizon,
         };
         let built = slicer.finish_with_cache(dir, &options.limits, times, Some(id_cache))?;
+        if options.limits.retry_window_ms.is_some() {
+            shared.durable_horizon.fetch_max(horizon, Ordering::Release);
+        }
         shared.slice_bytes.store(built.bytes, Ordering::Relaxed);
     }
     store::prune(dir, Faults::default(), &mut |kept_from| {

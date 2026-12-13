@@ -751,6 +751,10 @@ impl Sim {
             Ok(built) => built,
             Err(e) => return Ok(Err(e)),
         };
+        if let Some(window) = self.limits.retry_window_ms {
+            let durable_horizon = times.now_ms.saturating_sub(window).max(times.horizon);
+            p.writer.set_durable_horizon(durable_horizon);
+        }
         let written = self.dir.machine().written - written;
         let saved = match store::saved(&self.dir) {
             Ok(saved) => saved,
@@ -812,7 +816,13 @@ impl Sim {
             times,
             self.faults,
         )
-        .and_then(|_| store::prune(&self.dir, self.faults, &mut |_| {}));
+        .and_then(|_| {
+            if let Some(window) = self.limits.retry_window_ms {
+                let durable_horizon = times.now_ms.saturating_sub(window).max(times.horizon);
+                p.writer.set_durable_horizon(durable_horizon);
+            }
+            store::prune(&self.dir, self.faults, &mut |_| {})
+        });
         match result {
             Ok(()) => self.totals.closes += 1,
             Err(OpenError::Io(e)) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -1189,6 +1199,16 @@ fn crashes_never_break_a_promise() {
         totals
     });
     println!("{runs} runs: {totals:?}");
+}
+
+#[test]
+fn replays_full_disk_pruned_cold_id_seeds() {
+    for seed in [5292, 24863] {
+        let (_, result) = run(seed, Faults::default());
+        if let Err(why) = result {
+            panic!("{why}\nreplay with DIMEDB_SEED={seed}");
+        }
+    }
 }
 
 /// Plants a bug and requires the simulator to find it.
