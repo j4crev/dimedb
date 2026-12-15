@@ -368,12 +368,40 @@ enum NodeBorrowMut<'a, K, V> {
     Internal(&'a mut InternalNode<K, V>),
 }
 
+#[cfg(test)]
+thread_local! {
+    static BTREE_NODE_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BTREE_NODE_DEALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BTREE_NODE_ALLOC_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BTREE_NODE_DEALLOC_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+unsafe fn alloc_node_mem(layout: Layout) -> *mut u8 {
+    #[cfg(test)]
+    {
+        BTREE_NODE_ALLOCS.with(|c| c.set(c.get() + 1));
+        BTREE_NODE_ALLOC_BYTES.with(|c| c.set(c.get() + layout.size()));
+    }
+    unsafe { alloc::alloc(layout) }
+}
+
+#[inline(always)]
+unsafe fn dealloc_node_mem(ptr: *mut u8, layout: Layout) {
+    #[cfg(test)]
+    {
+        BTREE_NODE_DEALLOCS.with(|c| c.set(c.get() + 1));
+        BTREE_NODE_DEALLOC_BYTES.with(|c| c.set(c.get() + layout.size()));
+    }
+    unsafe { alloc::dealloc(ptr, layout) }
+}
+
 impl<K, V> NodePtr<K, V> {
     #[inline]
     fn alloc_box<T>(birth: u64, value: T) -> NonNull<NodeBox<T>> {
         let layout = Layout::new::<NodeBox<T>>();
         // SAFETY: `NodeBox<T>` always contains `birth: u64`, so size >= 8 and align >= 8.
-        let mem = unsafe { alloc::alloc(layout) };
+        let mem = unsafe { alloc_node_mem(layout) };
         let Some(nn) = NonNull::new(mem) else {
             alloc::handle_alloc_error(layout);
         };
@@ -487,13 +515,13 @@ impl<K, V> NodePtr<K, V> {
     #[inline]
     unsafe fn dealloc_raw_leaf(raw: NonNull<u8>) {
         let layout = Layout::new::<NodeBox<LeafNode<K, V>>>();
-        unsafe { alloc::dealloc(raw.as_ptr(), layout) };
+        unsafe { dealloc_node_mem(raw.as_ptr(), layout) };
     }
 
     #[inline]
     unsafe fn dealloc_raw_internal(raw: NonNull<u8>) {
         let layout = Layout::new::<NodeBox<InternalNode<K, V>>>();
-        unsafe { alloc::dealloc(raw.as_ptr(), layout) };
+        unsafe { dealloc_node_mem(raw.as_ptr(), layout) };
     }
 
     /// Drops this single node's keys/values and frees its heap box without
@@ -505,14 +533,14 @@ impl<K, V> NodePtr<K, V> {
             let layout = Layout::new::<NodeBox<InternalNode<K, V>>>();
             unsafe {
                 ptr::drop_in_place(&mut (*ptr.as_ptr()).value);
-                alloc::dealloc(ptr.as_ptr() as *mut u8, layout);
+                dealloc_node_mem(ptr.as_ptr() as *mut u8, layout);
             }
         } else {
             let ptr = self.leaf_box_ptr();
             let layout = Layout::new::<NodeBox<LeafNode<K, V>>>();
             unsafe {
                 ptr::drop_in_place(&mut (*ptr.as_ptr()).value);
-                alloc::dealloc(ptr.as_ptr() as *mut u8, layout);
+                dealloc_node_mem(ptr.as_ptr() as *mut u8, layout);
             }
         }
     }
@@ -529,7 +557,7 @@ impl<K, V> NodePtr<K, V> {
             let layout = Layout::new::<NodeBox<InternalNode<K, V>>>();
             unsafe {
                 ptr::drop_in_place(&mut (*ptr.as_ptr()).value);
-                alloc::dealloc(ptr.as_ptr() as *mut u8, layout);
+                dealloc_node_mem(ptr.as_ptr() as *mut u8, layout);
             }
         } else {
             unsafe { self.drop_shallow() };
@@ -542,7 +570,7 @@ impl<K, V> NodePtr<K, V> {
         let ptr = self.leaf_box_ptr();
         let layout = Layout::new::<NodeBox<LeafNode<K, V>>>();
         let val = unsafe { ptr::read(&(*ptr.as_ptr()).value) };
-        unsafe { alloc::dealloc(ptr.as_ptr() as *mut u8, layout) };
+        unsafe { dealloc_node_mem(ptr.as_ptr() as *mut u8, layout) };
         val
     }
 
@@ -552,7 +580,7 @@ impl<K, V> NodePtr<K, V> {
         let ptr = self.internal_box_ptr();
         let layout = Layout::new::<NodeBox<InternalNode<K, V>>>();
         let val = unsafe { ptr::read(&(*ptr.as_ptr()).value) };
-        unsafe { alloc::dealloc(ptr.as_ptr() as *mut u8, layout) };
+        unsafe { dealloc_node_mem(ptr.as_ptr() as *mut u8, layout) };
         val
     }
 
@@ -799,7 +827,7 @@ impl<K, V> WriteCtx<'_, K, V> {
             raw.cast::<NodeBox<LeafNode<K, V>>>()
         } else {
             let layout = Layout::new::<NodeBox<LeafNode<K, V>>>();
-            let mem = unsafe { alloc::alloc(layout) };
+            let mem = unsafe { alloc_node_mem(layout) };
             let Some(nn) = NonNull::new(mem) else {
                 alloc::handle_alloc_error(layout);
             };
@@ -815,7 +843,7 @@ impl<K, V> WriteCtx<'_, K, V> {
             raw.cast::<NodeBox<InternalNode<K, V>>>()
         } else {
             let layout = Layout::new::<NodeBox<InternalNode<K, V>>>();
-            let mem = unsafe { alloc::alloc(layout) };
+            let mem = unsafe { alloc_node_mem(layout) };
             let Some(nn) = NonNull::new(mem) else {
                 alloc::handle_alloc_error(layout);
             };
@@ -3956,5 +3984,107 @@ mod tests {
         let mut expected: Vec<u64> = (0..20).filter(|&x| x != 5).collect();
         expected.extend([99, 200]);
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn short_lived_threads_reclaim_all_btree_nodes_without_tls_retention() {
+        let reset = || {
+            BTREE_NODE_ALLOCS.with(|c| c.set(0));
+            BTREE_NODE_DEALLOCS.with(|c| c.set(0));
+            BTREE_NODE_ALLOC_BYTES.with(|c| c.set(0));
+            BTREE_NODE_DEALLOC_BYTES.with(|c| c.set(0));
+        };
+        let stats = || {
+            (
+                BTREE_NODE_ALLOCS.with(|c| c.get()),
+                BTREE_NODE_DEALLOCS.with(|c| c.get()),
+                BTREE_NODE_ALLOC_BYTES.with(|c| c.get()),
+                BTREE_NODE_DEALLOC_BYTES.with(|c| c.get()),
+            )
+        };
+
+        // Spawn short-lived worker threads that build multi-level trees, snapshot across
+        // epochs, mutate/remove keys (exercising TreeEpoch retirement and writer-local
+        // pool recycling), and drop everything. Every allocated node box must be returned
+        // to the global allocator before the thread exits (no TLS slab retention).
+        let handles: Vec<_> = (0..8u64)
+            .map(|tid| {
+                std::thread::spawn(move || {
+                    reset();
+                    {
+                        let mut map: CowBTreeMap<u64, [u64; 8]> = CowBTreeMap::new();
+                        for i in 0..1_200u64 {
+                            map.insert(i, [tid.wrapping_add(i); 8]);
+                        }
+                        let snap1 = map.clone();
+                        for i in (0..1_200u64).step_by(2) {
+                            map.insert(i, [i.wrapping_mul(3); 8]);
+                        }
+                        let snap2 = map.clone();
+                        for i in (0..1_200u64).step_by(3) {
+                            map.remove(&i);
+                        }
+                        drop(snap1);
+                        for i in 1_200..1_600u64 {
+                            map.insert(i, [i; 8]);
+                        }
+                        drop(snap2);
+                        drop(map);
+                    }
+                    let (allocs, deallocs, alloc_bytes, dealloc_bytes) = stats();
+                    assert!(allocs > 0, "worker {tid} must allocate B-tree nodes");
+                    assert_eq!(
+                        deallocs,
+                        allocs,
+                        "worker {tid} retained {} B-tree nodes instead of deallocating on drop",
+                        allocs.saturating_sub(deallocs)
+                    );
+                    assert_eq!(
+                        dealloc_bytes,
+                        alloc_bytes,
+                        "worker {tid} leaked {} B-tree node bytes on drop",
+                        alloc_bytes.saturating_sub(dealloc_bytes)
+                    );
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        // Cross-thread ownership: allocate & snapshot on thread A, drop final snapshot on thread B.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            reset();
+            let mut map: CowBTreeMap<u64, [u64; 8]> = CowBTreeMap::new();
+            for i in 0..800u64 {
+                map.insert(i, [i; 8]);
+            }
+            let snap = map.clone();
+            for i in (0..800u64).step_by(2) {
+                map.remove(&i);
+            }
+            tx.send(snap).unwrap();
+            drop(map);
+            stats()
+        });
+        let consumer = std::thread::spawn(move || {
+            reset();
+            let snap = rx.recv().unwrap();
+            assert_eq!(snap.len(), 800);
+            drop(snap);
+            stats()
+        });
+
+        let (a1, d1, ab1, db1) = producer.join().unwrap();
+        let (a2, d2, ab2, db2) = consumer.join().unwrap();
+        assert!(a1 + a2 > 0);
+        assert_eq!(
+            d1 + d2,
+            a1 + a2,
+            "cross-thread B-tree snapshot drop must deallocate every node box"
+        );
+        assert_eq!(db1 + db2, ab1 + ab2);
     }
 }

@@ -44,6 +44,15 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, pathlib, sys
+          node_pkg_path = pathlib.Path("bindings/node/package.json")
+          node_pkg = json.loads(node_pkg_path.read_text())
+          if node_pkg.get("name") != "@dimedb/dimedb":
+              print(
+                  f"{node_pkg_path}: package name must stay scoped as '@dimedb/dimedb' "
+                  f"(npm rejects unscoped 'dimedb' as similar to 'mime-db'; got {node_pkg.get('name')!r})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
           for path in sorted(pathlib.Path(".").rglob("package.json")):
               if "node_modules" in path.parts or "target" in path.parts:
                   continue
