@@ -2868,3 +2868,174 @@ fn concurrent_backups_to_same_path_do_not_delete_winner() {
     drop(reopened);
     let _ = fs::remove_dir_all(&target);
 }
+
+struct GatedFlushDisk {
+    inner: FileDisk,
+    is_log: bool,
+    arm_pause: Arc<AtomicBool>,
+    entered_flush: Arc<AtomicBool>,
+    release_flush: Arc<AtomicBool>,
+    fail_flush: Arc<AtomicBool>,
+}
+
+impl dimedb::disk::Disk for GatedFlushDisk {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+        self.inner.write_at(offset, buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.is_log && self.arm_pause.load(Ordering::Acquire) {
+            self.entered_flush.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.release_flush.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if self.is_log && self.fail_flush.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("injected WAL fsync failure"));
+        }
+        self.inner.flush()
+    }
+
+    fn len(&mut self) -> std::io::Result<u64> {
+        self.inner.len()
+    }
+}
+
+#[derive(Clone)]
+struct GatedFlushDir {
+    inner: FileDir,
+    arm_pause: Arc<AtomicBool>,
+    entered_flush: Arc<AtomicBool>,
+    release_flush: Arc<AtomicBool>,
+    fail_flush: Arc<AtomicBool>,
+}
+
+impl Dir for GatedFlushDir {
+    type File = GatedFlushDisk;
+
+    fn create(&self, name: &str) -> std::io::Result<Self::File> {
+        Ok(GatedFlushDisk {
+            inner: self.inner.create(name)?,
+            is_log: name.starts_with("log-") || name == "inline.tmp" || name == "spare.tmp",
+            arm_pause: self.arm_pause.clone(),
+            entered_flush: self.entered_flush.clone(),
+            release_flush: self.release_flush.clone(),
+            fail_flush: self.fail_flush.clone(),
+        })
+    }
+
+    fn open(&self, name: &str) -> std::io::Result<Self::File> {
+        Ok(GatedFlushDisk {
+            inner: self.inner.open(name)?,
+            is_log: name.starts_with("log-") || name == "inline.tmp" || name == "spare.tmp",
+            arm_pause: self.arm_pause.clone(),
+            entered_flush: self.entered_flush.clone(),
+            release_flush: self.release_flush.clone(),
+            fail_flush: self.fail_flush.clone(),
+        })
+    }
+
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        self.inner.remove(name)
+    }
+
+    fn list(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list()
+    }
+
+    fn sync(&self) -> std::io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn new_id(&self) -> std::io::Result<u64> {
+        self.inner.new_id()
+    }
+}
+
+#[test]
+fn feed_and_shipper_deliver_events_only_after_wal_fsync() {
+    let path = dir("post-fsync-feed-shipper");
+    let arm_pause = Arc::new(AtomicBool::new(false));
+    let entered_flush = Arc::new(AtomicBool::new(false));
+    let release_flush = Arc::new(AtomicBool::new(false));
+    let fail_flush = Arc::new(AtomicBool::new(false));
+    let wrapped = GatedFlushDir {
+        inner: FileDir::open(&path).unwrap(),
+        arm_pause: arm_pause.clone(),
+        entered_flush: entered_flush.clone(),
+        release_flush: release_flush.clone(),
+        fail_flush: fail_flush.clone(),
+    };
+    let db: Arc<Engine<App>> = Arc::new(Engine::start(wrapped, small()).unwrap());
+    let mut feed = db.subscribe();
+    let shipper = db.attach_shipper();
+
+    // 1. Pause inside WAL `flush()` (after bytes are written, before fsync returns).
+    //    Neither change-feed nor shipper may observe the event before fsync completes.
+    arm_pause.store(true, Ordering::Release);
+    let db_w = db.clone();
+    let writer = std::thread::spawn(move || db_w.call(1, CREATE));
+
+    let wait_enter = Instant::now() + Duration::from_secs(3);
+    while !entered_flush.load(Ordering::Acquire) && Instant::now() < wait_enter {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        entered_flush.load(Ordering::Acquire),
+        "expected WAL flush() to be reached"
+    );
+
+    assert!(
+        feed.try_recv().is_err(),
+        "change-feed must not emit before WAL fsync completes"
+    );
+    assert!(
+        shipper.try_recv().is_err(),
+        "shipper must not emit before WAL fsync completes"
+    );
+
+    release_flush.store(true, Ordering::Release);
+    assert_eq!(writer.join().unwrap(), Ok(Outcome::Done(Reply::Ok)));
+
+    let ev = feed
+        .recv_timeout(Duration::from_secs(2))
+        .expect("change-feed must emit after WAL fsync succeeds");
+    assert_eq!(ev.seq, 1);
+    let batch = shipper
+        .recv_timeout(Duration::from_secs(2))
+        .expect("shipper must emit after WAL fsync succeeds");
+    assert_eq!(batch.first_seq, 1);
+
+    // 2. Inject a WAL fsync failure: neither change-feed nor shipper may ever emit
+    //    the uncommitted / failed write.
+    arm_pause.store(false, Ordering::Release);
+    fail_flush.store(true, Ordering::Release);
+    let failed = db.call(
+        2,
+        Command::Credit {
+            account: 1,
+            amount: 50,
+        },
+    );
+    assert!(
+        !matches!(failed, Ok(Outcome::Done(_))),
+        "WAL fsync failure must not report Outcome::Done, got {failed:?}"
+    );
+    assert!(
+        feed.recv_timeout(Duration::from_millis(100)).is_err(),
+        "change-feed must never observe a write whose WAL fsync failed"
+    );
+    assert!(
+        shipper.recv_timeout(Duration::from_millis(100)).is_err(),
+        "shipper must never observe a write whose WAL fsync failed"
+    );
+}
